@@ -4,7 +4,8 @@
 - `results/<run_id>/traces.jsonl`：用例运行（唯一真相源）
 - 被测对象的线上对话日志（软帮手 `data/traces/<日期>.jsonl`）：每天一个 `chat-<日期>` 运行，
   没有预设期望，只判执行状态与 LLM 忠实度
-- `reviews/labels.jsonl`：人工标注
+- `reviews/labels.jsonl`：人工标注；`reviews/queues.json`：人建的标注队列
+- `results/names.json`：事后给运行起的名字（`run --name` 起的名字在 summary.json 里）
 
 人工复核按「trace 内容指纹」而不是 run_id 记账：回放是确定性的，同一条 trace
 在任何一次复跑里指纹相同，标注自动沿用。
@@ -15,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -114,16 +116,46 @@ def run_summary(run_dir: Path, suite_of: dict[str, str] | None = None) -> dict[s
         return None
     summary = summarize(run_dir.name, _generated_at(run_dir), traces, source="cases")
     summary["suite"] = run_suite(traces, suite_of or {})
+    summary["name"] = run_name(run_dir)
     return summary
 
 
+def _summary_json(run_dir: Path) -> dict[str, Any]:
+    file = run_dir / "summary.json"
+    return json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+
+
 def _generated_at(run_dir: Path) -> str:
-    summary_file = run_dir / "summary.json"
-    if summary_file.is_file():
-        generated = json.loads(summary_file.read_text(encoding="utf-8")).get("generated_at")
-        if generated:
-            return generated
-    return _mtime(run_dir / "traces.jsonl")
+    return _summary_json(run_dir).get("generated_at") or _mtime(run_dir / "traces.jsonl")
+
+
+# 运行名：`run --name` 写进 summary.json；事后起名（含历史运行）记在 results/names.json。
+# 两处都在 results/ 里，跟运行产物同进退。有名字的运行才算正式结论，其余是临时运行
+NAMES_FILE = "names.json"
+_NAME = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
+
+
+def _names(results_dir: Path) -> dict[str, str]:
+    file = results_dir / NAMES_FILE
+    return json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+
+
+def run_name(run_dir: Path) -> str | None:
+    return _names(run_dir.parent).get(run_dir.name) or _summary_json(run_dir).get("name")
+
+
+def set_run_name(results_dir: Path, run_id: str, name: str | None) -> str | None:
+    """给运行起名或去掉名字（name 为空）；名字只允许字母数字与 . _ -。"""
+    name = (name or "").strip() or None
+    if name is not None and not _NAME.match(name):
+        raise ValueError("名字只能用字母、数字和 . _ -，最长 32 位（如 v2、v1-baseline）")
+    names = _names(results_dir)
+    if name is None:
+        names.pop(run_id, None)
+    else:
+        names[run_id] = name
+    (results_dir / NAMES_FILE).write_text(json.dumps(names, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return name
 
 
 def run_suite(traces: list[dict[str, Any]], suite_of: dict[str, str]) -> str | None:
@@ -614,6 +646,11 @@ def make_label(label: dict[str, Any]) -> dict[str, Any]:
     }
     if defect:
         record["defect"] = defect
+    if label.get("queue"):
+        record["queue"] = str(label["queue"])[:64]
+    if label.get("blind"):
+        # 盲评：标注时看不到机器结论。只有盲评标注参与 κ
+        record["blind"] = True
     if label.get("batch_of"):
         # 批量沿用：复核人只看了 batch_of 那一条，其余同组样本照搬结论。κ 统计时可据此剔除
         record["batch_of"] = str(label["batch_of"])[:64]
@@ -649,21 +686,39 @@ def cohen_kappa(pairs: list[tuple[str, str]]) -> float | None:
 
 
 def agreement(labels: list[dict[str, Any]]) -> dict[str, Any]:
-    """人机一致率与 κ。批量沿用的标注（batch_of）没被逐条看过，不计入，只计复核人亲眼看过的样本。"""
+    """人机一致率、κ、混淆矩阵与分歧样本。
+
+    - 一致率：所有亲眼看过的标注（批量沿用的 batch_of 不算），同一 trace 同一目标取最后一次。
+    - κ：只用盲评标注，且取第一次（盲评保存后才揭晓机器结论，之后改判不能回头污染 κ）。
+      非盲评时人看得见机器结论，会被它带着走，算出来的 κ 偏高，不能用来说明裁判可信。
+    """
     latest = latest_labels(labels)
+    first_blind: dict[tuple[str, str], dict[str, Any]] = {}
+    for label in labels:
+        if label.get("blind") and not label.get("batch_of"):
+            first_blind.setdefault((label["trace_key"], label["target"]), label)
     stats = {}
     for target, name in REVIEW_TARGETS.items():
-        pairs = [
-            (lb["machine"], lb["human"]) for (_, t), lb in latest.items()
-            if t == target and not lb.get("batch_of")
-        ]
-        agree = sum(1 for m, h in pairs if m == h)
+        seen = [lb for (_, t), lb in latest.items() if t == target and not lb.get("batch_of")]
+        blind = [lb for (_, t), lb in first_blind.items() if t == target]
+        agree = sum(1 for lb in seen if lb["machine"] == lb["human"])
+        blind_pairs = [(lb["machine"], lb["human"]) for lb in blind]
+        matrix: dict[str, dict[str, int]] = {}
+        for lb in seen:
+            row = matrix.setdefault(lb["human"], {})
+            row[lb["machine"]] = row.get(lb["machine"], 0) + 1
         stats[target] = {
             "name": name,
-            "n": len(pairs),
+            "n": len(seen),
             "agree": agree,
-            "rate": round(agree / len(pairs) * 100, 1) if pairs else None,
-            "kappa": cohen_kappa(pairs),
+            "rate": round(agree / len(seen) * 100, 1) if seen else None,
+            "blind_n": len(blind_pairs),
+            "kappa": cohen_kappa(blind_pairs),
+            "matrix": matrix,  # 人工 → 机器 → 条数
+            "disagree": [
+                {k: lb.get(k) for k in ("trace_key", "case_id", "run_id", "machine", "human", "note", "at")}
+                for lb in sorted(seen, key=lambda lb: lb["at"], reverse=True) if lb["machine"] != lb["human"]
+            ],
         }
     dispositions = Counter(lb["human"] for (_, t), lb in latest.items() if t == "disposition")
     return {
@@ -876,3 +931,111 @@ def overview(
         "labels": labelled,
         "conversations": conversation_count,
     }
+
+
+# ---------------------------------------------------------------- 标注队列
+# 人建的队列存 reviews/queues.json（随标注集提交）：圈定「这次要标哪几条」，而不是只靠系统自动塞。
+# 队列条目按 trace 指纹记账，和标注一样在回放复跑里自动对得上。系统建议的队列不落盘，由 review_queue 现算。
+
+
+def load_queues(path: Path) -> list[dict[str, Any]]:
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+
+def _save_queues(path: Path, queues: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(queues, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _queue_item(item: dict[str, Any]) -> dict[str, str]:
+    for key in ("run_id", "case_id", "trace_key"):
+        if not isinstance(item.get(key), str) or not item[key]:
+            raise ValueError(f"队列条目缺少字段：{key}")
+    return {"run_id": item["run_id"], "case_id": item["case_id"], "trace_key": item["trace_key"]}
+
+
+def create_queue(
+    path: Path, name: str, items: list[dict[str, Any]], *, blind: bool = False, rule: str | None = None,
+) -> dict[str, Any]:
+    name = (name or "").strip()[:40]
+    if not name:
+        raise ValueError("队列要有名字")
+    queues = load_queues(path)
+    queue = {
+        "id": f"q{datetime.now().strftime('%m%d%H%M%S')}{len(queues)}",
+        "name": name,
+        "blind": bool(blind),
+        "rule": (rule or "手动挑选")[:200],
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "items": _dedupe([_queue_item(i) for i in items]),
+    }
+    queues.append(queue)
+    _save_queues(path, queues)
+    return queue
+
+
+def add_to_queue(path: Path, queue_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    queues = load_queues(path)
+    queue = next((q for q in queues if q["id"] == queue_id), None)
+    if queue is None:
+        raise ValueError(f"队列不存在：{queue_id}")
+    queue["items"] = _dedupe(queue["items"] + [_queue_item(i) for i in items])
+    _save_queues(path, queues)
+    return queue
+
+
+def _dedupe(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    seen, out = set(), []
+    for item in items:
+        if item["trace_key"] not in seen:
+            seen.add(item["trace_key"])
+            out.append(item)
+    return out
+
+
+def sample_items(
+    run_dirs: list[Path], cases: dict[str, Case], n: int, seed: int,
+) -> tuple[list[dict[str, str]], str]:
+    """κ 抽样：通过 / 失败各占一半（失败不够就全取、用通过补齐），各自按维度轮流抽，seed 固定可复现。
+
+    只从队列里的失败和冲突样本算 κ 会偏：从没抽过通过样本，说明不了裁判在全量上的可信度。
+    """
+    if not 1 <= n <= 500:
+        raise ValueError("抽样条数应在 1–500 之间")
+    pool: dict[str, dict[str, list[dict[str, str]]]] = {"fail": {}, "pass": {}}
+    for run_dir in run_dirs:
+        for trace in load_run(run_dir):
+            case = cases.get(trace["case_id"])
+            verdict = trace["verdict"]["rule"]
+            if case is None or case.inject is not None or verdict not in pool:
+                continue
+            item = {"run_id": run_dir.name, "case_id": trace["case_id"], "trace_key": trace_key(trace)}
+            pool[verdict].setdefault(case.dimension, []).append(item)
+    rng = random.Random(seed)
+
+    def draw(groups: dict[str, list[dict[str, str]]], k: int) -> list[dict[str, str]]:
+        buckets = [rng.sample(v, len(v)) for _, v in sorted(groups.items())]
+        out: list[dict[str, str]] = []
+        while len(out) < k and any(buckets):
+            for bucket in buckets:
+                if bucket and len(out) < k:
+                    out.append(bucket.pop())
+        return out
+
+    fails = draw(pool["fail"], n // 2)
+    passes = draw(pool["pass"], n - len(fails))
+    if len(fails) + len(passes) < n:
+        fails += draw(pool["fail"], n - len(fails) - len(passes))
+    items = rng.sample(fails + passes, len(fails) + len(passes))  # 打乱，免得标注者先看到一串失败
+    runs = "、".join(d.name for d in run_dirs)
+    rule = f"从 {runs} 分层随机抽 {len(items)} 条：失败 {len(fails)} / 通过 {len(passes)}，按维度轮抽，seed={seed}"
+    return items, rule
+
+
+def queue_view(queue: dict[str, Any], labels: list[dict[str, Any]]) -> dict[str, Any]:
+    """队列 + 每条是否已在本队列标过（盲评队列只认本队列里的标注）。"""
+    mine = {lb["trace_key"] for lb in labels if lb.get("queue") == queue["id"]}
+    anywhere = {lb["trace_key"] for lb in labels if lb["target"] in ("verdict", "layer")}
+    done = mine if queue.get("blind") else mine | anywhere
+    items = [{**i, "done": i["trace_key"] in done} for i in queue["items"]]
+    return {**queue, "items": items, "total": len(items), "done": sum(1 for i in items if i["done"])}
