@@ -237,7 +237,8 @@ pre.code { margin: 0; background: var(--bg-subtle); border: 1px solid var(--bord
 .focus-head { display: flex; align-items: center; gap: 14px; padding: 10px 18px; border-bottom: 1px solid var(--border); }
 .focus-head .progress { width: 160px; height: 4px; background: var(--bg-muted); border-radius: 2px; overflow: hidden; }
 .focus-head .progress i { display: block; height: 100%; background: var(--accent); }
-.focus { display: grid; grid-template-columns: 1fr 340px; height: calc(100vh - 51px); }
+.shell.focus .main { display: flex; flex-direction: column; }
+.focus { display: grid; grid-template-columns: 1fr 340px; flex: 1; min-height: 0; }
 .focus-trace { min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
 .focus-trace .dr-body { flex: 1; }
 .form { padding: 16px 18px; display: flex; flex-direction: column; gap: 16px; overflow: auto; }

@@ -515,7 +515,7 @@
         <div class="submit">
           ${siblings.length ? `<label class="check"><input type="checkbox" id="batch" ${batch ? "checked" : ""}> 同组 ${siblings.length} 种说法机器结论相同，一并沿用（不计入 κ）</label>` : ""}
           <button class="btn primary" id="save">${onSaved ? "保存并下一条" : "保存标注"} <kbd>⏎</kbd></button>
-          <div class="hint">${queue ? "P / F 选结果 · 0–7 选层 · ← → 翻页 · Esc 退出" : "不在任何队列里：记为临时标注，只算一致率、不计入 κ"}</div>
+          <div class="hint">${onSaved ? "P / F 选结果 · 0–7 选层 · ← → 翻页 · Esc 退出" : "在抽屉里标的是临时标注：只算一致率，不计入 κ"}</div>
         </div>`;
       $$(".opt[data-k]", el).forEach((b) => (b.onclick = () => set(b.dataset.k, b.dataset.v)));
       $("#reviewer", el).oninput = (e) => safeSet("al.reviewer", e.target.value.trim());
@@ -1097,7 +1097,8 @@
     api("/api/overview").then((o) => { const b = $("#navBadge"); b.textContent = o.queue.pending; b.hidden = !o.queue.pending; }).catch(() => {});
     if (!location.hash) history.replaceState(null, "", "#/overview");
     await onRoute();
-    // 第一次打开先给一张欢迎卡，用户点了才开始逐步引导；?tour=1 可强制重开
-    if (safeGet("al.tourDone") !== "1" || parseHash().q.get("tour") === "1") tourWelcome();
+    // 第一次打开先给一张欢迎卡，用户点了才开始逐步引导；?tour=1 强制重开，?tour=0 不弹（截图、演示用）
+    const tourParam = parseHash().q.get("tour");
+    if (tourParam === "1" || (tourParam !== "0" && safeGet("al.tourDone") !== "1")) tourWelcome();
   })();
 })();
