@@ -28,6 +28,7 @@ class RunResult:
     run_id: str
     pairs: list[tuple[Case, Trace]] = field(default_factory=list)
     out_dir: Path | None = None
+    name: str | None = None  # 正式结论的名字（如 v2）；没名字的是临时运行
 
     @property
     def traces(self) -> list[Trace]:
@@ -66,6 +67,7 @@ class RunResult:
     def summary(self) -> dict:
         return {
             "run_id": self.run_id,
+            "name": self.name,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "metrics": self.metrics(),
             "cases": [
@@ -91,12 +93,13 @@ def run(
     repeat: int = 1,
     seed: int = 42,
     llm_judge: bool = False,
+    name: str | None = None,
 ) -> RunResult:
     run_id = new_run_id()
     run_dir = out_dir / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    result = RunResult(run_id=run_id, out_dir=run_dir)
+    result = RunResult(run_id=run_id, out_dir=run_dir, name=(name or "").strip() or None)
     judge_config = JudgeConfig.load() if llm_judge else None
 
     for case in cases:

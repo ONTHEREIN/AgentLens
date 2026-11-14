@@ -105,7 +105,7 @@ def cmd_run(args: argparse.Namespace, console: Console) -> int:
 
     result = run(
         cases, adapter, out_dir=Path(args.out), repeat=args.repeat, seed=args.seed,
-        llm_judge=args.llm_judge,
+        llm_judge=args.llm_judge, name=args.name,
     )
 
     if args.trace:
@@ -290,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--filter", action="append", default=[], metavar="KEY:VALUE")
     p_run.add_argument("--repeat", type=int, default=1, help="同用例重跑次数（稳定性）")
     p_run.add_argument("--seed", type=int, default=42)
+    p_run.add_argument("--name", default=None, help="给这次运行起名（如 v2）：审计台只把有名字的运行当正式结论")
     p_run.add_argument("--out", default=str(DEFAULT_OUT))
     p_run.add_argument("--trace", action="store_true", help="打印每条用例的完整 span 链路")
     p_run.add_argument("--strict", action="store_true", help="有失败则以非零码退出（CI 门禁用）")
