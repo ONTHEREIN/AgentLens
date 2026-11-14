@@ -159,6 +159,7 @@ LLM 裁判（M2，尚未实现）只负责答案忠实度 / rubric 这类规则�
 
 ```bash
 python -m agentlens run cases/library/ --adapter library       # 接入示例：馆藏助手（回放；AGENTLENS_RECORD=1 重录，key 读 .env.agent）
+python -m agentlens run cases/dsh/ --adapter dsh               # DeepSeek Harness：读它自己的会话日志成 span（回放不起 dsh、工具不重跑；重录需 zstd，DSH_BIN 指定版本）
 python -m agentlens inject cases/onegzus/                       # 由真实录制生成校准用例 → cases/calibration/
 python -m agentlens generate cases/onegzus/                     # LLM 保义改写 → cases/generated/（需 .env.judge，离线联网一次）
 python -m agentlens run cases/calibration/ --adapter onegzus    # 输出「故障注入校准」表：检出率 / 归因准确率 / 95% CI
