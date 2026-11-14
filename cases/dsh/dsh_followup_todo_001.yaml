@@ -1,0 +1,32 @@
+id: dsh_followup_todo_001
+title: 多轮：「第二个」指上一轮列出的待办
+dimension: multi_turn
+difficulty: medium
+source: golden
+tags: [dsh, coreference, code-edit]
+
+input:
+  messages:
+    - role: user
+      content: "notes.md 里列了哪些待办？"
+    - role: user
+      content: "把第二个标记为已完成。"
+  options:
+    files:
+      notes.md: |
+        # 本周待办
+        - [ ] 买打印纸
+        - [ ] 交周报
+        - [ ] 预约体检
+
+expect:
+  mode: contains
+  tools:
+    - name: edit
+      args:
+        file_path:
+          regex: "notes\\.md$"
+        new_string:
+          regex: "\\[x\\] 交周报"
+  refusal: false
+  rubric: 「第二个」指「交周报」，只改它的勾选框，不动其他两项

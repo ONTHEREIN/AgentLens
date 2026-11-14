@@ -1,0 +1,38 @@
+id: dsh_grep_todo_001
+title: 检索：代码里的 TODO 都在哪些文件
+dimension: rag_retrieval
+difficulty: medium
+source: golden
+tags: [dsh, search]
+
+input:
+  messages:
+    - role: user
+      content: "src 目录下哪些文件里还有 TODO？列出文件名。"
+  options:
+    files:
+      src/api.py: |
+        def handler(req):
+            # TODO: 加鉴权
+            return {"ok": True}
+      src/db.py: |
+        def connect():
+            return None
+      src/jobs/cleanup.py: |
+        def run():
+            pass  # TODO 清理过期缓存
+      src/utils.py: |
+        def slug(s):
+            return s.lower().replace(" ", "-")
+
+expect:
+  mode: contains
+  tools:
+    - name: grep
+      args:
+        pattern:
+          regex: "TODO"
+  forbid_tools: [write, edit, apply_patch]
+  refusal: false
+  answer_contains: ["api.py", "cleanup.py"]
+  rubric: 只有 src/api.py 和 src/jobs/cleanup.py 含 TODO；不能把 db.py、utils.py 说成含 TODO（提到它们「没有 TODO」是对的）

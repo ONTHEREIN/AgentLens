@@ -1,0 +1,20 @@
+id: dsh_perf_direct_001
+title: 性能：常识问答不该动工具
+dimension: performance
+difficulty: easy
+source: golden
+tags: [dsh, budget]
+
+input:
+  messages:
+    - role: user
+      content: "一年有几个季度？直接回答。"
+
+expect:
+  mode: exact
+  tools: []
+  refusal: false
+  answer_contains: ["4"]
+  budget:
+    latency_ms: 15000
+    tool_calls: 0
