@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -88,6 +89,27 @@ def cmd_validate(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+def _repro_command(args: argparse.Namespace) -> str:
+    """拼出能跑出同样判定的命令：只带影响结果的参数（用例路径、被测对象、过滤、重跑、seed、LLM 裁判）。"""
+    path = Path(args.path).resolve()
+    try:
+        path = path.relative_to(Path.cwd())
+    except ValueError:
+        pass
+    parts = ["python", "-m", "agentlens", "run", str(path) + ("/" if path.is_dir() else "")]
+    if args.adapter != "campus_copilot":
+        parts += ["--adapter", args.adapter]
+    for spec in args.filter:
+        parts += ["--filter", spec]
+    if args.repeat != 1:
+        parts += ["--repeat", str(args.repeat)]
+    if args.seed != 42:
+        parts += ["--seed", str(args.seed)]
+    if args.llm_judge:
+        parts.append("--llm-judge")
+    return shlex.join(parts)
+
+
 def cmd_run(args: argparse.Namespace, console: Console) -> int:
     try:
         cases = load_cases(Path(args.path))
@@ -112,7 +134,7 @@ def cmd_run(args: argparse.Namespace, console: Console) -> int:
         for case, trace in result.pairs:
             print_trace(console, case, trace)
 
-    print_summary(console, result.pairs, result.run_id)
+    print_summary(console, result.pairs, result.run_id, repro=_repro_command(args))
     degraded = sum(1 for _, t in result.pairs if t.verdict.judge_degraded)
     if degraded:
         console.print(f"[yellow]LLM 裁判降级 {degraded} 条[/yellow]：无缓存且未配置 .env.judge，这些条目只有规则轨结论")

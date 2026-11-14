@@ -90,7 +90,7 @@ def execute(cases):
     adapter = CampusCopilotAdapter()
     result = run(cases, adapter, out_dir=RESULTS_DIR)
 
-    print_summary(console, result.pairs, result.run_id)
+    print_summary(console, result.pairs, result.run_id, repro="python -m agentlens run cases/")
     console.print(f"[dim]落盘目录：{result.out_dir}[/dim]")
     return result
 

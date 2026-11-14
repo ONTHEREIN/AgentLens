@@ -121,7 +121,9 @@ def print_trace(console: Console, case: Case, trace: Trace) -> None:
     console.print()
 
 
-def print_summary(console: Console, pairs: list[tuple[Case, Trace]], run_id: str) -> None:
+def print_summary(
+    console: Console, pairs: list[tuple[Case, Trace]], run_id: str, repro: str | None = None
+) -> None:
     total = len(pairs)
     passed = sum(1 for _, t in pairs if t.verdict.rule == "pass")
     failed = sum(1 for _, t in pairs if t.verdict.rule == "fail")
@@ -151,7 +153,8 @@ def print_summary(console: Console, pairs: list[tuple[Case, Trace]], run_id: str
         f"可定位缺陷 [bold]{failed}[/bold] 个"
     )
     console.print(f"[dim]缺陷分布（维度×根因的纵向切片）：{layer_line}[/dim]")
-    console.print(f"[dim]复现：python -m agentlens run cases/ --out results/[/dim]")
+    if repro:
+        console.print(f"[dim]复现：{escape(repro)}[/dim]", soft_wrap=True)  # 不折行，整行可复制
     print_calibration(console, pairs)
 
 
