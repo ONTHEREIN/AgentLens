@@ -40,6 +40,7 @@ from agentlens.schema import LAYER_NAMES, SPAN_KINDS  # noqa: E402
 WEB_DIR = Path(__file__).resolve().parent / "static"
 RESULTS_DIR = ROOT / "results"
 LABELS_FILE = ROOT / "reviews" / "labels.jsonl"
+QUEUES_FILE = ROOT / "reviews" / "queues.json"
 DEFECTS_FILE = ROOT / "docs" / "缺陷清单.md"
 # 软帮手线上对话日志（聊天页每轮一行），审计台按天读成 chat-<日期> 运行
 CHAT_DIR = Path(os.environ.get(
@@ -50,38 +51,61 @@ RUN_ID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 # 用例集：目录 + 被测对象。onegzus 在页面上只回放，绝不重新录制（录制会调用真实模型）
 SUITES: dict[str, dict] = {
     "onegzus": {
+        "short": "软帮手 · 真实录制",
+        "target": "onegzus",
         "label": "软帮手智能体（真实录制）",
         "dir": ROOT / "cases" / "onegzus",
         "adapter": lambda: OneGzusAdapter(record=False),
     },
     "generated": {
+        "short": "软帮手 · LLM 改写",
+        "target": "onegzus",
         "label": "软帮手 · LLM 保义改写（只回放）",
         "dir": ROOT / "cases" / "generated",
         "adapter": lambda: OneGzusAdapter(record=False),
     },
     # 注入集：失败是造出来的，页面上看检出率而不是可靠性分
     "faults": {
+        "short": "软帮手 · 故障注入",
+        "target": "onegzus",
         "label": "软帮手 · 数据面故障注入",
         "dir": ROOT / "cases" / "faults",
         "adapter": lambda: OneGzusAdapter(record=False),
         "injected": True,
     },
     "calibration": {
+        "short": "归因校准集",
+        "target": "onegzus",
         "label": "归因校准 · 录制变异（只回放）",
         "dir": ROOT / "cases" / "calibration",
         "adapter": lambda: OneGzusAdapter(record=False),
         "injected": True,
     },
     "library": {
+        "short": "馆藏助手",
+        "target": "library",
         "label": "馆藏助手 · 接入示例（只回放）",
         "dir": ROOT / "cases" / "library",
         "adapter": lambda: LibraryAdapter(record=False),
     },
     "seed": {
+        "short": "CampusCopilot 种子",
+        "target": "campus_copilot",
         "label": "CampusCopilot 桩对象（种子用例）",
         "dir": ROOT / "cases",
         "adapter": CampusCopilotAdapter,
     },
+}
+
+# 被测对象：概览按它分组，一个被测对象下可以有多个用例集
+TARGETS = {"onegzus": "软帮手", "library": "馆藏助手", "campus_copilot": "CampusCopilot"}
+
+SYSTEM_QUEUE_NAMES = {
+    "conflict": "规则与 LLM 不一致",
+    "llm_only": "只有 LLM 判出问题",
+    "uncertain": "归因器定不了层",
+    "failure": "失败样本复查",
+    "unjudged": "LLM 裁判未判定",
 }
 
 RUN_LOCK = threading.Lock()
@@ -106,15 +130,19 @@ def catalog_payload(suites: dict[str, list[Case]]) -> dict:
         "dispositions": audit.DISPOSITIONS,
         "defects": defect_catalog(),
         "judge_configured": JudgeConfig.load() is not None,
+        "targets": TARGETS,
+        "queue_reasons": audit.QUEUE_REASONS,
         "suites": [
-            {"id": sid, "label": SUITES[sid]["label"], "cases": len(cases),
-             "injected": SUITES[sid].get("injected", False)}
+            {"id": sid, "label": SUITES[sid]["label"], "short": SUITES[sid]["short"],
+             "target": SUITES[sid]["target"], "cases": len(cases), "injected": SUITES[sid].get("injected", False)}
             for sid, cases in suites.items()
         ],
     }
 
 
-def execute_run(suite_cases: list[Case], adapter: BaseAdapter, selected: list[str], llm_judge: bool) -> dict:
+def execute_run(
+    suite_cases: list[Case], adapter: BaseAdapter, selected: list[str], llm_judge: bool, name: str | None = None,
+) -> dict:
     chosen = suite_cases
     if selected:
         wanted = set(selected)
@@ -125,7 +153,7 @@ def execute_run(suite_cases: list[Case], adapter: BaseAdapter, selected: list[st
     if not chosen:
         raise ValueError("筛完没有用例：拒绝生成 100% 通过的假报告")
     with RUN_LOCK:
-        result = run(chosen, adapter, out_dir=RESULTS_DIR, seed=42, llm_judge=llm_judge)
+        result = run(chosen, adapter, out_dir=RESULTS_DIR, seed=42, llm_judge=llm_judge, name=name)
     return {"run_id": result.run_id}
 
 
@@ -212,6 +240,52 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             RESULTS_DIR, CHAT_DIR, self.server.case_index, audit.load_labels(LABELS_FILE), self.server.suite_of,
         )
 
+    def _system_queues(self) -> list[dict]:
+        """系统建议的队列：按入队原因各成一队，现算不落盘（每条用例只看最近一次运行）。"""
+        items = self._queue()["items"]
+        out = []
+        for reason, desc in audit.QUEUE_REASONS.items():
+            mine = [i for i in items if reason in i["reasons"]]
+            if not mine:
+                continue
+            out.append({
+                "id": f"sys-{reason}", "name": SYSTEM_QUEUE_NAMES.get(reason, desc), "rule": desc, "blind": False,
+                "system": True, "total": len(mine), "done": sum(1 for i in mine if i["reviewed"]),
+                "items": [{"run_id": i["run_id"], "case_id": i["case_id"], "trace_key": i["trace_key"],
+                           "done": i["reviewed"], "family": i["family"]} for i in mine],
+            })
+        return out
+
+    def _queues(self) -> list[dict]:
+        labels = audit.load_labels(LABELS_FILE)
+        custom = [audit.queue_view(q, labels) for q in audit.load_queues(QUEUES_FILE)]
+        for q in custom:
+            q["system"] = False
+            for item in q["items"]:
+                item["family"] = audit.family_of(item["case_id"])
+        return sorted(custom, key=lambda q: q["created_at"], reverse=True) + self._system_queues()
+
+    def _post_queues(self, path: str, payload: dict) -> None:
+        if path.endswith("/items"):
+            qid = path.removeprefix("/api/queues/").removesuffix("/items")
+            queue = audit.add_to_queue(QUEUES_FILE, qid, payload.get("items") or [])
+            self._send_json(audit.queue_view(queue, audit.load_labels(LABELS_FILE)))
+            return
+        items, rule = payload.get("items") or [], None
+        sample = payload.get("sample")
+        if isinstance(sample, dict):
+            run_ids = sample.get("run_ids") or []
+            dirs = [self._run_dir(r) for r in run_ids]
+            if not run_ids or None in dirs:
+                raise ValueError("抽样要指定存在的运行")
+            items, rule = audit.sample_items(
+                dirs, self.server.case_index, int(sample.get("n", 40)), int(sample.get("seed", 20261115)),
+            )
+        if not items:
+            raise ValueError("队列里至少要有一条")
+        queue = audit.create_queue(QUEUES_FILE, payload.get("name", ""), items, blind=bool(payload.get("blind")), rule=rule)
+        self._send_json(audit.queue_view(queue, audit.load_labels(LABELS_FILE)))
+
     def _read_json_body(self) -> dict | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -267,6 +341,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_json(detail)
         elif path == "/api/queue":
             self._send_json(self._queue())
+        elif path == "/api/queues":
+            self._send_json({"queues": self._queues()})
         elif path == "/api/trace":
             query = parse_qs(url.query)
             run_id, case_id = ((query.get(k) or [""])[0] for k in ("run", "case"))
@@ -292,11 +368,33 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in ("/api/run", "/api/reviews"):
+        name_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/name", path)
+        queue_route = path == "/api/queues" or re.fullmatch(r"/api/queues/[0-9A-Za-z_-]{1,64}/items", path)
+        if path not in ("/api/run", "/api/reviews") and not name_route and not queue_route:
             self._send_error_json("接口不存在", 404)
             return
         payload = self._read_json_body()
         if payload is None:
+            return
+
+        if name_route:
+            run_id = name_route.group(1)
+            if self._run_dir(run_id) is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            try:
+                name = audit.set_run_name(RESULTS_DIR, run_id, payload.get("name"))
+            except ValueError as exc:
+                self._send_error_json(str(exc))
+                return
+            self._send_json({"run_id": run_id, "name": name})
+            return
+
+        if queue_route:
+            try:
+                self._post_queues(path, payload)
+            except (ValueError, TypeError) as exc:
+                self._send_error_json(str(exc))
             return
 
         if path == "/api/reviews":
@@ -310,6 +408,10 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_json({"label": records[0], "labels": records})
             return
 
+        name = str(payload.get("name") or "").strip() or None
+        if name is not None and not audit._NAME.match(name):
+            self._send_error_json("名字只能用字母、数字和 . _ -，最长 32 位")
+            return
         suite = payload.get("suite", "onegzus")
         if suite not in self.server.suites:
             self._send_error_json(f"未知用例集：{suite}")
@@ -321,7 +423,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         try:
             result = execute_run(
                 self.server.suites[suite], SUITES[suite]["adapter"](), selected,
-                llm_judge=bool(payload.get("llm_judge", True)),
+                llm_judge=bool(payload.get("llm_judge", True)), name=name,
             )
         except ValueError as exc:
             self._send_error_json(str(exc))
@@ -333,13 +435,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    global LABELS_FILE
+    global LABELS_FILE, QUEUES_FILE
     parser = argparse.ArgumentParser(description="AgentLens 审计台")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--labels", type=Path, default=LABELS_FILE, help="人工标注文件（试用复核流程时可指向临时文件）")
+    parser.add_argument("--queues", type=Path, default=QUEUES_FILE, help="标注队列文件（试用时可指向临时文件）")
     args = parser.parse_args()
-    LABELS_FILE = args.labels
+    LABELS_FILE, QUEUES_FILE = args.labels, args.queues
 
     try:
         suites = {sid: load_cases(spec["dir"]) for sid, spec in SUITES.items()}
