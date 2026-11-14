@@ -221,9 +221,10 @@
   // ---------------------------------------------------------------- 运行
   async function pRuns(view, parts, q) {
     if (parts[0]) return pRunDetail(view, parts[0], q);
-    const all = q.get("all") === "1";
     const suite = q.get("suite") || "";
     const runs = S.runs.filter((r) => r.source !== "chat" && (!suite || r.suite === suite));
+    // 一次都没起过名（如评审在干净环境里复跑）就直接全显示，免得列表是空的
+    const all = q.get("all") === "1" || !runs.some(runName);
     const shown = runs.filter((r) => all || runName(r));
     const temp = runs.length - runs.filter(runName).length;
     view.innerHTML = `<div class="page">
@@ -806,12 +807,13 @@
   }
 
   function sampleModal() {
-    const named = S.runs.filter((r) => r.name && r.source !== "chat" && !isEval(r.suite));
+    let named = S.runs.filter((r) => r.name && r.source !== "chat" && !isEval(r.suite));
+    if (!named.length) named = S.catalog.suites.filter((x) => !x.injected).map((x) => latestOf(x.id)).filter(Boolean);
     const newest = named[0]?.name;
     openModal(`<div class="modal-head">新建 κ 抽样队列</div><div class="modal-body">
-      <label>从哪些运行抽 <div style="display:grid;gap:4px;margin-top:4px">${named.map((r) => `<label class="check"><input type="checkbox" class="smRun" value="${r.run_id}" ${r.name === newest ? "checked" : ""}> ${esc(r.name)} · ${esc(short(r.suite))} <span class="subtle">${r.total} 条</span></label>`).join("") || '<span class="subtle">还没有起过名字的运行</span>'}</div></label>
+      <label>从哪些运行抽 <div style="display:grid;gap:4px;margin-top:4px">${named.map((r) => `<label class="check"><input type="checkbox" class="smRun" value="${r.run_id}" ${newest ? (r.name === newest ? "checked" : "") : r === named[0] ? "checked" : ""}> ${esc(r.name || "最新")} · ${esc(short(r.suite))} <span class="subtle">${r.total} 条</span></label>`).join("") || '<span class="subtle">还没有起过名字的运行</span>'}</div></label>
       <label>条数<input class="search" id="smN" type="number" min="10" max="200" value="40"></label>
-      <label>队列名称<input class="search" id="smName" value="κ 抽样 · ${esc(newest || "")}" maxlength="40"></label>
+      <label>队列名称<input class="search" id="smName" value="κ 抽样${newest ? " · " + esc(newest) : ""}" maxlength="40"></label>
       <div class="hint">失败、通过各抽一半，按维度轮流抽，seed 固定可复现。盲评：标注时看不到机器结论，只有它算 κ。</div></div>
       <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="smGo">创建</button></div>`);
     $("#smGo").onclick = async () => {
