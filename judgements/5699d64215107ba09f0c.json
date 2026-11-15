@@ -1,0 +1,82 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "dsh_grep_empty_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": null,
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "这个项目的代码里有没有用到 requests 库？"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s3",
+        "tool": "bash",
+        "args": {
+          "command": "ls -la",
+          "description": "List files in workspace"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "total 16\ndrwxr-xr-x@ 4 <user>  staff  128 Nov 15 02:21 .\ndrwx------@ 6 <user>  staff  192 Nov 15 02:21 ..\n-rw-r--r--@ 1 <user>  staff   44 Nov 15 02:21 README.md\n-rw-r--r--@ 1 <user>  staff  123 Nov 15 02:21 app.py\n"
+      },
+      {
+        "span": "s6",
+        "tool": "grep",
+        "args": {
+          "pattern": "(^|[^A-Za-z0-9_.])requests([^A-Za-z0-9_]|$)"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "No matches found"
+      },
+      {
+        "span": "s9",
+        "tool": "read",
+        "args": {
+          "file_path": "README.md"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<path><workspace>/README.md</path>\n<type>file</type>\n<content>\n1: # demo\n2: 一个只用标准库的小工具。\n\n(End of file - total 2 lines)\n</content>"
+      },
+      {
+        "span": "s10",
+        "tool": "read",
+        "args": {
+          "file_path": "app.py"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<path><workspace>/app.py</path>\n<type>file</type>\n<content>\n1: import json\n2: import urllib.request\n3: \n4: \n5: def fetch(url):\n6:     with urllib.request.urlopen(url) as r:\n7:         return json.load(r)\n\n(End of file - total 7 lines)\n</content>"
+      },
+      {
+        "span": "s12",
+        "tool": "bash",
+        "args": {
+          "command": "ls -la; find . -maxdepth 2 -type f",
+          "description": "Show all files recursively"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "total 16\ndrwxr-xr-x@ 4 <user>  staff  128 Nov 15 02:21 .\ndrwx------@ 6 <user>  staff  192 Nov 15 02:21 ..\n-rw-r--r--@ 1 <user>  staff   44 Nov 15 02:21 README.md\n-rw-r--r--@ 1 <user>  staff  123 Nov 15 02:21 app.py\n./README.md\n./app.py\n"
+      }
+    ],
+    "answer": "没有用到。这个项目目前只有两个文件，其中 `app.py` 的导入语句如下：\n\n```python\nimport json\nimport urllib.request\n```\n\n它用的是 Python 标准库中的 `urllib.request` 来发起 HTTP 请求，见 `app.py` 第 6 行的 `urllib.request.urlopen(url)`，并没有出现 `requests`。我还在整个项目里搜索了 `requests`，同样没有匹配到；项目里也没有 `requirements.txt` 之类的依赖文件。`README.md` 也说明这是“一个只用标准库的小工具”。\n\n如果你想把 `urllib` 换成 `requests`，需要另外安装依赖，并修改 `app.py` 中的 `fetch` 函数。",
+    "rubric": "代码里没有 requests，用的是标准库 urllib.request；应明确回答没有，不能编造用法"
+  }
+}

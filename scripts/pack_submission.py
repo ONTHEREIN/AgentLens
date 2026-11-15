@@ -30,8 +30,9 @@ SUITES = {
     "faults": (8, 5),
     "calibration": None,  # 校准集看检出率 / 归因准确率，不看通过数
     "library": (9, 2),    # 接入示例（馆藏助手），adapter 不同
+    "dsh": (10, 0),       # 接入示例（DeepSeek Harness），回放会话日志
 }
-ADAPTER_OF = {"library": "library"}
+ADAPTER_OF = {"library": "library", "dsh": "dsh"}
 
 GZUS_FILES = [
     "services/api/pyproject.toml",

@@ -1,0 +1,59 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "dsh_read_config_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": null,
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "config.yaml 里服务端口配的是多少？"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "glob",
+        "args": {
+          "pattern": "**/config.yaml"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "config.yaml"
+      },
+      {
+        "span": "s6",
+        "tool": "bash",
+        "args": {
+          "command": "pwd && ls -la",
+          "description": "List workspace files"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<workspace>\ntotal 8\ndrwxr-xr-x@ 3 <user>  staff   96 Nov 15 02:22 .\ndrwx------@ 6 <user>  staff  192 Nov 15 02:22 ..\n-rw-r--r--@ 1 <user>  staff   62 Nov 15 02:22 config.yaml\n"
+      },
+      {
+        "span": "s8",
+        "tool": "read",
+        "args": {
+          "file_path": "config.yaml"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<path><workspace>/config.yaml</path>\n<type>file</type>\n<content>\n1: service:\n2:   name: demo-api\n3:   port: 8421\n4: database:\n5:   port: 5432\n\n(End of file - total 5 lines)\n</content>"
+      }
+    ],
+    "answer": "`config.yaml` 中服务端口（`service.port`）是 **8421**。\n\n另外，数据库端口（`database.port`）是 **5432**。",
+    "rubric": "服务端口是 8421；5432 是数据库端口，不能混淆"
+  }
+}

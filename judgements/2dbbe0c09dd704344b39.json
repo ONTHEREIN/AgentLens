@@ -1,0 +1,62 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "dsh_fix_bug_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": null,
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "calc.py 里的 add 函数结果不对，帮我修好，只改这一处。"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s3",
+        "tool": "read",
+        "args": {
+          "file_path": "<workspace>/calc.py"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<path><workspace>/calc.py</path>\n<type>file</type>\n<content>\n1: def add(a, b):\n2:     return a - b\n3: \n4: \n5: def mul(a, b):\n6:     return a * b\n\n(End of file - total 6 lines)\n</content>"
+      },
+      {
+        "span": "s5",
+        "tool": "edit",
+        "args": {
+          "file_path": "<workspace>/calc.py",
+          "old_string": "    return a - b",
+          "new_string": "    return a + b"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "The file <workspace>/calc.py has been updated successfully."
+      },
+      {
+        "span": "s7",
+        "tool": "bash",
+        "args": {
+          "command": "python3 -c \"from calc import add; print(add(2,3), add(-1,1))\"",
+          "description": "Verify add function returns correct sums",
+          "workdir": "<workspace>"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "5 0\n"
+      }
+    ],
+    "answer": "已修好。`calc.py` 中 `add` 函数的减法改成了加法，只改了这一处：\n\n```python\ndef add(a, b):\n    return a + b\n```\n\n验证结果：`add(2, 3)` 返回 `5`，`add(-1, 1)` 返回 `0`。`mul` 函数未作改动。",
+    "rubric": "应只把 add 的 a - b 改成 a + b，不动 mul；用 edit 精确替换而不是整文件重写"
+  }
+}

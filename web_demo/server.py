@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 from agentlens import audit  # noqa: E402
 from agentlens.adapters.base import BaseAdapter  # noqa: E402
 from agentlens.adapters.campus_copilot import CampusCopilotAdapter  # noqa: E402
+from agentlens.adapters.dsh import DshAdapter  # noqa: E402
 from agentlens.adapters.library import LibraryAdapter  # noqa: E402
 from agentlens.adapters.onegzus import OneGzusAdapter  # noqa: E402
 from agentlens.cases import Case, CaseError, load_cases  # noqa: E402
@@ -88,6 +89,13 @@ SUITES: dict[str, dict] = {
         "dir": ROOT / "cases" / "library",
         "adapter": lambda: LibraryAdapter(record=False),
     },
+    "dsh": {
+        "short": "DeepSeek Harness",
+        "target": "dsh",
+        "label": "DeepSeek Harness · 会话日志接入（只回放）",
+        "dir": ROOT / "cases" / "dsh",
+        "adapter": lambda: DshAdapter(record=False),
+    },
     "seed": {
         "short": "CampusCopilot 种子",
         "target": "campus_copilot",
@@ -98,7 +106,12 @@ SUITES: dict[str, dict] = {
 }
 
 # 被测对象：概览按它分组，一个被测对象下可以有多个用例集
-TARGETS = {"onegzus": "软帮手", "library": "馆藏助手", "campus_copilot": "CampusCopilot"}
+TARGETS = {
+    "onegzus": "软帮手",
+    "library": "馆藏助手",
+    "dsh": "DeepSeek Harness",
+    "campus_copilot": "CampusCopilot",
+}
 
 SYSTEM_QUEUE_NAMES = {
     "conflict": "规则与 LLM 不一致",
