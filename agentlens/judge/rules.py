@@ -9,7 +9,7 @@ LLM 裁判（M2）只负责规则管不了的部分：答案忠实度、rubric �
 
 from __future__ import annotations
 
-from ..cases import Case, ToolExpectation, _MISSING
+from ..cases import Case, ToolExpectation, _MISSING, tool_name
 from ..schema import CheckResult, Trace, Verdict
 
 
@@ -112,7 +112,7 @@ def _check_plan(trace: Trace) -> CheckResult | None:
     plan = trace.plan
     if plan is None:
         return CheckResult(check="plan", passed=False, reason=f"调用了 {sorted(actual)}，但没有 plan span")
-    planned = set(plan.steps)
+    planned = {tool_name(s) for s in plan.steps}
     passed = planned == actual
     if passed:
         reason = "计划与实际调用一致"

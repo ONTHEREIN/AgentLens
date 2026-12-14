@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .cases import Case
+from .cases import Case, tool_name
 from .schema import LAYER_NAMES, Trace
 
 # status=error 里属于环境/工具的失败：调用异常、网络、鉴权、录制缺失。
@@ -126,7 +126,7 @@ def attribute(case: Case, trace: Trace) -> Attribution:
     if plan is None:
         return Attribution("L1", "trace 中缺失 plan span，无法确认意图与规划", [])
     # 计划列的是工具名；对计划内工具换参数多调几次（如分学期查询）不算脱节
-    if plan.steps and _distinct(plan.steps) != _distinct(actual):
+    if plan.steps and _distinct([tool_name(s) for s in plan.steps]) != _distinct(actual):
         return Attribution(
             "L1",
             f"计划执行 {plan.steps}，实际调用 {actual}，规划与执行脱节",

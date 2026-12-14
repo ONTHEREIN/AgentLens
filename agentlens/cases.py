@@ -60,6 +60,20 @@ class _Missing:
 _MISSING = _Missing()
 
 
+_STEP_TOOL = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def tool_name(step: str) -> str:
+    """把 plan step 归一成工具名。
+
+    plan 里可能写裸工具名（`search_books`），也可能写成带参数的调用形式
+    （`get_grades(year=2025, term=2)`）。只取前导标识符，避免同一个工具因为
+    写法不同被当成两个。
+    """
+    m = _STEP_TOOL.match(step or "")
+    return m.group(1) if m else (step or "").strip()
+
+
 class ToolExpectation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
