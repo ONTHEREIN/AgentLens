@@ -116,6 +116,53 @@ kbd { font-family: var(--mono); font-size: 10.5px; color: var(--fg-subtle); bord
 .src { font-size: 10.5px; font-weight: 600; letter-spacing: .02em; padding: 1px 5px; border-radius: 3px; background: var(--bg-muted); color: var(--fg-muted); }
 .neq { color: var(--warn); font-weight: 700; }
 .layer { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+/* 第四类「证据不足」：不参与配色，用中性的虚线段 —— 它不是成功也不是失败 */
+.badge.unknown { background: var(--bg); border: 1px dashed var(--border-strong); color: var(--fg-subtle); }
+.badge.vb b { font-weight: 700; margin-right: 1px; }
+
+/* ---------------------------------------------------------------- 缺陷 · 闭环审计 */
+.vstrip { border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 16px; }
+.vstrip.inconclusive { border-style: dashed; border-color: var(--border-strong); }
+.vhead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.vhead .vdesc { color: var(--fg-muted); }
+.vstrip.inconclusive .vhead .vdesc { color: var(--fg-subtle); }
+.vnums { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--border); border-radius: var(--radius); margin-top: 12px; }
+.vnum { padding: 10px 12px; border-right: 1px solid var(--border); min-width: 0; }
+.vnum:last-child { border-right: 0; }
+.vnum .k { color: var(--fg-muted); font-size: 12px; }
+.vnum .v { font-size: 22px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.vnum .v small { font-size: 12px; font-weight: 500; color: var(--fg-subtle); }
+.vfoot { color: var(--fg-subtle); font-size: 11.5px; margin-top: 10px; }
+
+.tl { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.tl-step { border-bottom: 1px solid var(--border); }
+.tl-step:last-child { border-bottom: 0; }
+.tl-row { display: grid; grid-template-columns: 22px 76px 1fr auto; align-items: center; gap: 10px; padding: 9px 14px; }
+.tl-no { width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--border-strong); display: grid; place-items: center; font-size: 11px; color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
+.tl-step.done .tl-no { border-color: var(--fg); color: var(--fg); font-weight: 600; }
+.tl-step.unknown .tl-no { border-style: dashed; border-color: var(--warn); color: var(--warn); }
+.tl-name { font-weight: 500; }
+.tl-sum { color: var(--fg-muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-step.none .tl-name, .tl-step.none .tl-sum { color: var(--fg-subtle); font-weight: 400; }
+.tl-step.unknown .tl-sum { color: var(--warn); }
+.tl-toggle { flex-shrink: 0; }
+.tl-toggle:disabled { opacity: .5; }
+.tl-body { padding: 0 14px 14px 46px; }
+.tl-body .kv { grid-template-columns: 92px 1fr; }
+.tl-body pre.code { margin-top: 8px; }
+.strip { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.chip.ok { background: var(--pass-soft); color: var(--pass); }
+.chip.bad { background: var(--fail-soft); color: var(--fail); }
+.tri .c { text-align: center; width: 66px; }
+.tri tfoot td { padding: 7px 12px; border-top: 1px solid var(--border); background: var(--bg-subtle); font-weight: 500; }
+.own { color: var(--accent); font-weight: 500; }
+.drift { color: var(--warn); }
+@media (max-width: 900px) {
+  .vnums { grid-template-columns: repeat(2, 1fr); }
+  .vnum:nth-child(2) { border-right: 0; }
+  .tl-row { grid-template-columns: 22px 1fr auto; }
+  .tl-row .tl-sum { grid-column: 1 / -1; order: 3; }
+}
 
 /* ---------------------------------------------------------------- tables */
 .table-wrap { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }

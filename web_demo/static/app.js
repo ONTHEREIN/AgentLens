@@ -117,7 +117,7 @@
       view.onchange = null;
       view.innerHTML = `<div class="loading">加载中…</div>`;
       try {
-        const render = { overview: pOverview, runs: pRuns, traces: pTraces, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators }[page] || pOverview;
+        const render = { overview: pOverview, runs: pRuns, traces: pTraces, defects: pDefects, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators }[page] || pOverview;
         await render(view, parts.slice(1), q);
       } catch (e) {
         view.innerHTML = `<div class="page"><div class="empty">加载失败：${esc(e.message)}</div></div>`;
@@ -604,6 +604,202 @@
     </div>`;
     $$("[data-t]", view).forEach((b) => (b.onclick = () => setQuery({ tab: b.dataset.t })));
     $$("tr[data-tab]", view).forEach((r) => (r.onclick = () => setQuery({ tab: r.dataset.tab })));
+  }
+
+  // ---------------------------------------------------------------- 缺陷 · 闭环审计
+  // 一条缺陷一个页面：发现 → 归因 → 候选补丁 → 三方对照 → 裁决 → 人工审批（SPEC F8）。
+  // 四类结论全站一套词，只在 VERDICTS 里定义一次；证据不足不参与配色。
+  const VERDICTS = {
+    fixed: { label: "修复有效", glyph: "✓", cls: "pass" },
+    fluctuation: { label: "自然波动", glyph: "≈", cls: "warn" },
+    regression: { label: "新增回归", glyph: "✕", cls: "fail" },
+    inconclusive: { label: "证据不足", glyph: "?", cls: "unknown" },
+  };
+  const verdictBadge = (v) => {
+    const m = VERDICTS[v];
+    return m ? `<span class="badge ${m.cls} vb"><b>${m.glyph}</b> ${m.label}</span>` : "";
+  };
+  const STEPS = [
+    { key: "reproduce", name: "发现" },
+    { key: "attribution", name: "归因" },
+    { key: "patch", name: "候选补丁" },
+    { key: "verification", name: "三方对照" },
+    { key: "decision", name: "裁决" },
+    { key: "approval", name: "人工审批" },
+  ];
+  // null / undefined = 字段没给；空串与空数组另算，避免「0」和「未知」混在一起
+  const fieldOr = (v, ph = "字段未提供") => (v == null || v === "" ? `<span class="subtle">${ph}</span>` : esc(v));
+  const passCount = (rows, k) => (rows || []).filter((r) => r && r[k] === true).length;
+
+  // 列表与详情都先看闭环接口；接口还没上线时退回 catalog 里的缺陷表，并明说原因
+  async function fetchDefects() {
+    try { return { ok: true, data: await api("/api/defects") }; }
+    catch (e) { return { ok: false, error: e.message }; }
+  }
+  const apiMissingNote = (err) => `<div class="note-line">闭环接口 <code>GET /api/defects</code> 尚未提供（${esc(err)}）。下面是缺陷清单本身，闭环各阶段一律显示为「未发生」，不补占位数据。</div>`;
+
+  async function pDefects(view, parts, q) {
+    if (parts[0]) return pDefectDetail(view, parts[0], q);
+    const res = await fetchDefects();
+    const list = res.ok ? (res.data.defects || []) : (S.catalog.defects || []).map((d) => ({ ...d, object: "软帮手" }));
+    const target = q.get("object") || "";
+    const shown = list.filter((d) => !target || d.object === target);
+    const objects = [...new Set(list.map((d) => d.object).filter(Boolean))];
+    view.innerHTML = `<div class="page">
+      <div class="page-head"><div><h1>缺陷</h1><div class="meta"><span>一条缺陷一页，从发现走到审批，每步都能展开原始证据</span></div></div></div>
+      ${res.ok ? "" : apiMissingNote(res.error)}
+      <div class="filters">${objects.length > 1 ? `<div class="seg">${["", ...objects].map((o) => `<a href="#/defects${o ? `?object=${encodeURIComponent(o)}` : ""}" class="${o === target ? "on" : ""}">${esc(o || "全部")}</a>`).join("")}</div>` : ""}</div>
+      <div class="table-wrap"><table class="t"><thead><tr><th>编号</th><th>缺陷</th><th>被测对象</th><th>归因层</th><th>严重度</th><th>闭环结论</th><th>最近更新</th></tr></thead><tbody>
+      ${shown.map((d) => `<tr data-href="#/defects/${encodeURIComponent(d.id)}">
+        <td class="mono">${esc(d.id)}</td>
+        <td class="wrap">${fieldOr(d.title)}</td>
+        <td class="muted">${fieldOr(d.object)}</td>
+        <td><span class="layer">${fieldOr(d.layer)}</span> <span class="muted">${esc(layerName(d.layer) || "")}</span></td>
+        <td class="muted">${fieldOr(d.severity)}</td>
+        <td>${d.verdict ? verdictBadge(d.verdict) : `<span class="subtle">未进行闭环</span>`}</td>
+        <td class="muted num">${d.updated_at ? time(d.updated_at) : `<span class="subtle">—</span>`}</td></tr>`).join("") ||
+        `<tr><td colspan="7" class="empty">还没有缺陷</td></tr>`}
+      </tbody></table><div class="t-foot">${shown.length} 条缺陷${res.ok ? "" : " · 数据来自 catalog，不含馆藏助手 LIB- 号段"}</div></div>
+    </div>`;
+  }
+
+  function stepSummary(f, key) {
+    if (key === "reproduce") {
+      const r = f.reproduce;
+      const bad = (r.results || []).filter((x) => !x.passed).length;
+      return `${bad}/${r.attempts ?? (r.results || []).length} 复现 · ${r.case_id}`;
+    }
+    if (key === "attribution") {
+      const a = f.attribution;
+      if (!(a.evidence_refs || []).length) return `${a.layer} · 无支撑 span`;
+      return `${a.layer} · ${a.reason || ""}`;
+    }
+    if (key === "patch") {
+      const p = f.patch;
+      return `${p.target_path} · ${p.only_copy === false ? "未标隔离副本" : "仅作用于隔离副本"}`;
+    }
+    if (key === "verification") {
+      const v = f.verification;
+      return `${(v.per_case || []).length} 条 × 3 组 · n=${v.n ?? "—"}`;
+    }
+    if (key === "decision") return `${VERDICTS[f.verification?.verdict]?.label || "未裁决"} · n=${f.verification?.n ?? "—"}`;
+    if (key === "approval") return f.approval.decision;
+    return "";
+  }
+
+  function stepBody(f, key) {
+    if (key === "reproduce") {
+      const r = f.reproduce;
+      return `<dl class="kv">
+        <dt>用例</dt><dd class="mono">${fieldOr(r.case_id)}</dd>
+        <dt>复现</dt><dd>${fieldOr(r.attempts)} 次尝试 · ${(r.results || []).filter((x) => !x.passed).length} 次失败</dd>
+        <dt>首次发现</dt><dd class="muted num">${fieldOr(f.discovered_at)}</dd></dl>
+        ${(r.results || []).length ? `<div class="strip">${r.results.map((x, i) => `<a class="chip ${x.passed ? "ok" : "bad"}" href="#/runs/${encodeURIComponent(x.run_id || "")}" title="第 ${i + 1} 次 · ${x.passed ? "通过" : "失败"}">${x.passed ? "✓" : "✕"} ${esc((x.at || "").slice(5, 16))}</a>`).join("")}</div>` : ""}`;
+    }
+    if (key === "attribution") {
+      const a = f.attribution;
+      const refs = a.evidence_refs || [];
+      return `<dl class="kv"><dt>归因层</dt><dd><span class="layer">${fieldOr(a.layer)}</span> <span class="muted">${esc(layerName(a.layer) || "")}</span></dd>
+        <dt>理由</dt><dd>${fieldOr(a.reason)}</dd></dl>
+        ${refs.length ? `<div class="strip">${refs.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>`
+          : `<div class="note-line">这一层没有任何支撑 span。层名是结论，span 才是证据——按约定本步判「证据不足」，不按已归因显示。</div>`}`;
+    }
+    if (key === "patch") {
+      const p = f.patch;
+      const same = p.checksum_before && p.checksum_after ? p.checksum_before === p.checksum_after : null;
+      return `<dl class="kv"><dt>修改点</dt><dd class="mono">${fieldOr(p.target_path)}</dd>
+        <dt>理由</dt><dd>${fieldOr(p.rationale)}</dd>
+        <dt>影响面</dt><dd>${fieldOr(p.impact)}</dd>
+        <dt>回滚到</dt><dd class="mono">${fieldOr(p.revert_to)}</dd>
+        <dt>原版校验和</dt><dd class="mono">${same == null ? `<span class="subtle">字段未提供</span>` : same ? `${esc(p.checksum_after)} <span class="badge pass">未变</span>` : `<span class="badge fail">已变</span>`}</dd></dl>
+        ${p.diff ? `<pre class="code">${esc(p.diff)}</pre>` : ""}`;
+    }
+    if (key === "verification") {
+      const v = f.verification;
+      const rows = v.per_case || [];
+      const sameAsCandidate = (r) => r.control === r.candidate;
+      return `<div class="table-wrap"><table class="t tri"><thead><tr><th>用例</th><th class="c">基线</th><th class="c">候选</th><th class="c">对照</th><th>差异归因</th></tr></thead><tbody>
+        ${rows.map((r) => {
+          const own = r.candidate === true && r.baseline === false && r.control === false;
+          const drift = r.candidate === true && r.control === true;
+          return `<tr style="cursor:default"><td class="mono wrap">${esc(r.case_id)}</td><td class="c">${mark(r.baseline)}</td><td class="c">${mark(r.candidate)}</td><td class="c">${mark(r.control)}</td>
+            <td>${own ? `<span class="own">候选独有</span>` : drift ? `<span class="drift">对照组也通过 · 不可归因</span>` : sameAsCandidate(r) ? `<span class="subtle">—</span>` : ""}</td></tr>`;
+        }).join("") || `<tr><td colspan="5" class="empty">没有逐条明细</td></tr>`}
+      </tbody><tfoot><tr><td>合计</td><td class="c num">${passCount(rows, "baseline")}/${rows.length}</td><td class="c num">${passCount(rows, "candidate")}/${rows.length}</td><td class="c num">${passCount(rows, "control")}/${rows.length}</td>
+        <td class="subtle">${driftCount(rows)} 条对照也通过</td></tr></tfoot></table></div>
+        <dl class="kv" style="margin-top:10px"><dt>运行</dt><dd class="mono">${fieldOr(v.baseline_run)} · ${fieldOr(v.candidate_run)} · ${fieldOr(v.control_run)}</dd></dl>`;
+    }
+    if (key === "decision") {
+      const v = f.verification || {};
+      const enough = v.n == null || v.threshold == null ? null : v.n >= v.threshold;
+      return `<dl class="kv"><dt>结论</dt><dd>${verdictBadge(v.verdict) || `<span class="subtle">未裁决</span>`}</dd>
+        <dt>样本量</dt><dd>${fieldOr(v.n)} ${v.threshold != null ? `/ 门槛 ${v.threshold}` : ""} ${enough === false ? `<span class="badge unknown">未达门槛</span>` : ""}</dd>
+        <dt>回归项</dt><dd>${(v.regressions || []).length ? (v.regressions || []).map((x) => `<span class="chip">${esc(x)}</span>`).join("") : `<span class="subtle">${v.regressions ? "无" : "字段未提供"}</span>`}</dd></dl>`;
+    }
+    if (key === "approval") {
+      const a = f.approval;
+      return `<dl class="kv"><dt>审批人</dt><dd>${fieldOr(a.by)}</dd><dt>时间</dt><dd class="num">${fieldOr(a.at)}</dd>
+        <dt>结论</dt><dd>${fieldOr(a.decision)}</dd><dt>备注</dt><dd>${fieldOr(a.note)}</dd></dl>`;
+    }
+    return "";
+  }
+  const mark = (v) => (v === true ? `<span class="up">✓</span>` : v === false ? `<span class="down">✕</span>` : `<span class="subtle">?</span>`);
+  const driftCount = (rows) => (rows || []).filter((r) => r.candidate === true && r.control === true).length;
+
+  async function pDefectDetail(view, id, q) {
+    const res = await fetchDefects();
+    let f = null;
+    if (res.ok) f = (res.data.defects || []).find((d) => d.id === id) || null;
+    if (!f && !res.ok) f = (S.catalog.defects || []).find((d) => d.id === id) || null;
+    if (!f) { view.innerHTML = `<div class="page"><div class="empty">没有 ${esc(id)} 这条缺陷 · <a href="#/defects" style="color:var(--accent)">返回缺陷列表</a></div></div>`; return; }
+    const v = f.verification || null;
+    const rows = v?.per_case || [];
+    // 阶段对象整个缺席 = 未发生；给了对象但字段空 = 字段未提供。两者不能混成同一句话。
+    const state = (k) => {
+      if (k === "decision") return v?.verdict ? "done" : "none";
+      if (k === "attribution" && f.attribution && !(f.attribution.evidence_refs || []).length) return "unknown";
+      return f[k] ? "done" : "none";
+    };
+    const summaryOf = (k) => (state(k) === "none" ? "未发生" : stepSummary(f, k));
+    const doneCount = STEPS.filter((s) => state(s.key) === "done").length;
+    view.innerHTML = `<div class="page">
+      <div class="page-head"><div>
+        <div class="crumbs"><a href="#/defects">缺陷</a> / ${esc(f.id)}</div>
+        <h1>${fieldOr(f.title)}</h1>
+        <div class="meta"><span class="mono">${esc(f.id)}</span><span class="sep">·</span><span>${fieldOr(f.object)}</span><span class="sep">·</span>
+          <span class="layer">${esc(f.layer || "—")}</span><span>${esc(layerName(f.layer) || "")}</span><span class="sep">·</span>
+          <span>${f.round != null ? `第 ${f.round} 轮` : "未进行闭环"}</span></div>
+      </div><div class="actions">${v?.verdict ? verdictBadge(v.verdict) : `<span class="badge unknown vb"><b>?</b> 未裁决</span>`}</div></div>
+      ${res.ok ? "" : apiMissingNote(res.error)}
+      <div class="vstrip${v?.verdict === "inconclusive" ? " inconclusive" : ""}">
+        <div class="vhead">${v?.verdict ? verdictBadge(v.verdict) : `<span class="badge unknown vb"><b>?</b> 未裁决</span>`}
+          <span class="vdesc">${v?.verdict === "inconclusive" ? "样本量、对照或录制不足以判断补丁效果 —— 这不是失败，也不是成功。" : v ? `样本 n=${v.n ?? "—"}${v.threshold != null ? `，门槛 ${v.threshold}` : ""}` : "本次闭环还没有走到裁决这一步。"}</span></div>
+        <div class="vnums">
+          <div class="vnum"><div class="k">目标缺陷 · 基线</div><div class="v">${rows.length ? `${passCount(rows, "baseline")}<small>/${rows.length}</small>` : "—"}</div></div>
+          <div class="vnum"><div class="k">目标缺陷 · 候选</div><div class="v">${rows.length ? `${passCount(rows, "candidate")}<small>/${rows.length}</small>` : "—"}</div></div>
+          <div class="vnum"><div class="k">无改动对照</div><div class="v">${rows.length ? `${passCount(rows, "control")}<small>/${rows.length}</small>` : "—"}</div></div>
+          <div class="vnum"><div class="k">回归集新增失败</div><div class="v">${v ? (v.regressions || []).length : "—"}</div></div>
+        </div>
+        <div class="vfoot">三组并列才能看出「通过是不是补丁带来的」。只有一个汇总通过率的页面会重演 D-012 的误判。</div>
+      </div>
+      <div class="tl">
+        ${STEPS.map((s, i) => `<div class="tl-step ${state(s.key)}" data-step="${s.key}">
+          <div class="tl-row">
+            <span class="tl-no">${i + 1}</span><span class="tl-name">${s.name}</span>
+            <span class="tl-sum">${esc(summaryOf(s.key))}</span>
+            <button class="btn ghost sm tl-toggle" data-toggle="${s.key}" ${state(s.key) === "none" ? "disabled" : ""}>展开</button>
+          </div>
+          <div class="tl-body" data-body="${s.key}" hidden></div>
+        </div>`).join("")}
+      </div>
+      <div class="t-foot" style="border:0;background:none;padding:8px 0 0">${doneCount} / ${STEPS.length} 步已完成${f.run_id ? ` · 运行 <span class="mono">${esc(f.run_id)}</span>` : ""}</div>
+    </div>`;
+    $$("[data-toggle]", view).forEach((b) => (b.onclick = () => {
+      const body = $(`[data-body="${b.dataset.toggle}"]`, view);
+      if (!body.innerHTML) body.innerHTML = stepBody(f, b.dataset.toggle);
+      body.hidden = !body.hidden;
+      b.textContent = body.hidden ? "展开" : "收起";
+    }));
   }
 
   // ---------------------------------------------------------------- 追踪抽屉
