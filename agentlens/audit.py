@@ -239,6 +239,10 @@ def judge_chat_trace(raw: dict[str, Any], config: JudgeConfig | None) -> dict[st
         checks=checks, llm_score=llm_score, judge_degraded=degraded,
     )
     if trace.verdict.rule == "fail":
+        # 线上对话与离线归因的已知差异（2026-12-15，行为有意保持不动）：
+        # 这里没有用例的 expect，只能判执行状态与忠实度，所以 status != ok 一律记 L0。
+        # 离线 attribute() 已改为「error 但工具与观测正常、无环境类异常 → 下探 L1（轮数耗尽/不收敛）」；
+        # 线上路径暂不跟随，等真实重录里出现同类轮数耗尽的样本、能证明工具侧确实正常后再定。
         if trace.status != "ok":
             trace.layer, trace.layer_reason = "L0", f"执行未正常完成（status={trace.status}）"
         else:
