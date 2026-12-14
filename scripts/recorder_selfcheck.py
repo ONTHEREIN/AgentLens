@@ -164,6 +164,35 @@ def check_format1(tmp: Path) -> None:
     print("  6. format 1 兼容：旧文件读回不报错、不要求 recorded_at")
 
 
+def check_exhausted_is_not_guard(tmp: Path) -> None:
+    """录制有 replies 但 agent 还要：是录制不足，不是护栏失效，不许套 guard_expected。"""
+    rec_dir = tmp / "recordings" / "exhaust"
+    rec_dir.mkdir(parents=True)
+    c = case("sc_exhaust_001", ["查一下机器学习"])
+    user = c.input.messages[0].content
+    plan_reply = {
+        "content": None,
+        "tool_calls": [{"id": "c1", "name": "make_plan",
+                        "arguments": json.dumps({"intent": "查书", "steps": ["search_books"]},
+                                                ensure_ascii=False)}],
+        "reasoning": None, "prompt_tokens": 3, "completion_tokens": 2, "latency_ms": 5,
+    }
+    payload = {
+        "format": 2, "case_id": c.id, "model": "selfcheck@v0",
+        "input_sha": _turns_input_sha([user], DEFAULT_TODAY, None),
+        "harness_sha": _sha16(_harness(DEFAULT_TODAY)), "harness": _harness(DEFAULT_TODAY),
+        "turns": [{"turn": 1, "user": user,
+                   "prefix_sha": _prefix_sha([{"role": "user", "content": user}], DEFAULT_TODAY, None),
+                   "replies": [plan_reply]}],
+    }
+    (rec_dir / f"{c.id}.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    out = LibraryAdapter(record=False, recordings_dir=rec_dir).invoke(c, run_id="selfcheck")
+    assert out.status == "error", out.status
+    assert "guard_expected_failed" not in out.meta, out.meta
+    assert "ReplayExhausted:" in str(out.meta.get("error")), out.meta
+    print("  8. 录制不足：有 replies 仍耗尽 → status=error，不套 guard_expected")
+
+
 def check_root_guards(tmp: Path) -> None:
     saved = os.environ.pop("AGENTLENS_RECORDINGS_DIR", None)
     try:
@@ -204,7 +233,8 @@ def main() -> int:
         check_invalid(tmp)
         check_format1(tmp)
         check_root_guards(tmp)
-    print("recorder selfcheck: OK（六条 + 录制根闸门）")
+        check_exhausted_is_not_guard(tmp)
+    print("recorder selfcheck: OK（六条 + 录制根闸门 + 录制不足边界）")
     return 0
 
 

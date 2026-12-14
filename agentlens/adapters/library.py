@@ -380,8 +380,8 @@ def _guard_summary(turns: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _replay_exhausted(result: Any) -> bool:
-    """library_agent.run 会吞掉 chat 异常；只有错误文本能说明是回放队列空了。"""
-    return result.status == "error" and "ReplayExhausted" in str(result.error or "")
+    """library_agent.run 会吞掉 chat 异常；只认固定前缀，避免提到该串的其他异常被误判。"""
+    return result.status == "error" and str(result.error or "").startswith("ReplayExhausted:")
 
 
 def _guard_expected_output(
