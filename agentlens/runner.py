@@ -6,10 +6,14 @@ trace 先落盘、再统计 —— 顺序不能反：报告里的每个数字都
 from __future__ import annotations
 
 import json
+import re
 import secrets
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Iterator
 
 from .adapters.base import BaseAdapter
 from .attribute import attribute
@@ -22,6 +26,55 @@ from .schema import Trace
 
 def new_run_id() -> str:
     return f"{datetime.now().strftime('%Y%m%d-%H%M')}-{secrets.token_hex(2)}"
+
+
+CLEANUP_LOG_LIMIT = 200
+_HEADER = re.compile(r"^# 累计 (\d+) 条")
+
+
+def _log_cleanup(out_dir: Path, action: str, run_dir: Path, exc: BaseException) -> None:
+    """清理/保留记录写 results/.cleanup.log：先记账再删除，删失败也留得下痕迹。
+
+    文件头固定累计条数（截断只丢正文，不丢计数），正文只留最近 200 条。
+    """
+    log = out_dir / ".cleanup.log"
+    lines = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+    total = 0
+    entries: list[str] = []
+    for line in lines:
+        match = _HEADER.match(line)
+        if match:
+            total = int(match.group(1))
+        elif line.strip():
+            entries.append(line)
+    if not total:
+        total = len(entries)
+    total += 1
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    entries = (entries + [f"{stamp}\t{action}\t{run_dir}\t{type(exc).__name__}\t{run_dir.name}"])[-CLEANUP_LOG_LIMIT:]
+    log.write_text("\n".join([f"# 累计 {total} 条，最近更新 {stamp}", *entries]) + "\n", encoding="utf-8")
+
+
+@contextmanager
+def _run_dir_guard(out_dir: Path, run_id: str) -> Iterator[Path]:
+    """本次新建的运行目录在异常退出时清理，但只清仍为空的目录。
+
+    非空目录是排查现场，保留并在 stderr 点名；已存在的同名目录一律不碰。
+    """
+    run_dir = out_dir / run_id
+    created = not run_dir.exists()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        yield run_dir
+    except BaseException as exc:
+        if created and run_dir.is_dir():
+            if any(run_dir.iterdir()):
+                _log_cleanup(out_dir, "保留非空目录", run_dir, exc)
+                print(f"运行异常，保留非空目录以便排查：{run_dir}（{type(exc).__name__}）", file=sys.stderr)
+            else:
+                _log_cleanup(out_dir, "清理", run_dir, exc)
+                run_dir.rmdir()
+        raise
 
 
 @dataclass
@@ -103,63 +156,61 @@ def run(
     name: str | None = None,
 ) -> RunResult:
     run_id = new_run_id()
-    run_dir = out_dir / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    with _run_dir_guard(out_dir, run_id) as run_dir:
+        result = RunResult(run_id=run_id, out_dir=run_dir, name=(name or "").strip() or None)
+        judge_config = JudgeConfig.load() if llm_judge else None
 
-    result = RunResult(run_id=run_id, out_dir=run_dir, name=(name or "").strip() or None)
-    judge_config = JudgeConfig.load() if llm_judge else None
+        for case in cases:
+            multi_turn = bool(case.expect.turns)
+            for _ in range(repeat):
+                outputs = adapter.invoke_turns(case, run_id=run_id)
+                for index, out in enumerate(outputs, start=1):
+                    trace = Trace(
+                        run_id=run_id,
+                        case_id=case.id,
+                        adapter=adapter.name,
+                        # 多轮：一个会话下按轮串多条 trace；单轮保持 turn=0 / conversation_id=None
+                        conversation_id=f"{run_id}:{case.id}" if multi_turn else None,
+                        turn=index if multi_turn else 0,
+                        seed=seed,
+                        model=adapter.model,
+                        status=out.status,  # type: ignore[arg-type]
+                        answer=out.answer,
+                        spans=out.spans,
+                        tokens=out.tokens,
+                        latency_ms=out.latency_ms,
+                        meta=out.meta,
+                    )
+                    trace.verdict = judge(case, trace)
+                    if llm_judge and trace.verdict.rule != "skip" and applicable(case, trace):
+                        # 双轨判定：规则轨之后补语义轨；无法判定时只标记降级，不算失败
+                        judged = judge_faithfulness(case, trace, judge_config)
+                        if judged is None:
+                            trace.verdict.judge_degraded = True
+                        else:
+                            check, score = judged
+                            trace.verdict.checks.append(check)
+                            trace.verdict.llm_score = score
+                            if not check.passed:
+                                trace.verdict.rule = "fail"
 
-    for case in cases:
-        multi_turn = bool(case.expect.turns)
-        for _ in range(repeat):
-            outputs = adapter.invoke_turns(case, run_id=run_id)
-            for index, out in enumerate(outputs, start=1):
-                trace = Trace(
-                    run_id=run_id,
-                    case_id=case.id,
-                    adapter=adapter.name,
-                    # 多轮：一个会话下按轮串多条 trace；单轮保持 turn=0 / conversation_id=None
-                    conversation_id=f"{run_id}:{case.id}" if multi_turn else None,
-                    turn=index if multi_turn else 0,
-                    seed=seed,
-                    model=adapter.model,
-                    status=out.status,  # type: ignore[arg-type]
-                    answer=out.answer,
-                    spans=out.spans,
-                    tokens=out.tokens,
-                    latency_ms=out.latency_ms,
-                    meta=out.meta,
-                )
-                trace.verdict = judge(case, trace)
-                if llm_judge and trace.verdict.rule != "skip" and applicable(case, trace):
-                    # 双轨判定：规则轨之后补语义轨；无法判定时只标记降级，不算失败
-                    judged = judge_faithfulness(case, trace, judge_config)
-                    if judged is None:
-                        trace.verdict.judge_degraded = True
-                    else:
-                        check, score = judged
-                        trace.verdict.checks.append(check)
-                        trace.verdict.llm_score = score
-                        if not check.passed:
-                            trace.verdict.rule = "fail"
+                    if trace.verdict.rule == "fail":
+                        att = attribute(case, trace)
+                        trace.layer = att.layer  # type: ignore[assignment]
+                        trace.layer_reason = att.reason
+                        trace.layer_evidence = att.evidence
 
-                if trace.verdict.rule == "fail":
-                    att = attribute(case, trace)
-                    trace.layer = att.layer  # type: ignore[assignment]
-                    trace.layer_reason = att.reason
-                    trace.layer_evidence = att.evidence
+                    result.pairs.append((case, trace))
 
-                result.pairs.append((case, trace))
+        # 落盘：traces.jsonl 是唯一真相源，报告由它二次生成；多轮按 (case_id, turn) 排序
+        with (run_dir / "traces.jsonl").open("w", encoding="utf-8") as fh:
+            for _, trace in sorted(result.pairs, key=lambda pair: (pair[0].id, pair[1].turn)):
+                fh.write(json.dumps(trace.dump(), ensure_ascii=False) + "\n")
 
-    # 落盘：traces.jsonl 是唯一真相源，报告由它二次生成；多轮按 (case_id, turn) 排序
-    with (run_dir / "traces.jsonl").open("w", encoding="utf-8") as fh:
-        for _, trace in sorted(result.pairs, key=lambda pair: (pair[0].id, pair[1].turn)):
-            fh.write(json.dumps(trace.dump(), ensure_ascii=False) + "\n")
-
-    (run_dir / "summary.json").write_text(
-        json.dumps(result.summary(), ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return result
+        (run_dir / "summary.json").write_text(
+            json.dumps(result.summary(), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return result
 
 
 def load_run(path: Path) -> list[dict]:

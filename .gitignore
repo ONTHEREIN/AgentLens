@@ -3,7 +3,7 @@ __pycache__/
 .venv/
 .DS_Store
 
-# 本地运行产物与其他工具的会话记录
+# 本地运行产物与其他工具的会话记录；results/.cleanup.log 是失败清理的运行痕迹（本地保留）
 results/
 .workbuddy/
 .env*

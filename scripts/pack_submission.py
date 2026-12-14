@@ -21,6 +21,10 @@ import yaml
 from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from agentlens.audit import _run_dirs  # noqa: E402
+
 DIST = ROOT / "dist"
 NAME = "AgentLens-提交包"
 
@@ -126,15 +130,44 @@ def check_expectations(suite: str, summary: dict, expected_all: dict[str, dict])
         )
 
 
+def _scan_results(results_dir: Path) -> tuple[set[Path], list[str]]:
+    """运行目录 = 目录且含 summary.json；其余条目点名，供报错直接说清是什么。
+
+    目录扫描复用 audit._run_dirs()（只按 is_dir 过滤），这里再按 summary.json 收紧：
+    打包只关心本次是否新建出真正的运行目录，判据可以比审计台更严。
+    """
+    runs = {d for d in _run_dirs(results_dir) if (d / "summary.json").is_file()}
+    stray: list[str] = []
+    if results_dir.is_dir():
+        for entry in sorted(results_dir.iterdir()):
+            if entry in runs:
+                continue
+            stray.append(f"{entry.name}（目录，缺 summary.json）" if entry.is_dir() else f"{entry.name}（文件）")
+    return runs, stray
+
+
+def _new_runs(results_dir: Path, before: set[Path]) -> tuple[list[Path], list[str]]:
+    runs, stray = _scan_results(results_dir)
+    return sorted(runs - before), stray
+
+
 def run_suite(suite: str, expected_all: dict[str, dict]) -> Path:
     """回放跑一个用例集，返回新建的 results/<run_id>/。"""
-    before = set((ROOT / "results").iterdir()) if (ROOT / "results").exists() else set()
+    results_dir = ROOT / "results"
+    before, _ = _scan_results(results_dir)
     env = {**os.environ, "AGENTLENS_RECORD": "0"}
     proc = sh([sys.executable, "-m", "agentlens", "run", f"cases/{suite}/", "--adapter", ADAPTER_OF.get(suite, "onegzus"),
                "--llm-judge", "--html"], cwd=ROOT, env=env, capture_output=True)
-    new = sorted(set((ROOT / "results").iterdir()) - before)
+    new, stray = _new_runs(results_dir, before)
     if len(new) != 1:
-        sys.exit(f"{suite}: 期望新建 1 个运行目录，实际 {len(new)}\n{proc.stdout[-2000:]}")
+        detail = "、".join(stray) or "无"
+        sys.exit(
+            f"{suite}: 期望新建 1 个运行目录，实际 {len(new)}\n"
+            f"results/ 下发现非运行目录：{detail}\n"
+            "这些不是运行产物（freeze-check.failed.json 这类是诊断文件），请移出 results/ 后重试；"
+            "本错误与打包逻辑无关。若新建目录都是含 summary.json 的运行，则是有别的运行并发写入。\n"
+            + proc.stdout[-2000:]
+        )
     run_dir = new[0]
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     if suite == "calibration":
