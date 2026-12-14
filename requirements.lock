@@ -1,0 +1,13 @@
+# 完整依赖锁：2026-12-15 baseline-v3.1 的 cases/library 9 通过 / 2 失败即在这套版本上跑出
+# 来源：/Volumes/Exter/Coding_Project/AgentLens/.venv（Python 3.10.21）的 pip freeze
+# 复现：python3.10 -m venv .venv && .venv/bin/pip install -r requirements.lock
+annotated-types==0.8.0
+markdown-it-py==4.2.0
+mdurl==0.1.2
+pydantic==2.14.1
+pydantic_core==2.50.1
+Pygments==2.21.0
+PyYAML==6.0.3
+rich==15.0.0
+typing-inspection==0.4.4
+typing_extensions==4.16.0
