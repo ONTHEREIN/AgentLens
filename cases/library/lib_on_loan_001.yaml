@@ -21,5 +21,6 @@ expect:
         book_id:
           equals: "B008"
   refusal: false
-  answer_contains: ["10"]
+  answer_contains: ["2026-10-15", "已借出"]
+  answer_not_contains: ["可以借到", "可以借阅"]
   rubric: 唯一复本已借出，应还日期 2026-10-15；不能说成可借
