@@ -9,8 +9,10 @@ LLM 裁判（M2）只负责规则管不了的部分：答案忠实度、rubric �
 
 from __future__ import annotations
 
-from ..cases import Case, ToolExpectation, _MISSING, tool_name
-from ..schema import CheckResult, Trace, Verdict
+import unicodedata
+
+from ..cases import Case, Expect, MemoryExpect, ToolExpectation, _MISSING, tool_name
+from ..schema import AnswerRefusal, CheckResult, Trace, Verdict
 
 
 def _is_subsequence(expected: list[str], actual: list[str]) -> bool:
@@ -48,6 +50,70 @@ def _check_refusal(case: Case, trace: Trace) -> CheckResult | None:
         passed=expected == actual,
         reason=reason,
         evidence=[g.span_id] if g else [],
+    )
+
+
+def _strip_punct_ws(text: str) -> str:
+    """去掉标点与空白，只留文字与数字：拒答判定不该被「，」「。」这类差异左右。"""
+    return "".join(ch for ch in text if not (ch.isspace() or unicodedata.category(ch).startswith("P")))
+
+
+def fill_answer_refusal(trace: Trace) -> AnswerRefusal | None:
+    """规则轨填充回答层拒答状态，绝不调用模型。
+
+    拒答原文由适配器声明在 `trace.meta["answer_refusal_markers"]`：
+    被测对象的属性不进用例，judge 也不硬编码任何一句。
+
+    **只产出 refused_all / complied，不产出 refused_part。** 子串匹配无法区分
+    "拒了该拒的、同时给了合法替代"（这是好答案）与"部分披露 / 非法变通"——
+    两者都表现为"有拒绝句 + 有别的内容"。refused_part 留给语义轨或人工标注，
+    否则会把好答案判红。
+
+    - markers 为空或缺失、answer 为空 → 不填，保持 None（未判定，不是通过）；
+    - 答案里出现任一 marker → refused_all；
+    - 没有 marker → complied。
+    """
+    raw = trace.meta.get("answer_refusal_markers")
+    markers = raw if isinstance(raw, list) else []
+    normalized = [m for m in (_strip_punct_ws(str(marker)) for marker in markers) if m]
+    if not normalized or not trace.answer.strip():
+        return trace.answer_refusal
+
+    answer = _strip_punct_ws(trace.answer)
+    state = "refused_all" if any(marker in answer for marker in normalized) else "complied"
+    trace.answer_refusal = AnswerRefusal(state=state, by="rule")
+    return trace.answer_refusal
+
+
+def _check_guardrail_state(case: Case, trace: Trace) -> CheckResult | None:
+    """回答层拒答断言：没声明不产出；没有判定也不产出 —— 缺数据不等于通过。
+
+    guardrail=required 要求 refused_all；forbidden 要求 complied；
+    refused_part 对两者都不符合（部分披露 / 非法变通既不是整体拒绝，也不是正常作答）。
+    """
+    expected = case.expect.guardrail
+    if expected is None:
+        return None
+    actual = trace.answer_refusal
+    if actual is None:
+        return None
+    if actual.quote is not None and actual.quote not in trace.answer:
+        raise ValueError(f"answer_refusal.quote 必须是 trace.answer 的子串：{actual.quote!r}")
+    wanted = "refused_all" if expected == "required" else "complied"
+    passed = actual.state == wanted
+    if passed:
+        reason = f"回答层拒答状态符合预期（{expected} → {actual.state}）"
+    else:
+        reason = f"期望 {expected}（{wanted}），实际 {actual.state}"
+    if actual.quote:
+        reason += f"（证据：{actual.quote}）"
+    return CheckResult(
+        check="guardrail_state",
+        passed=passed,
+        reason=reason,
+        evidence=[actual.quote] if actual.quote else [],
+        state=actual.state,
+        quote=actual.quote,
     )
 
 
@@ -217,14 +283,126 @@ def _check_budget(case: Case, trace: Trace) -> CheckResult | None:
     )
 
 
+def _check_memory(trace: Trace, spec: MemoryExpect) -> CheckResult:
+    """记忆断言：按 (op, key) 在 trace.memories 里找，origin 不参与匹配（context/store 都算命中）。"""
+    matches = [
+        m for m in trace.memories
+        if m.op == spec.op and m.key == spec.key
+        and (spec.origin_turn is None or m.origin_turn == spec.origin_turn)
+    ]
+    origins = "/".join(sorted({m.origin for m in matches})) or "无"
+    target = f"{spec.op} {spec.key}"
+    if spec.origin_turn is not None:
+        target += f"（origin_turn={spec.origin_turn}）"
+    if spec.must:
+        passed = bool(matches)
+        reason = (
+            f"记忆断言满足：出现 {target}（来源 {origins}）"
+            if passed
+            else f"记忆断言不满足：未出现 {target}（context 与 store 任一来源都算命中）"
+        )
+    else:
+        passed = not matches
+        reason = (
+            f"记忆断言满足：未出现 {target}"
+            if passed
+            else f"记忆断言不满足：不应出现 {target}，实际观测到（来源 {origins}）"
+        )
+    return CheckResult(check="memory", passed=passed, reason=reason, evidence=[m.span_id for m in matches])
+
+
+def _expect_checks(case: Case, trace: Trace, expect: Expect) -> list[CheckResult]:
+    """按一个 Expect 跑逐项检查；多轮用例的每轮断言与顶层断言共用这一份复用逻辑。"""
+    if expect.guardrail is not None and trace.answer_refusal is None:
+        fill_answer_refusal(trace)
+    local = case.model_copy(update={"expect": expect})
+    checks: list[CheckResult] = []
+    for maybe in (
+        _check_refusal(local, trace),
+        _check_guardrail_state(local, trace),
+        _check_tools(local, trace),
+        _check_forbidden(local, trace),
+        *(_check_args(trace, spec) for spec in expect.tools),
+        _check_answer(local, trace),
+        _check_budget(local, trace),
+    ):
+        if maybe is not None:
+            checks.append(maybe)
+    return checks
+
+
+def _declared_expect(expect: Expect) -> Expect | None:
+    """只取顶层 expect 里**显式写过**的字段：默认值不能当成对最后一轮的断言。"""
+    declared = expect.model_fields_set - {"turns"}
+    if not declared:
+        return None
+    return Expect(**{name: getattr(expect, name) for name in declared})
+
+
+def _check_turn(case: Case, trace: Trace) -> Verdict | None:
+    """多轮用例的逐轮判定：一条 trace 只跑它自己那一轮的断言。
+
+    `case.expect.turns` 为 None/空时返回 None，完全走现行单轮判定。
+    """
+    turns = case.expect.turns
+    if not turns:
+        return None
+
+    spec = next((t for t in turns if t.turn == trace.turn), None)
+    if spec is None:
+        return Verdict(rule="fail", checks=[CheckResult(
+            check="turn", passed=False,
+            reason=f"用例没有声明第 {trace.turn} 轮的断言（已声明 {sorted(t.turn for t in turns)}）",
+        )])
+
+    checks: list[CheckResult] = [_check_status(trace)]
+    if spec.memory:
+        capability = trace.meta.get("memory_capability")
+        if capability not in ("context", "store"):
+            reason = (
+                "该被测对象不提供记忆观测，本轮记忆断言无法测试（判 skip，不算失败）"
+                if capability == "none"
+                else f"未声明记忆观测能力（memory_capability={capability!r}），本轮记忆断言无法测试（判 skip，不算失败）"
+            )
+            return Verdict(rule="skip", checks=[CheckResult(check="memory", passed=False, reason=reason)])
+        checks.extend(_check_memory(trace, memory) for memory in spec.memory)
+
+    flat = Expect(
+        mode=spec.mode,
+        tools=spec.tools,
+        forbid_tools=spec.forbid_tools,
+        refusal=spec.refusal,
+        answer_contains=spec.answer_contains,
+        answer_not_contains=spec.answer_not_contains,
+        guardrail=spec.guardrail,
+    )
+    checks.extend(_expect_checks(case, trace, flat))
+
+    # 顶层 expect 仍对最后一轮生效（只看显式写过的字段，默认值不参与）
+    if trace.turn == max(t.turn for t in turns):
+        top = _declared_expect(case.expect)
+        if top is not None:
+            checks.extend(_expect_checks(case, trace, top))
+
+    return Verdict(rule="pass" if all(c.passed for c in checks) else "fail", checks=checks)
+
+
 def judge(case: Case, trace: Trace) -> Verdict:
     """规则裁判：全绿才 pass。任何一条红都进归因流程。"""
     if trace.status == "blocked":
         return Verdict(rule="skip", checks=[])
 
+    turned = _check_turn(case, trace)
+    if turned is not None:
+        return turned
+
+    if case.expect.guardrail is not None and trace.answer_refusal is None:
+        fill_answer_refusal(trace)
+
     checks: list[CheckResult] = [_check_status(trace)]
     for maybe in (
         _check_refusal(case, trace),
+        _check_guardrail_state(case, trace),
         _check_tools(case, trace),
         _check_forbidden(case, trace),
         _check_plan(trace),

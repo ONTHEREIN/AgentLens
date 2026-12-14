@@ -48,11 +48,14 @@ class RunResult:
             if t.layer:
                 layers[t.layer] = layers.get(t.layer, 0) + 1
 
-        # 稳定性：同一条用例多次执行判定是否一致（G4 的同源指标）
-        seen: dict[str, set[str]] = {}
+        # 稳定性：同一条用例（多轮按轮）多次执行判定是否一致（G4 的同源指标）
+        seen: dict[tuple[str, int], set[str]] = {}
         for c, t in self.pairs:
-            seen.setdefault(c.id, set()).add(t.verdict.rule)
-        unstable = [cid for cid, s in seen.items() if len(s) > 1]
+            seen.setdefault((c.id, t.turn), set()).add(t.verdict.rule)
+        unstable = [
+            cid if turn == 0 else f"{cid}#turn{turn}"
+            for (cid, turn), s in seen.items() if len(s) > 1
+        ]
 
         return {
             "total": total,
@@ -73,6 +76,7 @@ class RunResult:
             "cases": [
                 {
                     "case_id": c.id,
+                    "turn": t.turn,
                     "dimension": c.dimension,
                     "verdict": t.verdict.rule,
                     "layer": t.layer,
@@ -103,45 +107,50 @@ def run(
     judge_config = JudgeConfig.load() if llm_judge else None
 
     for case in cases:
+        multi_turn = bool(case.expect.turns)
         for _ in range(repeat):
-            out = adapter.invoke(case, run_id=run_id)
-            trace = Trace(
-                run_id=run_id,
-                case_id=case.id,
-                adapter=adapter.name,
-                seed=seed,
-                model=adapter.model,
-                status=out.status,  # type: ignore[arg-type]
-                answer=out.answer,
-                spans=out.spans,
-                tokens=out.tokens,
-                latency_ms=out.latency_ms,
-                meta=out.meta,
-            )
-            trace.verdict = judge(case, trace)
-            if llm_judge and trace.verdict.rule != "skip" and applicable(case, trace):
-                # 双轨判定：规则轨之后补语义轨；无法判定时只标记降级，不算失败
-                judged = judge_faithfulness(case, trace, judge_config)
-                if judged is None:
-                    trace.verdict.judge_degraded = True
-                else:
-                    check, score = judged
-                    trace.verdict.checks.append(check)
-                    trace.verdict.llm_score = score
-                    if not check.passed:
-                        trace.verdict.rule = "fail"
+            outputs = adapter.invoke_turns(case, run_id=run_id)
+            for index, out in enumerate(outputs, start=1):
+                trace = Trace(
+                    run_id=run_id,
+                    case_id=case.id,
+                    adapter=adapter.name,
+                    # 多轮：一个会话下按轮串多条 trace；单轮保持 turn=0 / conversation_id=None
+                    conversation_id=f"{run_id}:{case.id}" if multi_turn else None,
+                    turn=index if multi_turn else 0,
+                    seed=seed,
+                    model=adapter.model,
+                    status=out.status,  # type: ignore[arg-type]
+                    answer=out.answer,
+                    spans=out.spans,
+                    tokens=out.tokens,
+                    latency_ms=out.latency_ms,
+                    meta=out.meta,
+                )
+                trace.verdict = judge(case, trace)
+                if llm_judge and trace.verdict.rule != "skip" and applicable(case, trace):
+                    # 双轨判定：规则轨之后补语义轨；无法判定时只标记降级，不算失败
+                    judged = judge_faithfulness(case, trace, judge_config)
+                    if judged is None:
+                        trace.verdict.judge_degraded = True
+                    else:
+                        check, score = judged
+                        trace.verdict.checks.append(check)
+                        trace.verdict.llm_score = score
+                        if not check.passed:
+                            trace.verdict.rule = "fail"
 
-            if trace.verdict.rule == "fail":
-                att = attribute(case, trace)
-                trace.layer = att.layer  # type: ignore[assignment]
-                trace.layer_reason = att.reason
-                trace.layer_evidence = att.evidence
+                if trace.verdict.rule == "fail":
+                    att = attribute(case, trace)
+                    trace.layer = att.layer  # type: ignore[assignment]
+                    trace.layer_reason = att.reason
+                    trace.layer_evidence = att.evidence
 
-            result.pairs.append((case, trace))
+                result.pairs.append((case, trace))
 
-    # 落盘：traces.jsonl 是唯一真相源，报告由它二次生成
+    # 落盘：traces.jsonl 是唯一真相源，报告由它二次生成；多轮按 (case_id, turn) 排序
     with (run_dir / "traces.jsonl").open("w", encoding="utf-8") as fh:
-        for _, trace in result.pairs:
+        for _, trace in sorted(result.pairs, key=lambda pair: (pair[0].id, pair[1].turn)):
             fh.write(json.dumps(trace.dump(), ensure_ascii=False) + "\n")
 
     (run_dir / "summary.json").write_text(

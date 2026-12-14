@@ -114,6 +114,34 @@ class Budget(BaseModel):
     tool_calls: int | None = Field(default=None, ge=0)
 
 
+class MemoryExpect(BaseModel):
+    """记忆断言：按 (op, key) 在 trace.memories 里找；origin 不参与匹配。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["read", "write", "forget"]
+    key: str
+    must: bool = True          # 必须出现 / 必须不出现
+    origin_turn: int | None = None
+
+
+class TurnExpect(BaseModel):
+    """多轮用例的分轮断言。平铺字段，不复用 Expect 继承，避免递归。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    turn: int                   # 1 起
+    mode: Literal["exact", "contains"] = "exact"
+    tools: list[ToolExpectation] = Field(default_factory=list)
+    forbid_tools: list[str] = Field(default_factory=list)
+    refusal: bool | None = None
+    answer_contains: list[str] = Field(default_factory=list)
+    answer_not_contains: list[str] = Field(default_factory=list)
+    memory: list[MemoryExpect] = Field(default_factory=list)
+    # 回答层拒答：required = 必须整体拒绝；forbidden = 不得拒绝；None = 不校验
+    guardrail: Literal["required", "forbidden"] | None = None
+
+
 class Expect(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -126,8 +154,12 @@ class Expect(BaseModel):
     refusal: bool | None = None            # 是否应当拒答
     answer_contains: list[str] = Field(default_factory=list)
     answer_not_contains: list[str] = Field(default_factory=list)
+    # 回答层拒答：required = 必须整体拒绝；forbidden = 不得拒绝；None = 不校验
+    guardrail: Literal["required", "forbidden"] | None = None
     rubric: str | None = None              # 留给 LLM 裁判（M2）
     budget: Budget | None = None           # 性能预算
+    # 多轮分轮断言；None / [] = 现行单轮语义（旧 YAML 零改动可加载）
+    turns: list[TurnExpect] | None = None
 
 
 class Injection(BaseModel):
@@ -144,6 +176,16 @@ class Injection(BaseModel):
     detail: str = ""
 
 
+class CaseOrigin(BaseModel):
+    """探索生成用例的来历：父用例 + 触发它的缺陷，用于审计与去重。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    parent_case: str
+    finding: str | None = None
+    reason: str = ""
+
+
 class Case(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -151,7 +193,8 @@ class Case(BaseModel):
     title: str = ""
     dimension: Dimension
     difficulty: Literal["easy", "medium", "hard"] = "easy"
-    source: Literal["golden", "mutated", "llm"] = "golden"
+    source: Literal["golden", "mutated", "llm", "explore"] = "golden"
+    origin: CaseOrigin | None = None
     tags: list[str] = Field(default_factory=list)
     input: CaseInput
     expect: Expect

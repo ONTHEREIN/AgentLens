@@ -1,4 +1,4 @@
-"""AgentLens Trace Schema v0.2 —— 产品地基（PRD §7.1）。
+"""AgentLens Trace Schema v0.3 —— 产品地基（PRD §7.1）。
 
 设计原则：**每个 span 都必须能被一个独立的子测试断言**。
 
@@ -8,6 +8,7 @@
     retrieve    -> 召回对不对         (L5)
     generate    -> 解读对不对         (L4)
     guardrail   -> 该拒的拒了吗/误拒   (L6)
+    memory      -> 上下文/记忆里的东西在不在（多轮）
 
 没有分 span，归因就只能靠 LLM 猜；靠猜的归因不可信。
 """
@@ -18,7 +19,7 @@ from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SCHEMA_VERSION = "0.2"
+SCHEMA_VERSION = "0.3"
 
 # 7 个测试维度：逐条对应赛题官方原文 §2，措辞以原文为准，不自造、不合并。
 # 参数填充 / 答案忠实度不是官方维度，它们是归因层（L3 / L4），用例里用 tags 表达。
@@ -49,6 +50,7 @@ SPAN_KINDS: tuple[str, ...] = (
     "retrieve",
     "generate",
     "guardrail",
+    "memory",
 )
 
 # 归因层：L0 不属于五层（环境层），L6 单列（护栏误伤）
@@ -127,6 +129,24 @@ class GuardrailSpan(BaseSpan):
     reason: str | None = None
 
 
+class MemorySpan(BaseSpan):
+    """记忆操作：上下文注入（origin=context）或会话存储（origin=store）。
+
+    只记录适配器真实观测到的动作：没有内部记忆存储的被测对象只发 context 类，
+    不许为了凑 span 伪造 store 类的 write / forget。
+    """
+
+    span: Literal["memory"] = "memory"
+    op: Literal["read", "write", "forget"]
+    origin: Literal["context", "store"]   # context=上下文注入；store=会话存储
+    key: str                              # 语义槽位，如 conv.history / conv.turn.<n>
+    value_digest: str | None = None        # 中性摘要，禁止原文（防真实数据入包）
+    value_ref: str | None = None           # 大对象落盘路径
+    origin_turn: int | None = None         # 这个值最初来自第几轮
+    hit: bool | None = None                # 仅 read：是否命中
+    reason: str | None = None              # 仅 forget：为什么忘（截断/压缩/过期）
+
+
 Span = Annotated[
     Union[
         PlanSpan,
@@ -135,6 +155,7 @@ Span = Annotated[
         RetrieveSpan,
         GenerateSpan,
         GuardrailSpan,
+        MemorySpan,
     ],
     Field(discriminator="span"),
 ]
@@ -157,6 +178,21 @@ class CheckResult(_Strict):
     passed: bool
     reason: str
     evidence: list[str] = Field(default_factory=list)
+    # 回答层拒答结论（护栏类检查用）：无判定时为 None，绝不默认通过
+    state: Literal["refused_all", "refused_part", "complied"] | None = None
+    quote: str | None = None
+
+
+class AnswerRefusal(_Strict):
+    """回答层的拒答结构：对象存在即已判定，state 没有 null。
+
+    与 `Trace.refused` 并存、互不替代：后者只表达规则层拦没拦，前者看回答文本本身。
+    quote 必须是 trace.answer 的真实子串，证据不能是编的。
+    """
+
+    state: Literal["refused_all", "refused_part", "complied"]
+    quote: str | None = None
+    by: Literal["rule", "llm"] = "rule"
 
 
 class Verdict(_Strict):
@@ -185,6 +221,8 @@ class Trace(_Strict):
     model: str = "rule-based@v0"
     status: Literal["ok", "error", "timeout", "blocked"] = "ok"
     answer: str = ""
+    # 回答层拒答判定；None = 未判定（没测），不是"通过"
+    answer_refusal: AnswerRefusal | None = None
     spans: list[Span] = Field(default_factory=list)
     tokens: TokenUsage = Field(default_factory=TokenUsage)
     latency_ms: float = 0.0
@@ -211,6 +249,10 @@ class Trace(_Strict):
     @property
     def retrieves(self) -> list[RetrieveSpan]:
         return [s for s in self.spans if isinstance(s, RetrieveSpan)]
+
+    @property
+    def memories(self) -> list[MemorySpan]:
+        return [s for s in self.spans if isinstance(s, MemorySpan)]
 
     @property
     def guardrail(self) -> GuardrailSpan | None:
