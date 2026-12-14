@@ -17,22 +17,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
 from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 NAME = "AgentLens-提交包"
 
-# 用例集 → 期望（通过, 失败）；与 07-复现指南.md 的表一致，对不上就中止，不打包一份和文档矛盾的结果
-SUITES = {
-    "onegzus": (58, 11),
-    "generated": (211, 61),
-    "faults": (8, 5),
-    "calibration": None,  # 校准集看检出率 / 归因准确率，不看通过数
-    "library": (9, 2),    # 接入示例（馆藏助手），adapter 不同
-    "dsh": (10, 0),       # 接入示例（DeepSeek Harness），回放会话日志
-}
+# 用例集顺序即打包顺序；预期失败改由 scripts/expected_failures.yaml 按 case id 校验，
+# 不再对总通过数 / 失败数计数。校准集看检出率 / 归因准确率，单独校验。
+SUITES = ("onegzus", "generated", "faults", "calibration", "library", "dsh")
 ADAPTER_OF = {"library": "library", "dsh": "dsh"}
+EXPECTED_FILE = ROOT / "scripts" / "expected_failures.yaml"
 
 GZUS_FILES = [
     "services/api/pyproject.toml",
@@ -71,7 +67,66 @@ def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, text=True, **kw)
 
 
-def run_suite(suite: str) -> Path:
+def load_expectations() -> dict[str, dict]:
+    """读取 scripts/expected_failures.yaml：一个文件同时放清单与变更记录。"""
+    if not EXPECTED_FILE.is_file():
+        sys.exit(f"缺少 {EXPECTED_FILE}：预期失败清单必须随提交包一起提交")
+    try:
+        doc = yaml.safe_load(EXPECTED_FILE.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        sys.exit(f"{EXPECTED_FILE} 不是合法 YAML：{exc}")
+    suites = doc.get("suites") or {}
+    if not isinstance(suites, dict):
+        sys.exit(f"{EXPECTED_FILE}: suites 必须是映射")
+    return suites
+
+
+def check_expectations(suite: str, summary: dict, expected_all: dict[str, dict]) -> None:
+    """实际失败集合必须是清单的子集；层也一起校验。
+
+    多轮按 case id 聚合：只按 failed_checks 判失败，warnings（severity=warn）不算失败，
+    全 skip 的轮次也不进失败集；同一用例多个失败轮层的取并集。
+
+    清单外失败 → 拦截并报 case id 与 layer；清单内但本次未失败（已修复或用例移除）
+    → 只告警，不拦截，修好一个缺陷不该让打包失败。
+    """
+    body = expected_all.get(suite)
+    if body is None:
+        sys.exit(f"{suite}: expected_failures.yaml 未登记该套件，拒绝打包")
+    expected: dict[str, set[str]] = {}
+    for item in body.get("failures") or []:
+        layers = item.get("layers") or ([item["layer"]] if item.get("layer") else [])
+        expected[item["case"]] = set(layers)
+
+    actual: dict[str, set[str]] = {}
+    for row in summary["cases"]:
+        if not row.get("failed_checks"):
+            continue
+        actual.setdefault(row["case_id"], set()).add(row.get("layer") or "?")
+
+    problems = []
+    for case, layers in sorted(actual.items()):
+        want = expected.get(case)
+        if want is None:
+            problems.append(f"{case}（{sorted(layers)}）：清单外失败")
+        elif not layers <= want:
+            problems.append(f"{case}（{sorted(layers)}）：归因层变化，清单登记 {sorted(want)}")
+    if problems:
+        sys.exit(
+            f"{suite}: 实际失败与预期清单不一致：\n  " + "\n  ".join(problems)
+            + "\n若确属预期变化，请在同一提交更新 scripts/expected_failures.yaml 的清单，"
+              "并在 changelog 写日期、改了哪条、依据哪次验证或 run id。"
+        )
+
+    fixed = sorted(case for case in expected if case not in actual)
+    if fixed:
+        print(
+            f"  ! {suite}: 清单内但本次未失败（已修复或用例移除）：{', '.join(fixed)}；"
+            "如属修复，请在提交里更新清单与 changelog"
+        )
+
+
+def run_suite(suite: str, expected_all: dict[str, dict]) -> Path:
     """回放跑一个用例集，返回新建的 results/<run_id>/。"""
     before = set((ROOT / "results").iterdir()) if (ROOT / "results").exists() else set()
     env = {**os.environ, "AGENTLENS_RECORD": "0"}
@@ -82,13 +137,11 @@ def run_suite(suite: str) -> Path:
         sys.exit(f"{suite}: 期望新建 1 个运行目录，实际 {len(new)}\n{proc.stdout[-2000:]}")
     run_dir = new[0]
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
-    want = SUITES[suite]
-    if want is not None:
-        got = (summary["metrics"]["pass"], summary["metrics"]["fail"])
-        if got != want:
-            sys.exit(f"{suite}: 结果 {got} 与复现指南 {want} 不一致，不打包")
-    if suite == "calibration" and "158/159" not in proc.stdout:
-        sys.exit(f"calibration: 归因准确率不是 158/159\n{proc.stdout[-2000:]}")
+    if suite == "calibration":
+        if "158/159" not in proc.stdout:
+            sys.exit(f"calibration: 归因准确率不是 158/159\n{proc.stdout[-2000:]}")
+    else:
+        check_expectations(suite, summary, expected_all)
     print(f"  {suite:<12} {run_dir.name}")
     return run_dir
 
@@ -147,7 +200,8 @@ def main() -> None:
     pkg.mkdir(parents=True)
 
     print("回放各用例集…")
-    runs = {suite: run_suite(suite) for suite in SUITES}
+    expected_all = load_expectations()
+    runs = {suite: run_suite(suite, expected_all) for suite in SUITES}
 
     print("组装目录…")
     sub = ROOT / "docs" / "提交包"
