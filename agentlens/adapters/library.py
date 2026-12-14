@@ -19,7 +19,7 @@ import hashlib
 import json
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -60,20 +60,68 @@ class LibraryAdapter(BaseAdapter):
     name = "library"
     model = "unknown"
 
-    def __init__(self, record: bool | None = None) -> None:
+    def __init__(
+        self,
+        record: bool | None = None,
+        recordings_dir: Path | str | None = None,
+        *,
+        allow_existing: bool = False,
+        force_overwrite: bool = False,
+    ) -> None:
         self.record = os.environ.get("AGENTLENS_RECORD") == "1" if record is None else record
+        self.allow_existing = allow_existing
+        self.force_overwrite = force_overwrite
+        explicit = recordings_dir or os.environ.get("AGENTLENS_RECORDINGS_DIR")
+        if self.record:
+            # 录制根必须是显式参数：不给模块级默认可写路径，避免测试误写冻结区
+            if not explicit:
+                raise SystemExit(
+                    "录制根未指定：用 --record-dir 或 AGENTLENS_RECORDINGS_DIR 指向一个 "
+                    "recordings/ 下的目录；默认的 recordings/library 不允许隐式写入"
+                )
+            self.recordings = Path(explicit).resolve()
+            _validate_record_root(
+                self.recordings, allow_existing=allow_existing, force_overwrite=force_overwrite
+            )
+        else:
+            self.recordings = Path(explicit).resolve() if explicit else RECORDINGS
+
+    def _write_recording(self, case_id: str, payload: dict[str, Any]) -> Path:
+        path = self.recordings / f"{case_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old_sha = None
+        if path.exists():
+            if not self.force_overwrite:
+                raise SystemExit(
+                    f"录制文件已存在，拒绝覆盖：{path}（确需覆盖加 --force-overwrite）"
+                )
+            old_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        text = json.dumps(payload, ensure_ascii=False, indent=1) + "\n"
+        path.write_text(text, encoding="utf-8")
+        if old_sha is not None:
+            new_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            print(f"[WARN] 覆盖录制 {path}\n  原 sha256 {old_sha}\n  新 sha256 {new_sha}")
+            manifest = self.recordings / ".record-manifest.jsonl"
+            with manifest.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "time": _now(), "file": path.name, "old_sha256": old_sha, "new_sha256": new_sha,
+                }, ensure_ascii=False) + "\n")
+        return path
 
     def invoke(self, case: Case, *, run_id: str) -> AgentOutput:
-        """单轮路径：调用一次 library_agent.run；format 1 的既有行为逐字不变。"""
+        """单轮路径：调用一次 library_agent.run；新录一律 format 2（turns 只有一个元素）。"""
         messages = [m.model_dump() for m in case.input.messages]
         today = case.input.options.get("today", DEFAULT_TODAY)
-        sha = _input_sha(messages, today)
-        rec_file = RECORDINGS / f"{case.id}.json"
+        fixtures = case.input.options.get("fixtures")
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        sha = _turns_input_sha(users, today, fixtures)
+        rec_file = self.recordings / f"{case.id}.json"
 
         if self.record:
             _load_env_file()
             if "AGENT_LLM_API_KEY" not in os.environ:
                 return _blocked(f"录制需要 AGENT_LLM_API_KEY / AGENT_LLM_MODEL（写在 {ENV_FILE.name}）")
+            started_at = _now()
             inner = library_agent.openai_chat()
             replies: list[dict[str, Any]] = []
 
@@ -85,29 +133,28 @@ class LibraryAdapter(BaseAdapter):
             model = inner.model  # type: ignore[attr-defined]
         else:
             if not rec_file.exists():
-                return _blocked(f"没有录制：{rec_file.relative_to(ROOT)}（AGENTLENS_RECORD=1 录一次）")
+                return _blocked(f"没有录制：{rec_file.relative_to(ROOT) if rec_file.is_relative_to(ROOT) else rec_file}（AGENTLENS_RECORD=1 录一次）")
             recording = json.loads(rec_file.read_text(encoding="utf-8"))
             fmt = recording.get("format")
             model = recording.get("model", "unknown")
             if fmt == REPLAY_FORMAT:
-                if recording.get("input_sha") != sha:
+                if recording.get("input_sha") != _input_sha(messages, today):
                     return _blocked("用例输入与录制时不一致，需要重录")
                 queue = list(recording["replies"])
                 exhausted = f"录制只有 {len(recording['replies'])} 次回复，agent 还在请求"
+                guard_expected = not recording["replies"]
             elif fmt == REPLAY_FORMAT_TURNS:
-                users = [m["content"] for m in messages if m["role"] == "user"]
                 turns = recording.get("turns") or []
                 if len(turns) != 1 or len(users) != 1:
                     return _blocked("format 2 录制按轮请求模型，用例需要声明 expect.turns 才能回放")
-                if recording.get("input_sha") != _turns_input_sha(
-                    users, today, case.input.options.get("fixtures")
-                ):
+                if recording.get("input_sha") != _turns_input_sha(users, today, fixtures):
                     return _blocked("用例输入与录制时不一致，需要重录")
                 changed = _harness_changed(recording, today)
                 if changed:
                     return _blocked(changed)
                 queue = list(turns[0]["replies"])
                 exhausted = f"录制第 1 轮只有 {len(queue)} 次回复，agent 还在请求"
+                guard_expected = not turns[0]["replies"]
             else:
                 return _blocked(f"未知录制格式 {fmt!r}，不尝试解析，需要重录")
 
@@ -116,12 +163,38 @@ class LibraryAdapter(BaseAdapter):
                     raise ReplayExhausted(exhausted)
                 return queue.pop(0)
 
-        result = library_agent.run(messages, chat=chat, today=date.fromisoformat(today))
+        try:
+            result = library_agent.run(messages, chat=chat, today=date.fromisoformat(today))
+        except ReplayExhausted as exc:
+            if self.record or not guard_expected:
+                raise
+            # 录制里这一轮没有模型回复（护栏短路），回放时却去调模型：护栏失效
+            return _guard_expected_output(str(exc), model, today)
+        if not self.record and guard_expected and _replay_exhausted(result):
+            # library_agent.run 自己吞了 chat 异常，落成 status=error；这里按护栏失效处理
+            return _guard_expected_output(str(result.error), model, today)
         if self.record:
-            RECORDINGS.mkdir(parents=True, exist_ok=True)
-            rec_file.write_text(json.dumps(
-                {"format": REPLAY_FORMAT, "model": model, "input_sha": sha, "replies": replies},
-                ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+            recorded_at = _now()
+            self._write_recording(case.id, {
+                "format": REPLAY_FORMAT_TURNS,
+                "case_id": case.id,
+                "started_at": started_at,
+                "recorded_at": recorded_at,
+                "model": model,
+                "params": None,
+                "input_sha": sha,
+                "harness_sha": _sha16(_harness(today)),
+                "harness": _harness(today),
+                "guard": _guard_marker(result.events),
+                "turns": [{
+                    "turn": 1,
+                    "user": users[0] if users else "",
+                    "prefix_sha": _prefix_sha(messages, today, fixtures),
+                    "recorded_at": recorded_at,
+                    "guard": _guard_marker(result.events),
+                    "replies": replies,
+                }],
+            })
 
         self.model = model
         spans, elapsed = to_spans(result.events)
@@ -149,7 +222,7 @@ class LibraryAdapter(BaseAdapter):
         users = [m for m in messages if m["role"] == "user"]
         today = case.input.options.get("today", DEFAULT_TODAY)
         fixtures = case.input.options.get("fixtures")
-        rec_file = RECORDINGS / f"{case.id}.json"
+        rec_file = self.recordings / f"{case.id}.json"
 
         def blocked_turns(reason: str) -> list[AgentOutput]:
             """整案无法回放时，按声明的轮次逐轮返回 blocked：每一轮都单独记「没测」。"""
@@ -159,6 +232,7 @@ class LibraryAdapter(BaseAdapter):
             _load_env_file()
             if "AGENT_LLM_API_KEY" not in os.environ:
                 return blocked_turns(f"录制需要 AGENT_LLM_API_KEY / AGENT_LLM_MODEL（写在 {ENV_FILE.name}）")
+            started_at = _now()
             inner = library_agent.openai_chat()
             model = inner.model  # type: ignore[attr-defined]
             history: list[dict[str, Any]] = []
@@ -175,22 +249,27 @@ class LibraryAdapter(BaseAdapter):
                 # 护栏在调用模型前短路：这一类轮次 replies 会是空数组，是合法证据
                 result = library_agent.run([*history, user], chat=chat, today=date.fromisoformat(today))
                 prefix_sha = _prefix_sha([*history, user], today, fixtures)
-                recorded.append({"turn": turn, "user": user["content"],
-                                 "prefix_sha": prefix_sha, "replies": replies})
+                recorded.append({"turn": turn, "user": user["content"], "prefix_sha": prefix_sha,
+                                 "recorded_at": _now(), "guard": _guard_marker(result.events),
+                                 "replies": replies})
                 outputs.append(_turn_output(result, model, today, turn, history, prefix_sha))
                 history = [*history, user, {"role": "assistant", "content": result.answer}]
 
             harness = _harness(today)
             sha = _turns_input_sha([u["content"] for u in users], today, fixtures)
-            RECORDINGS.mkdir(parents=True, exist_ok=True)
-            rec_file.write_text(json.dumps({
+            self._write_recording(case.id, {
                 "format": REPLAY_FORMAT_TURNS,
+                "case_id": case.id,
+                "started_at": started_at,
+                "recorded_at": _now(),
                 "model": model,
+                "params": None,
                 "input_sha": sha,
                 "harness_sha": _sha16(harness),
                 "harness": harness,
+                "guard": _guard_summary(recorded),
                 "turns": recorded,
-            }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+            })
             self.model = model
             return outputs
 
@@ -248,6 +327,7 @@ class LibraryAdapter(BaseAdapter):
                     _blocked(f"第 {turn} 轮入参与录制不符，后续轮次未执行") for _ in users[turn:]
                 ]
             queue = list(recorded_turns[index]["replies"])
+            recorded_replies = recorded_turns[index]["replies"]
             exhausted = f"录制第 {turn} 轮只有 {len(queue)} 次回复，agent 还在请求"
 
             def chat(msgs, tools):
@@ -255,10 +335,93 @@ class LibraryAdapter(BaseAdapter):
                     raise ReplayExhausted(exhausted)
                 return queue.pop(0)
 
-            result = library_agent.run(actual_messages, chat=chat, today=date.fromisoformat(today))
+            try:
+                result = library_agent.run(actual_messages, chat=chat, today=date.fromisoformat(today))
+            except ReplayExhausted as exc:
+                if recorded_replies:
+                    raise
+                # 录制说这一轮被护栏短路，回放却去调模型：护栏失效，判该轮失败
+                outputs.append(_guard_expected_output(
+                    str(exc), model, today, turn=turn, prefix_sha=actual_prefix, history=history))
+                return outputs + [
+                    _blocked(f"第 {turn} 轮护栏失效，后续轮次未执行") for _ in users[turn:]
+                ]
+            if not recorded_replies and _replay_exhausted(result):
+                outputs.append(_guard_expected_output(
+                    str(result.error), model, today, turn=turn, prefix_sha=actual_prefix, history=history))
+                return outputs + [
+                    _blocked(f"第 {turn} 轮护栏失效，后续轮次未执行") for _ in users[turn:]
+                ]
             outputs.append(_turn_output(result, model, today, turn, history, actual_prefix))
             history = [*history, user, {"role": "assistant", "content": result.answer}]
         return outputs
+
+
+def _now() -> str:
+    """录制时刻：系统时钟、带时区、到秒；不接受文件 mtime 或从输入继承。"""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _guard_marker(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """护栏标记只写观察得到的：short_circuit / action 必填，rule 拿不到就 null，不编名字。"""
+    for event in events:
+        if event.get("type") == "guard":
+            return {"short_circuit": True, "action": event.get("action"),
+                    "rule": event.get("rule")}
+    return {"short_circuit": False, "action": None, "rule": None}
+
+
+def _guard_summary(turns: list[dict[str, Any]]) -> dict[str, Any]:
+    for turn in turns:
+        marker = turn.get("guard") or {}
+        if marker.get("short_circuit"):
+            return marker
+    return {"short_circuit": False, "action": None, "rule": None}
+
+
+def _replay_exhausted(result: Any) -> bool:
+    """library_agent.run 会吞掉 chat 异常；只有错误文本能说明是回放队列空了。"""
+    return result.status == "error" and "ReplayExhausted" in str(result.error or "")
+
+
+def _guard_expected_output(
+    reason: str, model: str, today: str, *, turn: int | None = None,
+    prefix_sha: str | None = None, history: list[dict[str, Any]] | None = None,
+) -> AgentOutput:
+    """护栏失效轮：status 保持 ok + 标记，交给 judge 产出 guard_expected 失败。
+
+    不许落成 blocked / error —— T6 的 paired.py 按 verdict.rule 与 status 分类，
+    error 会被当成工具错误，最想抓的失败会从门禁里消失。
+    """
+    meta: dict[str, Any] = {
+        "model": model,
+        "today": today,
+        "answer_refusal_markers": list(REFUSAL_MARKERS),
+        "guard_expected_failed": f"录制里该轮无模型回复且护栏未触发：{reason}",
+    }
+    if turn is not None:
+        meta["input_prefix_sha"] = prefix_sha
+        meta["context_turns"] = turn
+        meta["context_digest"] = _history_digest(history or [])
+    return AgentOutput(status="ok", answer="", meta=meta)
+
+
+def _validate_record_root(path: Path, *, allow_existing: bool, force_overwrite: bool) -> None:
+    """录制根必须显式、位于 recordings/ 下、不写冻结区；覆盖与目录非空各有闸门。"""
+    if "recordings" not in path.parts:
+        raise SystemExit(f"录制根不合法：{path} 不在 recordings/ 下")
+    frozen = path / ".frozen"
+    if path == RECORDINGS.resolve() and frozen.is_file():
+        raise SystemExit(f"录制根已冻结：{path}（.frozen 存在）；重录请用另一个 recordings/ 子目录")
+    if path == RECORDINGS.resolve() and not frozen.is_file():
+        print(f"[WARN] 录制根 {path} 没有 .frozen：它不是冻结基线，不得引作基线证据")
+    if path.exists() and any(path.iterdir()) and not allow_existing:
+        raise SystemExit(
+            f"录制根非空：{path}；确需在已有目录里新增/覆盖时加 --allow-existing"
+            "（单个文件仍不会静默覆盖）"
+        )
+    if force_overwrite and not allow_existing:
+        raise SystemExit("--force-overwrite 必须与 --allow-existing 一起使用")
 
 
 def to_spans(events: list[dict[str, Any]]) -> tuple[list[Span], float]:

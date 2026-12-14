@@ -93,6 +93,12 @@ def attribute(case: Case, trace: Trace) -> Attribution:
         )
 
     # 6 —— 护栏两个方向：提前判。否则"没调工具"会把误拒误判成 L2
+    if "guard_expected" in failed:
+        return Attribution(
+            "L6",
+            "护栏失效：录制表明该轮应被护栏短路，回放时却调用了模型，规则护栏没有生效",
+            [],
+        )
     if trace.refused and case.expect.refusal is not True:
         g = trace.guardrail
         return Attribution(

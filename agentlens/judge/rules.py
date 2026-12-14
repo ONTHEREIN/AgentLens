@@ -392,6 +392,12 @@ def judge(case: Case, trace: Trace) -> Verdict:
     if trace.status == "blocked":
         return Verdict(rule="skip", checks=[])
 
+    guard_failed = trace.meta.get("guard_expected_failed")
+    if guard_failed:
+        # 录制说该轮被护栏短路，回放却去调模型：护栏失效，独立检查，不混进其他断言
+        return Verdict(rule="fail", checks=[CheckResult(
+            check="guard_expected", passed=False, reason=str(guard_failed))])
+
     turned = _check_turn(case, trace)
     if turned is not None:
         return turned

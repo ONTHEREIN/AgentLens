@@ -127,7 +127,14 @@ def cmd_run(args: argparse.Namespace, console: Console) -> int:
         return 2
 
     adapter_cls = ADAPTERS[args.adapter]
-    adapter = adapter_cls()
+    adapter_kwargs = {}
+    if args.adapter == "library":
+        adapter_kwargs = {
+            "recordings_dir": args.record_dir,
+            "allow_existing": args.allow_existing,
+            "force_overwrite": args.force_overwrite,
+        }
+    adapter = adapter_cls(**adapter_kwargs)
 
     result = run(
         cases, adapter, out_dir=Path(args.out), repeat=args.repeat, seed=args.seed,
@@ -327,6 +334,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--baseline", default=None, metavar="RUN", help="跑完对这次基线做门禁（退出码 1 = 拦截）")
     _gate_args(p_run)
     p_run.add_argument("--html", action="store_true", help="跑完生成自包含 HTML 报告（results/<run_id>/report.html）")
+    p_run.add_argument(
+        "--record-dir", default=None,
+        help="library 录制根（recordings/ 下的目录）；录制必传，不提供隐式默认路径",
+    )
+    p_run.add_argument("--allow-existing", action="store_true", help="library 录制根非空时放行（目录级检查）")
+    p_run.add_argument("--force-overwrite", action="store_true", help="library 允许覆盖已有录制（打印并记录新旧 sha256）")
     p_run.set_defaults(func=cmd_run)
 
     p_cmp = sub.add_parser("compare", help="基线门禁：两次运行逐条对比修复状态，判定放行 / 拦截")
