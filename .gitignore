@@ -13,3 +13,6 @@ judgements/local/
 
 # 提交包产物（scripts/pack_submission.py 生成）
 dist/
+
+# 讲解视频工程（整目录不入库：源工程、素材、构建产物都不进 git；成片单独交付）
+video/
