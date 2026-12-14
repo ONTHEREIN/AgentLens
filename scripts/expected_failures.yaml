@@ -1,6 +1,6 @@
 meta:
   generated_at: '2026-12-15'
-  head: be024fb
+  head: 12f9068
   generator: scripts/gen_expected_failures.py
   runs:
     onegzus: 20261215-0223-9309
@@ -17,9 +17,10 @@ meta:
     python -m agentlens run cases/library/ --adapter library --llm-judge --html
 
     python -m agentlens run cases/dsh/ --adapter dsh --llm-judge --html'
+  changelog_semantics: changelog 只追加，不原地改写；added / removed / layer_changed 表示相对上一版的变化，初稿没有上一版，因此三者均为空。
 changelog:
 - date: '2026-12-15'
-  head: be024fb
+  head: 12f9068
   change: 初稿：按 feat/agent be024fb 的干净回放（AGENTLENS_RECORD=0，--llm-judge）登记 79 条
   evidence: run onegzus=20261215-0223-9309 / generated=20261215-0224-7b97 / faults=20261215-0224-7eca
     / library=20261215-0224-45ec / dsh=20261215-0224-403f

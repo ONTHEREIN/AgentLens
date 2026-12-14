@@ -160,6 +160,10 @@ def build(runs: dict[str, Path], change: str, out: Path) -> dict:
             "generator": "scripts/gen_expected_failures.py",
             "runs": runs_meta,
             "command": COMMANDS,
+            "changelog_semantics": (
+                "changelog 只追加，不原地改写；added / removed / layer_changed 表示相对上一版"
+                "的变化，初稿没有上一版，因此三者均为空。"
+            ),
         },
         "changelog": changelog,
         "suites": suites,
