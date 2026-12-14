@@ -117,18 +117,21 @@ def check_runner_cleanup(tmp: Path) -> None:
 def check_log_truncation(tmp: Path) -> None:
     results = tmp / "results"
     results.mkdir(parents=True)
-    old = [f"2026-01-01T00:00:00\t清理\t/x/old{i}\tRuntimeError\told{i}" for i in range(200)]
+    old = [f"2026-01-01T00:00:00\t清理\t/x/old{i}\tRuntimeError\told{i}" for i in range(250)]
     (results / ".cleanup.log").write_text(
-        "\n".join(["# 累计 250 条，最近更新 2026-01-01T00:00:00", *old]) + "\n",
-        encoding="utf-8",
+        "\n".join(["# 累计 250", *old]) + "\n", encoding="utf-8"
     )
     runner._log_cleanup(results, "清理", results / "new", RuntimeError("x"))
     total, entries = _log_state(results)
     assert total == 251, total
     assert len(entries) == 200, len(entries)
+    dropped = 250 + 1 - len(entries)
+    assert dropped == 51, dropped
+    assert total == dropped + len(entries), (total, dropped, len(entries))
     assert "new" in entries[-1], entries[-1]
     assert "old0" not in "\n".join(entries), "截断后仍保留最旧条目"
-    print(f"  清理日志截断：正文 {len(entries)} 条，累计计数保留为 {total}")
+    assert not (results / ".cleanup.log.tmp").exists(), "临时文件未 rename 掉"
+    print(f"  清理日志轮转：正文 {len(entries)} 条，被轮转 {251 - len(entries)} 条，累计计数 {total}")
 
 
 def main() -> int:

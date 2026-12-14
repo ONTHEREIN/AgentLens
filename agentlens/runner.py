@@ -6,6 +6,7 @@ trace 先落盘、再统计 —— 顺序不能反：报告里的每个数字都
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import sys
@@ -29,13 +30,14 @@ def new_run_id() -> str:
 
 
 CLEANUP_LOG_LIMIT = 200
-_HEADER = re.compile(r"^# 累计 (\d+) 条")
+_HEADER = re.compile(r"^# 累计 (\d+)\s*$")
 
 
 def _log_cleanup(out_dir: Path, action: str, run_dir: Path, exc: BaseException) -> None:
     """清理/保留记录写 results/.cleanup.log：先记账再删除，删失败也留得下痕迹。
 
-    文件头固定累计条数（截断只丢正文，不丢计数），正文只留最近 200 条。
+    文件头固定 `# 累计 <纯数字>`（截断只丢正文，不丢计数），正文只留最近 200 条。
+    轮转整文件重写：临时文件 + rename，避免中断落在两次写之间导致计数与正文对不上。
     """
     log = out_dir / ".cleanup.log"
     lines = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
@@ -52,7 +54,9 @@ def _log_cleanup(out_dir: Path, action: str, run_dir: Path, exc: BaseException) 
     total += 1
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     entries = (entries + [f"{stamp}\t{action}\t{run_dir}\t{type(exc).__name__}\t{run_dir.name}"])[-CLEANUP_LOG_LIMIT:]
-    log.write_text("\n".join([f"# 累计 {total} 条，最近更新 {stamp}", *entries]) + "\n", encoding="utf-8")
+    tmp = log.with_name(log.name + ".tmp")
+    tmp.write_text("\n".join([f"# 累计 {total}", *entries]) + "\n", encoding="utf-8")
+    os.replace(tmp, log)
 
 
 @contextmanager
