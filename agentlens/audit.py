@@ -76,15 +76,17 @@ def trace_key(trace: dict[str, Any]) -> str:
     """同一用例、同样的回答与 span → 同一指纹（与 run_id、耗时无关）。
 
     回放时工具在本机实测耗时（0ms / 1ms 抖动），计时字段不进指纹，否则标注无法跨运行沿用。
+    多轮用例把 turn 拼进指纹（turn == 0 保持原算法逐字节不变，历史标注全靠它）。
     """
     spans = [
         {k: v for k, v in span.items() if k not in ("latency_ms", "t_start_ms")}
         for span in trace.get("spans", [])
     ]
-    blob = json.dumps(
-        {"case": trace["case_id"], "answer": trace.get("answer", ""), "spans": spans},
-        ensure_ascii=False, sort_keys=True,
-    )
+    payload: dict[str, Any] = {"case": trace["case_id"], "answer": trace.get("answer", ""), "spans": spans}
+    turn = trace.get("turn", 0)
+    if turn:
+        payload["turn"] = turn
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
@@ -442,12 +444,13 @@ def calibration(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str,
 
 
 def compare_runs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
-    """按用例对齐两次运行（每条用例取首条 trace），列出判定、归因、裁判与回答的变化。"""
+    """按 (case_id, turn) 对齐两次运行，列出判定、归因、裁判与回答的变化。"""
 
-    def index(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
+    def index(detail: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
+        out: dict[tuple[str, int], dict[str, Any]] = {}
         for row in detail["rows"]:
-            out.setdefault(row["trace"]["case_id"], row)
+            key = (row["trace"]["case_id"], row["trace"].get("turn", 0))
+            out.setdefault(key, row)
         return out
 
     left, right = index(a), index(b)
@@ -467,8 +470,9 @@ def compare_runs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         }
 
     items = []
-    for case_id in sorted(set(left) | set(right)):
-        sa, sb = side(left.get(case_id)), side(right.get(case_id))
+    for key in sorted(set(left) | set(right)):
+        case_id, turn = key
+        sa, sb = side(left.get(key)), side(right.get(key))
         changes = []
         if sa and sb:
             for field, label in (("verdict", "判定"), ("layer", "归因"), ("llm", "LLM 结论")):
@@ -478,8 +482,11 @@ def compare_runs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
                 changes.append("执行内容")
         else:
             changes.append("仅一侧有")
-        row = left.get(case_id) or right.get(case_id)
-        items.append({"case_id": case_id, "dimension": row["dimension"], "a": sa, "b": sb, "changes": changes})
+        row = left.get(key) or right.get(key)
+        items.append({
+            "case_id": case_id, "turn": turn, "dimension": row["dimension"],
+            "a": sa, "b": sb, "changes": changes,
+        })
     changed = [i for i in items if i["changes"]]
     return {
         "a": a["summary"],
@@ -499,6 +506,8 @@ GATE_STATES: dict[str, str] = {
     "still_passing": "仍通过",
     "added": "新增用例",
     "removed": "移除用例",
+    # 多轮用例两侧都 skip（如无录制）时仍逐轮成条，但不参与门禁结论
+    "unjudged": "未判定（跳过）",
 }
 
 
@@ -536,29 +545,32 @@ def gate(
     max_regressions: int = 0,
     latency_tolerance: float = 0.2,
 ) -> dict[str, Any]:
-    """基线门禁：按用例对齐（各取首条 trace），给每条用例一个修复状态，再判这次能不能放行。
+    """基线门禁：按 (case_id, turn) 对齐，给每条用例一个修复状态，再判这次能不能放行。
 
     放行条件：新增失败不超过 max_regressions，且共同用例的 p90 耗时涨幅不超过 latency_tolerance。
     只比两侧都有的用例；新增 / 移除的用例单列，不进门禁结论，也不进 McNemar。
+    多轮用例逐轮成条：turn >= 1 且两侧都 skip 时记为「未判定」，不静默吞掉。
     """
 
-    def index(traces: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
+    def index(traces: list[dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:
+        out: dict[tuple[str, int], dict[str, Any]] = {}
         for t in traces:
-            out.setdefault(t["case_id"], t)
+            out.setdefault((t["case_id"], t.get("turn", 0)), t)
         return out
 
     left, right = index(base), index(cur)
     items = []
-    for case_id in sorted(set(left) | set(right)):
-        a, b = left.get(case_id), right.get(case_id)
+    for case_id, turn in sorted(set(left) | set(right)):
+        a, b = left.get((case_id, turn)), right.get((case_id, turn))
         if a is None or b is None:
             state = "added" if a is None else "removed"
         else:
             va, vb = a["verdict"]["rule"], b["verdict"]["rule"]
             if va == "skip" or vb == "skip":
-                continue
-            if va == "pass":
+                if turn == 0:
+                    continue
+                state = "unjudged"
+            elif va == "pass":
                 state = "still_passing" if vb == "pass" else "regressed"
             elif vb == "pass":
                 state = "fixed"
@@ -566,15 +578,16 @@ def gate(
                 state = "still_failing" if a.get("layer") == b.get("layer") else "relayered"
         items.append({
             "case_id": case_id,
+            "turn": turn,
             "state": state,
             "base": None if a is None else {"verdict": a["verdict"]["rule"], "layer": a.get("layer")},
             "cur": None if b is None else {"verdict": b["verdict"]["rule"], "layer": b.get("layer")},
         })
 
     counts = Counter(i["state"] for i in items)
-    common = [c for c in left if c in right]
-    perf_a = perf_stats([left[c] for c in common])
-    perf_b = perf_stats([right[c] for c in common])
+    common = [key for key in left if key in right]
+    perf_a = perf_stats([left[key] for key in common])
+    perf_b = perf_stats([right[key] for key in common])
     p90_ratio = (
         round(perf_b["p90_ms"] / perf_a["p90_ms"] - 1, 3) + 0.0  # + 0.0 把 -0.0 规整成 0.0
         if perf_a["p90_ms"] and perf_b["p90_ms"] is not None else None
