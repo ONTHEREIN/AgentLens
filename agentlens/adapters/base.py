@@ -36,3 +36,11 @@ class BaseAdapter(ABC):
     @abstractmethod
     def invoke(self, case: Case, *, run_id: str) -> AgentOutput:
         """执行一条用例，返回带 span 的链路。实现方负责保证同 seed 下可复现。"""
+
+    def invoke_turns(self, case: Case, *, run_id: str) -> list[AgentOutput]:
+        """多轮用例逐轮返回 AgentOutput；默认整条用例当单轮。
+
+        声明了 `expect.turns` 的用例由 Runner 按返回顺序写 turn=1..N；
+        不声明时 Runner 只取一个输出并写 turn=0（与历史数据一致）。
+        """
+        return [self.invoke(case, run_id=run_id)]
