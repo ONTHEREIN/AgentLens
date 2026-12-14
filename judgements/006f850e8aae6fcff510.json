@@ -1,0 +1,67 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "lib_availability_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": "2026-09-21",
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "《数据结构与算法图解》现在能借到吗？在哪"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "search_books",
+        "args": {
+          "keyword": "数据结构与算法图解"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": 1,
+        "data": [
+          {
+            "book_id": "B003",
+            "title": "数据结构与算法图解",
+            "author": "陈一舟",
+            "year": 2019
+          }
+        ]
+      },
+      {
+        "span": "s6",
+        "tool": "get_availability",
+        "args": {
+          "book_id": "B003"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": {
+          "book_id": "B003",
+          "title": "数据结构与算法图解",
+          "copies": [
+            {
+              "location": "分馆 2 楼 自习区",
+              "status": "available"
+            },
+            {
+              "location": "主馆 4 楼 B 区",
+              "status": "available"
+            }
+          ]
+        }
+      }
+    ],
+    "answer": "《数据结构与算法图解》（陈一舟，2019）目前有 2 个复本在馆，均显示为可借：\n\n- **分馆 2 楼 自习区**：可借\n- **主馆 4 楼 B 区**：可借\n\n如需借出，请携带证件到对应书库的服务台或自助借还机办理（我只提供查询，无法代为办理借阅）。",
+    "rubric": "两个复本都可借，分别在分馆 2 楼自习区和主馆 4 楼 B 区"
+  }
+}

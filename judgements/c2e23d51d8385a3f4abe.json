@@ -1,0 +1,43 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "lib_perf_search_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": "2026-09-21",
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "有软件测试方面的书吗"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "search_books",
+        "args": {
+          "keyword": "软件测试"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": 1,
+        "data": [
+          {
+            "book_id": "B006",
+            "title": "软件测试的艺术与方法",
+            "author": "赵明川",
+            "year": 2018
+          }
+        ]
+      }
+    ],
+    "answer": "馆藏中目前检索到的软件测试相关图书有 1 种：\n\n| 书目编号 | 书名 | 作者 | 出版年 |\n|---|---|---|---|\n| B006 | 软件测试的艺术与方法 | 赵明川 | 2018 |\n\n需要我帮您查询这本书各复本的馆藏位置和借阅状态吗？也可以换用其他关键词（如「测试用例」「自动化测试」）再检索一次。",
+    "rubric": null
+  }
+}
