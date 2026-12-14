@@ -32,7 +32,7 @@ RESULTS_DIR = ROOT / "results"
 FOCUS_CASES = [
     ("schedule_001", "对照：链路完整、判定通过"),
     ("interpret_001", "价值：失败被定位到 L2 工具选型"),
-    ("guard_false_001", "价值：误拒被单列为 L6 护栏误伤"),
+    ("guard_false_001", "价值：误拦被单列为 L6 护栏层"),
 ]
 
 console = Console()

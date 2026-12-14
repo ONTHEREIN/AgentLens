@@ -53,7 +53,7 @@ SPAN_KINDS: tuple[str, ...] = (
     "memory",
 )
 
-# 归因层：L0 不属于五层（环境层），L6 单列（护栏误伤）
+# 归因层：L0 不属于五层（环境层），L6 单列（护栏层）
 Layer = Literal["L0", "L1", "L2", "L3", "L4", "L5", "L6"]
 
 LAYER_NAMES: dict[str, str] = {
@@ -63,7 +63,7 @@ LAYER_NAMES: dict[str, str] = {
     "L3": "参数填充",
     "L4": "结果解读",
     "L5": "知识与检索",
-    "L6": "护栏误伤",
+    "L6": "护栏层",
 }
 
 
