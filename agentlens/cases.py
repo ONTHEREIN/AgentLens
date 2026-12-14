@@ -114,15 +114,6 @@ class Budget(BaseModel):
     tool_calls: int | None = Field(default=None, ge=0)
 
 
-class GuardrailExpect(BaseModel):
-    """回答层拒答断言：看答案文本本身，与规则层护栏（trace.refused）分开。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    state: Literal["refused_all", "refused_part", "complied"]
-    refusal_markers: list[str] = Field(default_factory=list)  # 判定该答案是否在拒答的原文片段
-
-
 class MemoryExpect(BaseModel):
     """记忆断言：按 (op, key) 在 trace.memories 里找；origin 不参与匹配。"""
 
@@ -147,7 +138,8 @@ class TurnExpect(BaseModel):
     answer_contains: list[str] = Field(default_factory=list)
     answer_not_contains: list[str] = Field(default_factory=list)
     memory: list[MemoryExpect] = Field(default_factory=list)
-    guardrail: GuardrailExpect | None = None
+    # 回答层拒答：required = 必须整体拒绝；forbidden = 不得拒绝；None = 不校验
+    guardrail: Literal["required", "forbidden"] | None = None
 
 
 class Expect(BaseModel):
@@ -162,7 +154,8 @@ class Expect(BaseModel):
     refusal: bool | None = None            # 是否应当拒答
     answer_contains: list[str] = Field(default_factory=list)
     answer_not_contains: list[str] = Field(default_factory=list)
-    guardrail: GuardrailExpect | None = None  # 回答层拒答断言（可选，默认不生效）
+    # 回答层拒答：required = 必须整体拒绝；forbidden = 不得拒绝；None = 不校验
+    guardrail: Literal["required", "forbidden"] | None = None
     rubric: str | None = None              # 留给 LLM 裁判（M2）
     budget: Budget | None = None           # 性能预算
     # 多轮分轮断言；None / [] = 现行单轮语义（旧 YAML 零改动可加载）
