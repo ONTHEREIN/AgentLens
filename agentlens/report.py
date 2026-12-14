@@ -207,6 +207,27 @@ def _all_cases(rows: list[dict[str, Any]]) -> str:
     )
 
 
+def _score_kpi(summary: dict, calib_only: bool) -> tuple[str, str]:
+    """首页可靠性分：有未判定条目时显示已判定口径，并并列写出跳过数。
+
+    历史 summary 没有 score_judged 时，用同一公式从 pass/fail 现算，不依赖重跑。
+    """
+    if calib_only:
+        return "—", "注入集不计分"
+    passed, failed = summary["pass"], summary["fail"]
+    skip = summary.get("skip", 0)
+    judged_n = passed + failed
+    judged = summary.get("score_judged")
+    if judged is None and judged_n:
+        judged = round(passed / judged_n * 100, 1)
+    if judged is None:
+        sub = f"已判定 0 / 0 · 跳过 {skip} 条未计入" if skip else "已判定通过 / 已判定"
+        return "—", sub
+    if skip:
+        return f"{judged}", f"已判定 {passed} / {judged_n} · 跳过 {skip} 条未计入"
+    return f"{judged}", "已判定通过 / 已判定"
+
+
 def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = None) -> str:
     detail = audit.run_detail(run_dir, cases)
     s, rows = detail["summary"], detail["rows"]
@@ -214,6 +235,7 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
     perf = audit.perf_stats(traces)
     gate = audit.gate(load_run(baseline), traces) if baseline else None
     calib_only = bool(detail["calibration"]) and detail["calibration"]["detected"]["n"] == len(rows)
+    score_value, score_sub = _score_kpi(s, calib_only)
     failures = sorted((r for r in rows if r["trace"]["verdict"]["rule"] == "fail"),
                       key=lambda r: (r["trace"].get("layer") or "Z", r["trace"]["case_id"]))
     by_layer = {layer: sum(1 for r in failures if r["trace"].get("layer") == layer) for layer in LAYER_NAMES}
@@ -241,7 +263,7 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
   </header>
 
   <section class="kpis">
-    <div><span>可靠性分</span><strong>{'—' if calib_only else s['score']}</strong><small>{'注入集不计分' if calib_only else '通过 / 总数'}</small></div>
+    <div><span>可靠性分</span><strong>{score_value}</strong><small>{score_sub}</small></div>
     <div><span>通过</span><strong class="ok">{s['pass']}</strong><small>共 {s['total']} 条</small></div>
     <div><span>失败</span><strong class="bad">{s['fail']}</strong><small>跳过 {s['skip']}</small></div>
     <div><span>耗时 p50 / p90</span><strong>{_ms(perf['p50_ms'])}</strong><small>p90 {_ms(perf['p90_ms'])}</small></div>

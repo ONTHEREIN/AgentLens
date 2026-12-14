@@ -27,6 +27,7 @@ from typing import Any
 from .cases import Case
 from .judge.llm import CACHE_DIR, LOCAL_CACHE_DIR, JudgeConfig, applicable_to, evidence_for, judge_evidence
 from .judge.rules import _check_status
+from .metrics import score_metrics
 from .runner import load_run
 from .schema import DIMENSIONS, LAYER_NAMES, Trace, Verdict
 
@@ -173,6 +174,7 @@ def _mtime(file: Path) -> str:
 def summarize(run_id: str, generated_at: str, traces: list[dict[str, Any]], *, source: str) -> dict[str, Any]:
     counts = Counter(t["verdict"]["rule"] for t in traces)
     total = len(traces)
+    scores = score_metrics(counts["pass"], counts["fail"], counts["skip"])
     return {
         "run_id": run_id,
         "source": source,
@@ -183,7 +185,8 @@ def summarize(run_id: str, generated_at: str, traces: list[dict[str, Any]], *, s
         "pass": counts["pass"],
         "fail": counts["fail"],
         "skip": counts["skip"],
-        "score": round(counts["pass"] / total * 100, 1),
+        "score": scores["score"],
+        "score_judged": scores["score_judged"],
         "llm_judge": any(llm_check(t) or t["verdict"].get("judge_degraded") for t in traces),
         "judge_degraded": sum(1 for t in traces if t["verdict"].get("judge_degraded")),
     }

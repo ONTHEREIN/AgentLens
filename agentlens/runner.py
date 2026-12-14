@@ -16,6 +16,7 @@ from .attribute import attribute
 from .cases import Case
 from .judge.llm import JudgeConfig, applicable, judge_faithfulness
 from .judge.rules import judge
+from .metrics import score_metrics
 from .schema import Trace
 
 
@@ -57,12 +58,14 @@ class RunResult:
             for (cid, turn), s in seen.items() if len(s) > 1
         ]
 
+        scores = score_metrics(passed, failed, total - passed - failed)
         return {
             "total": total,
             "pass": passed,
             "fail": failed,
             "skip": total - passed - failed,
-            "score": round(passed / total * 100, 1) if total else 0.0,
+            "score": scores["score"],
+            "score_judged": scores["score_judged"],
             "layers": dict(sorted(layers.items())),
             "unstable_cases": unstable,
         }
