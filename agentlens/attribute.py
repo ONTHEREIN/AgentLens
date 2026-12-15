@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .cases import Case, tool_name
+from .cases import Case, plan_gap
 from .schema import LAYER_NAMES, Trace
 
 # status=error 里属于环境/工具的失败：调用异常、网络、鉴权、录制缺失。
@@ -131,13 +131,18 @@ def attribute(case: Case, trace: Trace) -> Attribution:
     # 1 —— 意图与规划：没有 plan，或 plan 里想的和实际做的不是一回事
     if plan is None:
         return Attribution("L1", "trace 中缺失 plan span，无法确认意图与规划", [])
-    # 计划列的是工具名；对计划内工具换参数多调几次（如分学期查询）不算脱节
-    if plan.steps and _distinct([tool_name(s) for s in plan.steps]) != _distinct(actual):
-        return Attribution(
-            "L1",
-            f"计划执行 {plan.steps}，实际调用 {actual}，规划与执行脱节",
-            [plan.span_id, *[t.span_id for t in trace.tool_calls]],
-        )
+    # 计划列的是工具名；对计划内工具换参数多调几次（如分学期查询）不算脱节。
+    # 用例声明的计划外工具（plan_allow_extra）同样不算脱节 —— 与 judge 共用 plan_gap，
+    # 否则「plan 已放行、因别的检查失败」会被误归成 L1 规划脱节。
+    if plan.steps:
+        allow = case.expect.plan_allow_extra
+        gap = plan_gap(plan.steps, actual, allow.tools if allow else None)
+        if gap.drifted:
+            return Attribution(
+                "L1",
+                f"计划执行 {plan.steps}，实际调用 {actual}，规划与执行脱节",
+                [plan.span_id, *[t.span_id for t in trace.tool_calls]],
+            )
     if not plan.steps:
         return Attribution("L1", "plan 未给出任何步骤，任务未进入工具执行", [plan.span_id])
 

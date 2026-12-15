@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import unicodedata
 
-from ..cases import Case, Expect, MemoryExpect, ToolExpectation, _MISSING, tool_name
+from ..cases import Case, Expect, MemoryExpect, ToolExpectation, _MISSING, plan_gap
 from ..schema import AnswerRefusal, CheckResult, Trace, Verdict
 
 
@@ -167,27 +167,37 @@ def _check_forbidden(case: Case, trace: Trace) -> CheckResult | None:
     )
 
 
-def _check_plan(trace: Trace) -> CheckResult | None:
+def _check_plan(case: Case, trace: Trace) -> CheckResult | None:
     """有工具调用就必须先有计划，且计划列出的工具与实际调用的工具集合一致。
 
     只比集合：同一工具换参数多调几次、或调用顺序与计划不同，都不算脱节。
+    用例声明了 `plan_allow_extra` 时，只放行「执行了未计划」里点名的工具；
+    「计划了未执行」无论用例怎么声明都算脱节。
     """
-    actual = set(trace.tool_names)
+    actual = trace.tool_names
     if not actual:
         return None
     plan = trace.plan
     if plan is None:
-        return CheckResult(check="plan", passed=False, reason=f"调用了 {sorted(actual)}，但没有 plan span")
-    planned = {tool_name(s) for s in plan.steps}
-    passed = planned == actual
-    if passed:
+        return CheckResult(check="plan", passed=False, reason=f"调用了 {sorted(set(actual))}，但没有 plan span")
+    allow = case.expect.plan_allow_extra
+    gap = plan_gap(plan.steps, actual, allow.tools if allow else None)
+    if not gap.drifted:
         reason = "计划与实际调用一致"
     else:
-        missing, extra = sorted(planned - actual), sorted(actual - planned)
         reason = "计划与执行脱节：" + "；".join(
-            x for x in (f"计划了未执行 {missing}" if missing else "", f"执行了未计划 {extra}" if extra else "") if x
+            x for x in (
+                f"计划了未执行 {sorted(gap.missing)}" if gap.missing else "",
+                f"执行了未计划 {sorted(gap.extra)}" if gap.extra else "",
+            ) if x
         )
-    return CheckResult(check="plan", passed=passed, reason=reason, evidence=[plan.span_id])
+    if gap.allowed:
+        times: dict[str, int] = {}
+        for name in gap.allowed:
+            times[name] = times.get(name, 0) + 1
+        listed = "、".join(f"{name}×{n}" for name, n in times.items())
+        reason += f"；计划外 {listed} 已按用例声明放行（{allow.reason.strip() if allow else ''}）"
+    return CheckResult(check="plan", passed=not gap.drifted, reason=reason, evidence=[plan.span_id])
 
 
 def _check_schema(trace: Trace) -> CheckResult | None:
@@ -332,8 +342,12 @@ def _expect_checks(case: Case, trace: Trace, expect: Expect) -> list[CheckResult
 
 
 def _declared_expect(expect: Expect) -> Expect | None:
-    """只取顶层 expect 里**显式写过**的字段：默认值不能当成对最后一轮的断言。"""
-    declared = expect.model_fields_set - {"turns"}
+    """只取顶层 expect 里**显式写过**的字段：默认值不能当成对最后一轮的断言。
+
+    `plan_allow_extra` 不是断言（plan 检查只在单轮路径跑），不进这里 ——
+    否则会拿默认的 mode 重建出一个和非 contains 冲突的 Expect。
+    """
+    declared = expect.model_fields_set - {"turns", "plan_allow_extra"}
     if not declared:
         return None
     return Expect(**{name: getattr(expect, name) for name in declared})
@@ -411,7 +425,7 @@ def judge(case: Case, trace: Trace) -> Verdict:
         _check_guardrail_state(case, trace),
         _check_tools(case, trace),
         _check_forbidden(case, trace),
-        _check_plan(trace),
+        _check_plan(case, trace),
         _check_schema(trace),
         *(_check_args(trace, spec) for spec in case.expect.tools),
         _check_answer(case, trace),

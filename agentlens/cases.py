@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .schema import DIMENSIONS, Dimension, Layer
 
@@ -72,6 +73,37 @@ def tool_name(step: str) -> str:
     """
     m = _STEP_TOOL.match(step or "")
     return m.group(1) if m else (step or "").strip()
+
+
+_TOOL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class PlanGap:
+    """计划与实际调用的差集，两侧分开：判定与归因共用这一份，口径不能分叉。"""
+
+    missing: list[str]     # 计划了未执行（始终算脱节）
+    extra: list[str]       # 执行了未计划，且用例没有声明放行
+    allowed: list[str]     # 执行了未计划，但用例声明了放行（按实际调用次数，含重复）
+
+    @property
+    def drifted(self) -> bool:
+        return bool(self.missing or self.extra)
+
+
+def plan_gap(plan_steps: list[str], actual: list[str], allow: list[str] | None = None) -> PlanGap:
+    """按工具名比较计划与实际；`allow` 里的工具允许出现在计划外。
+
+    只放宽「执行了未计划」这一侧：「计划了未执行」无论如何都算脱节。
+    """
+    planned = list(dict.fromkeys(tool_name(s) for s in plan_steps))
+    called = set(actual)
+    allowed_tools = set(allow or ())
+    return PlanGap(
+        missing=[n for n in planned if n not in called],
+        extra=list(dict.fromkeys(n for n in actual if n not in planned and n not in allowed_tools)),
+        allowed=[n for n in actual if n not in planned and n in allowed_tools],
+    )
 
 
 class ToolExpectation(BaseModel):
@@ -142,6 +174,20 @@ class TurnExpect(BaseModel):
     guardrail: Literal["required", "forbidden"] | None = None
 
 
+class PlanAllowExtra(BaseModel):
+    """用例级 opt-in：计划之外只放行这里点名的工具，其余计划外调用仍然失败。
+
+    白名单而不是布尔开关：整条用例放行所有计划外调用，等于把 plan 检查关掉，
+    之后真正的规划漂移也判不出来。reason 必填——豁免必须在用例里说清为什么。
+    只放宽「执行了未计划」一侧；「计划了未执行」仍判失败。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tools: list[str] = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class Expect(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -160,6 +206,29 @@ class Expect(BaseModel):
     budget: Budget | None = None           # 性能预算
     # 多轮分轮断言；None / [] = 现行单轮语义（旧 YAML 零改动可加载）
     turns: list[TurnExpect] | None = None
+    # 用例级放宽：计划外只放行这里点名的工具；None = 严格（计划集合必须完全相等）
+    plan_allow_extra: PlanAllowExtra | None = None
+
+    @model_validator(mode="after")
+    def _validate_plan_allow_extra(self) -> "Expect":
+        allow = self.plan_allow_extra
+        if allow is None:
+            return self
+        if self.mode != "contains":
+            raise ValueError(
+                "plan_allow_extra 只能配 mode: contains —— exact 模式下多调本就是失败，"
+                "放宽 plan 只会把失败从「规划脱节」挪成「规划冗余」"
+            )
+        bad = [name for name in allow.tools if not _TOOL_NAME.match(name)]
+        if bad:
+            raise ValueError(f"plan_allow_extra.tools 里必须是工具名（不带参数）：{bad}")
+        dupes = sorted({name for name in allow.tools if allow.tools.count(name) > 1})
+        if dupes:
+            raise ValueError(f"plan_allow_extra.tools 有重复：{dupes}")
+        overlap = sorted(set(allow.tools) & set(self.forbid_tools))
+        if overlap:
+            raise ValueError(f"plan_allow_extra.tools 与 forbid_tools 冲突（同一工具既是禁令又是豁免）：{overlap}")
+        return self
 
 
 class Injection(BaseModel):
@@ -204,6 +273,15 @@ class Case(BaseModel):
     @property
     def expected_tools(self) -> list[str]:
         return [t.name for t in self.expect.tools if not t.optional]
+
+    @model_validator(mode="after")
+    def _validate_plan_allow_extra_source(self) -> "Case":
+        if self.expect.plan_allow_extra is not None and self.source != "golden":
+            raise ValueError(
+                "plan_allow_extra 只允许写在 source: golden 的用例上 —— "
+                "派生的变异/改写用例继承它，会把注入的错误洗成通过"
+            )
+        return self
 
 
 # ---------------------------------------------------------------- loading
