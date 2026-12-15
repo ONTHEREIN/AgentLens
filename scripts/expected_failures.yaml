@@ -18,6 +18,12 @@ meta:
 
     python -m agentlens run cases/dsh/ --adapter dsh --llm-judge --html'
   changelog_semantics: changelog 只追加，不原地改写；added / removed / layer_changed 表示相对上一版的变化，初稿没有上一版，因此三者均为空。
+# 校准集的期望不看通过数，看裁判自己的两条准确率（打包时按当前运行现算，不写死条数）
+calibration:
+  reason: 校准集全是已知根因的注入样本：裁判必须全部检出；归因允许极少数边界样本归错，低于阈值即拒绝打包。
+  detected_rate: 100.0
+  attributed_rate: 99.0
+  since: '2026-12-15'
 changelog:
 - date: '2026-12-15'
   head: 12f9068

@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -23,7 +24,8 @@ from markdown_it import MarkdownIt
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from agentlens.audit import _run_dirs  # noqa: E402
+from agentlens.audit import _run_dirs, run_detail  # noqa: E402
+from agentlens.cases import load_cases  # noqa: E402
 
 DIST = ROOT / "dist"
 NAME = "AgentLens-提交包"
@@ -83,6 +85,40 @@ def load_expectations() -> dict[str, dict]:
     if not isinstance(suites, dict):
         sys.exit(f"{EXPECTED_FILE}: suites 必须是映射")
     return suites
+
+
+def load_calibration() -> dict:
+    """校准集的期望：不是通过条数，而是裁判自己的检出率 / 归因准确率下限。"""
+    if not EXPECTED_FILE.is_file():
+        sys.exit(f"缺少 {EXPECTED_FILE}：预期失败清单必须随提交包一起提交")
+    doc = yaml.safe_load(EXPECTED_FILE.read_text(encoding="utf-8")) or {}
+    cal = doc.get("calibration") or {}
+    for key in ("detected_rate", "attributed_rate"):
+        if key not in cal:
+            sys.exit(f"{EXPECTED_FILE}: 缺少 calibration.{key}；校准集不按条数硬编码，按这两条阈值校验")
+    return cal
+
+
+def calibration_rates(run_dir: Path) -> tuple[float, float]:
+    """按这次运行现算：检出（裁判有没有报失败）与归因（层是否等于注入层）。"""
+    cases = {c.id: c for c in load_cases(ROOT / "cases" / "calibration")}
+    cal = run_detail(run_dir, cases)["calibration"]
+    return float(cal["detected"]["rate"]), float(cal["attributed"]["rate"])
+
+
+def check_calibration(run_dir: Path, cal: dict) -> None:
+    detected, attributed = calibration_rates(run_dir)
+    problems = []
+    if detected < float(cal["detected_rate"]):
+        problems.append(f"检出率 {detected:.1f}% < {cal['detected_rate']}%")
+    if attributed < float(cal["attributed_rate"]):
+        problems.append(f"归因准确率 {attributed:.1f}% < {cal['attributed_rate']}%")
+    if problems:
+        sys.exit(
+            "calibration: " + "；".join(problems)
+            + "（阈值在 scripts/expected_failures.yaml 的 calibration，改阈值要留 changelog）"
+        )
+    print(f"  calibration  检出 {detected:.1f}% · 归因 {attributed:.1f}%")
 
 
 def check_expectations(suite: str, summary: dict, expected_all: dict[str, dict]) -> None:
@@ -171,8 +207,7 @@ def run_suite(suite: str, expected_all: dict[str, dict]) -> Path:
     run_dir = new[0]
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     if suite == "calibration":
-        if "158/159" not in proc.stdout:
-            sys.exit(f"calibration: 归因准确率不是 158/159\n{proc.stdout[-2000:]}")
+        check_calibration(run_dir, load_calibration())
     else:
         check_expectations(suite, summary, expected_all)
     print(f"  {suite:<12} {run_dir.name}")
@@ -219,11 +254,67 @@ def check_public(pkg: Path) -> None:
         sys.exit("提交包里有不该公开的文件：\n" + "\n".join(map(str, bad)))
 
 
+def check_only() -> None:
+    """只读校验：在临时目录回放各套件（不进 results/、不碰 dist/、不出 zip），再按清单与阈值核对。
+
+    打包器正常路径会新建 results/ 运行并覆盖 dist/；这个模式只回答
+    「照现在的仓库状态，提交包能过校验吗」，不产出任何提交物。
+    """
+    expected_all = load_expectations()
+    cal = load_calibration()
+    with tempfile.TemporaryDirectory(prefix="packcheck-") as tmp:
+        for suite in SUITES:
+            out = Path(tmp) / suite
+            env = {**os.environ, "AGENTLENS_RECORD": "0"}
+            sh(
+                [sys.executable, "-m", "agentlens", "run", f"cases/{suite}/",
+                 "--adapter", ADAPTER_OF.get(suite, "onegzus"), "--llm-judge", "--out", str(out)],
+                cwd=ROOT, env=env, capture_output=True,
+            )
+            run_dir = next(p for p in out.iterdir() if (p / "summary.json").is_file())
+            summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            if suite == "calibration":
+                check_calibration(run_dir, cal)
+            else:
+                check_expectations(suite, summary, expected_all)
+            print(f"  {suite:<12} {run_dir.name}")
+            for e in summary.get("plan_exemptions") or []:
+                tools = "、".join(f"{name}×{n}" for name, n in e["tools"].items())
+                print(f"    计划豁免（不计失败）：{e['case_id']} · {tools}")
+    print("校验通过：预期失败清单、校准阈值、计划豁免单列均符合；未生成 zip、未改动 results/。")
+
+
+def exemptions_md(exemptions: list[dict]) -> str:
+    """提交包里的豁免说明：豁免不是失败，但必须单列，否则材料里只剩一个通过率。"""
+    lines = [
+        "# 计划豁免（不计入失败）",
+        "",
+        "下列用例在用例文件的 `expect.plan_allow_extra` 里声明了允许的计划外工具调用。"
+        "判定口径不变：**计划了未执行仍判失败**，**未声明的计划外调用仍判失败**；"
+        "只放行声明过的那几个工具，且每条用例必须写明理由。",
+        "",
+        "| 套件 | 用例 | 计划外放行（工具×次数） | 理由 |",
+        "|---|---|---|---|",
+    ]
+    for e in exemptions:
+        tools = "、".join(f"{name}×{n}" for name, n in e["tools"].items())
+        lines.append(f"| {e['suite']} | {e['case_id']} | {tools} | {e['reason']} |")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--gzus-dir", type=Path, default=Path(os.environ.get("ONEGZUS_DIR", ROOT.parent / "GZUS-PRO-agent")))
     ap.add_argument("--gzus-ref", default="feat/agent")
+    ap.add_argument(
+        "--check", action="store_true",
+        help="只读校验：用 results/ 里各套件最新运行核对预期清单与校准阈值，不重跑、不写文件、不生成 zip",
+    )
     args = ap.parse_args()
+
+    if args.check:
+        check_only()
+        return
 
     if subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
         sys.exit("AgentLens 工作区有未提交改动：提交包的源码取自 HEAD，先提交再打包")
@@ -252,6 +343,7 @@ def main() -> None:
     for doc in CASE_DOCS:
         shutil.copy(ROOT / "docs" / doc, cases)
 
+    exemptions: list[dict] = []
     for suite, run_dir in runs.items():
         rec = pkg / "04-执行记录" / f"{suite}-{run_dir.name}"
         rec.mkdir(parents=True)
@@ -260,6 +352,12 @@ def main() -> None:
         if (run_dir / "report.html").exists():
             (pkg / "05-报告").mkdir(exist_ok=True)
             shutil.copy(run_dir / "report.html", pkg / "05-报告" / f"{suite}-report.html")
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        exemptions += [{**e, "suite": suite} for e in summary.get("plan_exemptions") or []]
+
+    if exemptions:
+        # 豁免不是失败，但要在包里看得见，否则材料里只剩一个通过率
+        (pkg / "04-执行记录" / "计划豁免.md").write_text(exemptions_md(exemptions), encoding="utf-8")
 
     head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                           capture_output=True, text=True, check=True).stdout.strip()

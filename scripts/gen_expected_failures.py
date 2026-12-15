@@ -153,6 +153,13 @@ def build(runs: dict[str, Path], change: str, out: Path) -> dict:
     }
     changelog = list(existing.get("changelog") or [])
     changelog.append(entry)
+    # 校准集的准确率阈值是手写的期望（不按条数硬编码），重新生成时原样保留
+    calibration = (existing.get("calibration") or {
+        "reason": "校准集全是已知根因的注入样本：裁判必须全部检出；归因允许极少数边界样本归错，低于阈值即拒绝打包。",
+        "detected_rate": 100.0,
+        "attributed_rate": 99.0,
+        "since": gen_date,
+    })
     return {
         "meta": {
             "generated_at": gen_date,
@@ -165,6 +172,7 @@ def build(runs: dict[str, Path], change: str, out: Path) -> dict:
                 "的变化，初稿没有上一版，因此三者均为空。"
             ),
         },
+        "calibration": calibration,
         "changelog": changelog,
         "suites": suites,
     }
