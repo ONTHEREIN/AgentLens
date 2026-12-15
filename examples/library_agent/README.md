@@ -51,10 +51,10 @@ python examples/library_agent/agent.py "有没有讲机器学习的书"         
 计划外点名的 `get_availability`（理由写在用例字段里：检索命中后才决定查哪几本在架状态，计划阶段列不出来）。
 不是关掉 plan 检查——白名单外的计划外调用仍判失败，「计划了未执行」无论怎么声明都判失败；
 `exact` 模式、派生的变异/改写用例都不能带，加载即报错。豁免在结果里单列、**不计入失败**：
-`summary.json` 的 `plan_exemptions` 记用例、工具×次数、次数与理由，报告首页在运行信息下写一行
-「N 条用例使用了用例级 plan 豁免 · 用例：工具×次数」；CLI 的 `--trace` / `agentlens show --case`
-也能看到放行理由。已知限制：`--repeat N` 时 `summary.json` 会按重复行写出 N 条重复条目（`turn` 都是 0），
-报告侧按（用例, 轮次）合并成 1 条——两边数量会不一致，看报告或按用例去重读 summary。
+`summary.json` 的 `plan_exemptions` 按（用例, 轮次）汇总，一条记录记用例、轮次、工具×次数、`calls`、
+`samples` 与理由：`--repeat N` 重跑同一条用例仍只出一条，`samples=N`，工具次数按 N 份合计。
+报告首页在运行信息下写一行「N 条用例（M 个轮次）使用了用例级 plan 豁免，合计放行 K 次 · 用例：工具×次数」，
+与 `summary.json` 同一口径；CLI 的 `--trace` / `agentlens show --case` 也能看到放行理由。
 
 **聚合分变了，是因为一条口径变化**：门禁 `compare 20261215-0204-4a4f 20261215-0928-f957` 给出
 「已修复 1（`lib_search_topic_001`）· 仍失败 1 · 仍通过 9」，McNemar 精确检验 p = 1.0，放行（退出码 0）。
