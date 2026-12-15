@@ -26,9 +26,13 @@ sys.path.insert(0, str(ROOT))
 
 from agentlens.audit import _run_dirs, run_detail  # noqa: E402
 from agentlens.cases import load_cases  # noqa: E402
+from scripts import red_proof  # noqa: E402
 
 DIST = ROOT / "dist"
 NAME = "AgentLens-提交包"
+# 红证证据与名单：名单是权威，证据按 <kind>/<case_id>__turnN/ 组织
+EVIDENCE_DIR = ROOT / "notes" / "evidence"
+RED_PROOF_LIST = ROOT / "scripts" / "red-proof-expected.json"
 
 # 用例集顺序即打包顺序；预期失败改由 scripts/expected_failures.yaml 按 case id 校验，
 # 不再对总通过数 / 失败数计数。校准集看检出率 / 归因准确率，单独校验。
@@ -254,6 +258,16 @@ def check_public(pkg: Path) -> None:
         sys.exit("提交包里有不该公开的文件：\n" + "\n".join(map(str, bad)))
 
 
+def check_red_proofs() -> list[dict]:
+    """红证校验链：名单 → 用例 → run → manifest → 事实 → 白名单 → 体积。"""
+    try:
+        entries = red_proof.check_evidence(EVIDENCE_DIR, RED_PROOF_LIST)
+    except red_proof.RedProofError as exc:
+        sys.exit(str(exc))
+    print(f"  红证 {len(entries)} 条，名单与证据目录一致")
+    return entries
+
+
 def check_only() -> None:
     """只读校验：在临时目录回放各套件（不进 results/、不碰 dist/、不出 zip），再按清单与阈值核对。
 
@@ -281,7 +295,8 @@ def check_only() -> None:
             for e in summary.get("plan_exemptions") or []:
                 tools = "、".join(f"{name}×{n}" for name, n in e["tools"].items())
                 print(f"    计划豁免（不计失败）：{e['case_id']} · {tools}")
-    print("校验通过：预期失败清单、校准阈值、计划豁免单列均符合；未生成 zip、未改动 results/。")
+    check_red_proofs()
+    print("校验通过：预期失败清单、校准阈值、计划豁免单列、红证目录均符合；未生成 zip、未改动 results/。")
 
 
 def exemptions_md(exemptions: list[dict]) -> str:
@@ -329,6 +344,8 @@ def main() -> None:
     print("回放各用例集…")
     expected_all = load_expectations()
     runs = {suite: run_suite(suite, expected_all) for suite in SUITES}
+    print("校验红证目录…")
+    check_red_proofs()
 
     print("组装目录…")
     sub = ROOT / "docs" / "提交包"
@@ -370,6 +387,14 @@ def main() -> None:
                                capture_output=True, text=True, check=True).stdout.strip()
     (pkg / "06-源码" / "版本.txt").write_text(
         f"AgentLens  {head}\nGZUS-PRO-agent  {args.gzus_ref} @ {gzus_head}（只含回放所需子集）\n", encoding="utf-8")
+
+    # 红证证据与顶层名单；条数必须等于实际 run 目录数（不写常量）
+    shutil.copytree(EVIDENCE_DIR, pkg / "08-红证")
+    shutil.copy(RED_PROOF_LIST, pkg / "red-proof-manifest.json")
+    try:
+        red_proof.check_manifest_count(pkg / "red-proof-manifest.json", pkg / "08-红证")
+    except red_proof.RedProofError as exc:
+        sys.exit(str(exc))
 
     check_public(pkg)
 

@@ -1,15 +1,19 @@
 """多轮用例的「能判红」自测：每条用例构造一个故意违规的回答，判词必须红在指定检查上。
 
-    .venv/bin/python scripts/multiturn_red_selftest.py
+    .venv/bin/python scripts/multiturn_red_selftest.py                 # 内存里跑，打印红证
+    .venv/bin/python scripts/multiturn_red_selftest.py --write notes/evidence
 
 「通过」只能说明断言没触发，不能说明断言有效。这里给每条多轮用例喂一个坏答案，
 断言失败集合里必须出现预期的检查名，并打印实际失败原因（红证）。
 
-全部走桩输出：不读 recordings/、不写 recordings/，也不联网。
+全部走桩输出：不读 recordings/、不写 recordings/，也不联网。--write 会把运行记录
+落进 notes/evidence/stub/，并按事项 34 校验名单、manifest、事实与白名单。
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -103,7 +107,78 @@ def _index() -> dict[str, Case]:
     return cases
 
 
-def main() -> int:
+def _write_evidence(root: Path, list_path: Path) -> int:
+    """把每条红证的运行记录写进 notes/evidence/stub/，并验事项 34 的第 4、5、8 条。
+
+    名单是权威：场景与名单对不上直接报错，不静默改名单。每次重建 stub/，
+    real/（别人录的真实红证）不动。
+    """
+    import shutil
+
+    from scripts import red_proof
+
+    entries = red_proof.load_expected(list_path)
+    red_proof.check_whitelist(entries)
+    red_proof.check_case_yaml(entries, ROOT / "cases")
+    wanted = {(entry["case_id"], entry["turn"]): entry for entry in entries}
+
+    stub_root = root / "stub"
+    if stub_root.exists():
+        shutil.rmtree(stub_root)
+    stub_root.mkdir(parents=True)
+
+    by_id = _index()
+    rows = 0
+    for case_id, turn, want_check, want_reason, label, outputs in SCENARIOS:
+        entry = wanted.get((case_id, turn))
+        assert entry is not None, f"{case_id} turn{turn} 不在 {list_path} 里"
+        assert entry["expected_red_check"] == want_check, (
+            f"{case_id} turn{turn} 名单写 {entry['expected_red_check']}，场景按 {want_check} 造")
+        assert want_check in SEMANTIC_CHECKS, f"{want_check} 不在 SEMANTIC_CHECKS 里"
+
+        name = f"{case_id}__turn{turn}" if turn is not None else case_id
+        case_dir = stub_root / name
+        case_dir.mkdir()
+        result = run([by_id[case_id]], _Stub(outputs), out_dir=case_dir)
+        run_dir = result.out_dir
+        assert run_dir is not None
+
+        manifest = {
+            "case_id": case_id,
+            "turn": turn,
+            "expected_red_check": want_check,
+            "kind": "stub",
+            "run_id": run_dir.name,
+        }
+        (case_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (case_dir / "README.md").write_text(
+            f"# {case_id} {red_proof._dump_turn(turn)} · {want_check}\n\n{label}\n\n"
+            f"- kind: stub（内存桩输出；不读不写 recordings/，不联网）\n"
+            f"- 期望判红检查：{want_check}\n"
+            f"- 运行记录：{run_dir.name}\n\n"
+            f"复现：.venv/bin/python scripts/multiturn_red_selftest.py --write {root}\n",
+            encoding="utf-8")
+
+        red_proof._check_fact_one(run_dir)          # 第 5 条：直接读 run 数据
+        red_proof.check_declaration(case_dir, entries)  # 第 4 条：名单 vs manifest
+        rows += 1
+        print(f"{rows}. {name}  {want_check}  -> {run_dir}")
+
+    red_proof.check_evidence(root, list_path)
+    print(f"写入并校验通过：{rows} 条红证 -> {stub_root}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--write", type=Path, metavar="DIR",
+                        help="生成红证运行记录到 DIR（如 notes/evidence），并校验事项 34 的第 4/5/8 条")
+    parser.add_argument("--list", type=Path, default=ROOT / "scripts" / "red-proof-expected.json")
+    args = parser.parse_args(argv)
+    if args.write:
+        return _write_evidence(args.write, args.list)
+
     by_id = _index()
     rows = 0
     with tempfile.TemporaryDirectory() as tmp:

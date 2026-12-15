@@ -1,0 +1,7 @@
+{
+  "case_id": "lib_mt_entity_001",
+  "turn": 2,
+  "expected_red_check": "answer_text",
+  "kind": "stub",
+  "run_id": "20261215-0948-308c"
+}
