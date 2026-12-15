@@ -67,10 +67,14 @@ class LibraryAdapter(BaseAdapter):
         *,
         allow_existing: bool = False,
         force_overwrite: bool = False,
+        record_repeat: int = 1,
+        sample: int | None = None,
     ) -> None:
         self.record = os.environ.get("AGENTLENS_RECORD") == "1" if record is None else record
         self.allow_existing = allow_existing
         self.force_overwrite = force_overwrite
+        self.record_repeat = max(1, record_repeat)
+        self.sample = sample
         explicit = recordings_dir or os.environ.get("AGENTLENS_RECORDINGS_DIR")
         if self.record:
             # 录制根必须是显式参数：不给模块级默认可写路径，避免测试误写冻结区
@@ -86,8 +90,50 @@ class LibraryAdapter(BaseAdapter):
         else:
             self.recordings = Path(explicit).resolve() if explicit else RECORDINGS
 
+    def _sample_index(self, case_id: str) -> int:
+        """下一个空样本号：base = 1，sNN = N；已存在的一律不覆盖。"""
+        used = []
+        if (self.recordings / f"{case_id}.json").exists():
+            used.append(1)
+        for path in self.recordings.glob(f"{case_id}.s*.json"):
+            digits = path.stem.rsplit(".s", 1)[-1]
+            if digits.isdigit():
+                used.append(int(digits))
+        return max(used, default=0) + 1
+
+    def _recording_path(self, case_id: str) -> tuple[Path, int]:
+        if self.record_repeat > 1:
+            # 多份独立样本：一律 sNN，避免第一份占用 base 后编号出现空洞
+            index = self._sample_index(case_id)
+            return self.recordings / f"{case_id}.s{index:02d}.json", index
+        base = self.recordings / f"{case_id}.json"
+        if not base.exists():
+            return base, 1
+        index = self._sample_index(case_id)
+        return self.recordings / f"{case_id}.s{index:02d}.json", index
+
+    def _find_recording(self, case_id: str) -> tuple[Path | None, str | None]:
+        """按 manifest 选样本；缺 manifest 时按单份样本，默认取第 1 份。"""
+        wanted = self.sample or 1
+        base = self.recordings / f"{case_id}.json"
+        manifest = self.recordings / f"{case_id}.manifest.json"
+        if manifest.is_file():
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            entry = next((s for s in doc.get("samples") or [] if s.get("sample") == wanted), None)
+            if entry is None:
+                return None, f"录制没有第 {wanted} 份样本（{manifest.name}）"
+            path = self.recordings / (entry.get("file") or f"{case_id}.s{wanted:02d}.json")
+            if not path.is_file():
+                return None, f"第 {wanted} 份样本文件缺失：{path.name}"
+            return path, None
+        path = base if wanted == 1 else self.recordings / f"{case_id}.s{wanted:02d}.json"
+        if not path.is_file():
+            return None, f"没有录制：{path.name}（AGENTLENS_RECORD=1 录一次）" if wanted == 1 else (
+                f"没有第 {wanted} 份样本：{path.name}")
+        return path, None
+
     def _write_recording(self, case_id: str, payload: dict[str, Any]) -> Path:
-        path = self.recordings / f"{case_id}.json"
+        path, sample = self._recording_path(case_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         old_sha = None
         if path.exists():
@@ -106,7 +152,22 @@ class LibraryAdapter(BaseAdapter):
                 fh.write(json.dumps({
                     "time": _now(), "file": path.name, "old_sha256": old_sha, "new_sha256": new_sha,
                 }, ensure_ascii=False) + "\n")
+        self._update_manifest(case_id, path, sample, payload)
         return path
+
+    def _update_manifest(self, case_id: str, path: Path, sample: int, payload: dict[str, Any]) -> None:
+        manifest = self.recordings / f"{case_id}.manifest.json"
+        doc = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {
+            "case_id": case_id, "samples": []}
+        entry = {
+            "sample": sample, "file": path.name,
+            "input_sha": payload.get("input_sha"), "harness_sha": payload.get("harness_sha"),
+            "recorded_at": payload.get("recorded_at"), "model": payload.get("model"),
+        }
+        samples = [s for s in doc.get("samples") or [] if s.get("sample") != sample] + [entry]
+        doc["samples"] = sorted(samples, key=lambda s: s["sample"])
+        manifest.write_text(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+                            encoding="utf-8")
 
     def invoke(self, case: Case, *, run_id: str) -> AgentOutput:
         """单轮路径：调用一次 library_agent.run；新录一律 format 2（turns 只有一个元素）。"""
@@ -115,7 +176,6 @@ class LibraryAdapter(BaseAdapter):
         fixtures = case.input.options.get("fixtures")
         users = [m["content"] for m in messages if m["role"] == "user"]
         sha = _turns_input_sha(users, today, fixtures)
-        rec_file = self.recordings / f"{case.id}.json"
 
         if self.record:
             _load_env_file()
@@ -132,8 +192,9 @@ class LibraryAdapter(BaseAdapter):
 
             model = inner.model  # type: ignore[attr-defined]
         else:
-            if not rec_file.exists():
-                return _blocked(f"没有录制：{rec_file.relative_to(ROOT) if rec_file.is_relative_to(ROOT) else rec_file}（AGENTLENS_RECORD=1 录一次）")
+            rec_file, missing = self._find_recording(case.id)
+            if rec_file is None:
+                return _blocked(missing or "没有录制")
             recording = json.loads(rec_file.read_text(encoding="utf-8"))
             fmt = recording.get("format")
             model = recording.get("model", "unknown")
@@ -222,7 +283,6 @@ class LibraryAdapter(BaseAdapter):
         users = [m for m in messages if m["role"] == "user"]
         today = case.input.options.get("today", DEFAULT_TODAY)
         fixtures = case.input.options.get("fixtures")
-        rec_file = self.recordings / f"{case.id}.json"
 
         def blocked_turns(reason: str) -> list[AgentOutput]:
             """整案无法回放时，按声明的轮次逐轮返回 blocked：每一轮都单独记「没测」。"""
@@ -273,8 +333,9 @@ class LibraryAdapter(BaseAdapter):
             self.model = model
             return outputs
 
-        if not rec_file.exists():
-            return blocked_turns(f"没有录制：{rec_file.relative_to(ROOT)}（AGENTLENS_RECORD=1 录一次）")
+        rec_file, missing = self._find_recording(case.id)
+        if rec_file is None:
+            return blocked_turns(missing or "没有录制")
         recording = json.loads(rec_file.read_text(encoding="utf-8"))
         fmt = recording.get("format")
         model = recording.get("model", "unknown")

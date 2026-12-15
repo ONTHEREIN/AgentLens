@@ -193,6 +193,33 @@ def check_exhausted_is_not_guard(tmp: Path) -> None:
     print("  8. 录制不足：有 replies 仍耗尽 → status=error，不套 guard_expected")
 
 
+def check_samples(tmp: Path) -> None:
+    """--repeat 多份样本：sNN + manifest，互不覆盖；回放默认样本 1，--sample 可选。"""
+    rec_dir = tmp / "recordings" / "samples"
+    c = case("sc_samples_001", ["问一句"])
+    os.environ["AGENT_LLM_API_KEY"] = "selfcheck"
+    original = lib.library_agent.openai_chat
+    chat = stub_chat("A1", "A2", "A3")
+    lib.library_agent.openai_chat = lambda: chat
+    try:
+        adapter = LibraryAdapter(record=True, recordings_dir=rec_dir, allow_existing=True,
+                                 record_repeat=3)
+        for _ in range(3):
+            adapter.invoke(c, run_id="selfcheck")
+    finally:
+        lib.library_agent.openai_chat = original
+    names = sorted(p.name for p in rec_dir.glob(f"{c.id}.s*.json"))
+    assert names == [f"{c.id}.s01.json", f"{c.id}.s02.json", f"{c.id}.s03.json"], names
+    manifest = json.loads((rec_dir / f"{c.id}.manifest.json").read_text(encoding="utf-8"))
+    assert [s["sample"] for s in manifest["samples"]] == [1, 2, 3]
+    assert all(s["input_sha"] and s["harness_sha"] and s["recorded_at"] for s in manifest["samples"])
+
+    first = LibraryAdapter(record=False, recordings_dir=rec_dir).invoke(c, run_id="selfcheck")
+    second = LibraryAdapter(record=False, recordings_dir=rec_dir, sample=2).invoke(c, run_id="selfcheck")
+    assert first.answer == "A1" and second.answer == "A2", (first.answer, second.answer)
+    print("  9. 多份样本：s01–s03 + manifest；默认样本 1，--sample 2 取第二份")
+
+
 def check_root_guards(tmp: Path) -> None:
     saved = os.environ.pop("AGENTLENS_RECORDINGS_DIR", None)
     try:
@@ -234,7 +261,8 @@ def main() -> int:
         check_format1(tmp)
         check_root_guards(tmp)
         check_exhausted_is_not_guard(tmp)
-    print("recorder selfcheck: OK（六条 + 录制根闸门 + 录制不足边界）")
+        check_samples(tmp)
+    print("recorder selfcheck: OK（六条 + 录制根闸门 + 录制不足边界 + 多份样本）")
     return 0
 
 
