@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -383,3 +383,29 @@ def load_cases(root: Path) -> list[Case]:
         if case.dimension not in DIMENSIONS:  # 理论上 pydantic 已挡，双保险
             raise CaseError(seen[case.id], 1, f"未知维度：{case.dimension}")
     return cases
+
+
+def plan_exemption_records(rows: Iterable[tuple[Case, int, list[str], list[str]]]) -> list[dict]:
+    """按 (case_id, turn) 汇总豁免：工具次数跨样本合计，samples 记有几个样本用到了。
+
+    `--repeat N` 会为同一用例产生 N 条 trace；按 (用例, 轮次) 合并，
+    「放行了几次」才是这次运行的实际量，不会随重跑次数冒出 N 条重复条目。
+    """
+    out: dict[tuple[str, int], dict] = {}
+    for case, turn, plan_steps, actual in rows:
+        counts = plan_exemption_count(case, plan_steps, actual)
+        if not counts:
+            continue
+        item = out.setdefault((case.id, turn), {
+            "case_id": case.id,
+            "turn": turn,
+            "tools": {},
+            "calls": 0,
+            "samples": 0,
+            "reason": case.expect.plan_allow_extra.reason,
+        })
+        for name, n in counts.items():
+            item["tools"][name] = item["tools"].get(name, 0) + n
+        item["calls"] += sum(counts.values())
+        item["samples"] += 1
+    return list(out.values())

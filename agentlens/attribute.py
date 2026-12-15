@@ -144,6 +144,13 @@ def attribute(case: Case, trace: Trace) -> Attribution:
                 [plan.span_id, *[t.span_id for t in trace.tool_calls]],
             )
     if not plan.steps:
+        # plan 空、但确实调了工具：是「没规划就动手」，不是「没进入执行」
+        if actual:
+            return Attribution(
+                "L1",
+                f"plan 未给出任何步骤，但已调用 {_distinct(actual)}：计划空（plan_empty）与实际执行脱节",
+                [plan.span_id, *[t.span_id for t in trace.tool_calls]],
+            )
         return Attribution("L1", "plan 未给出任何步骤，任务未进入工具执行", [plan.span_id])
 
     # 2 —— 工具选型：期望的首个工具没被调用

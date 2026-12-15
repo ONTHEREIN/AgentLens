@@ -241,14 +241,22 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
     )
     exempt_note = ""
     if exemptions:
-        detail_text = "；".join(
-            f"{e['case_id']}：{'、'.join(f'{name}×{n}' for name, n in e['tools'].items())}"
-            for e in exemptions
-        )
+        # exemptions 是按 (用例, 轮次) 汇总的记录，不是用例数：多轮用例会占多条
+        unique_cases = len({e["case_id"] for e in exemptions})
+        scope = f"{unique_cases} 条用例"
+        if len(exemptions) != unique_cases:
+            scope += f"（{len(exemptions)} 个轮次）"
+        parts = []
+        for e in exemptions:
+            where = f"{e['case_id']}（第{e['turn']}轮）" if e["turn"] else e["case_id"]
+            tools = "、".join(f"{name}×{n}" for name, n in e["tools"].items())
+            parts.append(f"{where}：{tools}")
+        detail_text = "；".join(parts)
         exempt_note = (
             f"<p class='muted'><span class='chip warn'>计划豁免</span> "
-            f"{len(exemptions)} 条用例使用了用例级 plan 豁免 · {_e(detail_text)}"
-            f"（理由见各用例的 plan_allow_extra；通过率旁必须同时看这个数）</p>"
+            f"{scope}使用了用例级 plan 豁免，合计放行 {sum(e['calls'] for e in exemptions)} 次 · "
+            f"{_e(detail_text)}（次数跨重复样本合计；理由见各用例的 plan_allow_extra；"
+            f"通过率旁必须同时看这个数）</p>"
         )
     failures = sorted((r for r in rows if r["trace"]["verdict"]["rule"] == "fail"),
                       key=lambda r: (r["trace"].get("layer") or "Z", r["trace"]["case_id"]))

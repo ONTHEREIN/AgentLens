@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from agentlens.attribute import attribute  # noqa: E402
-from agentlens.cases import Case, plan_exemption_count, plan_gap  # noqa: E402
+from agentlens.cases import Case, plan_exemption_count, plan_exemption_records, plan_gap  # noqa: E402
 from agentlens.judge.rules import judge  # noqa: E402
 from agentlens.schema import Trace  # noqa: E402
 
@@ -115,5 +115,24 @@ assert plan_exemption_count(allowed, ["search_books"], ["search_books", "get_ava
 }
 assert plan_exemption_count(strict, ["search_books"], ["search_books", "get_availability"]) == {}
 assert plan_gap(["search_books"], ["search_books"], ["get_availability"]).allowed == []
+
+# 汇总口径：--repeat N 只多出样本，不多出记录；多轮用例按轮次分开
+repeat = plan_exemption_records([
+    (allowed, 0, ["search_books"], ["search_books", "get_availability"]),
+    (allowed, 0, ["search_books"], ["search_books", "get_availability"]),
+])
+assert len(repeat) == 1, repeat
+assert repeat[0]["samples"] == 2 and repeat[0]["calls"] == 2 and repeat[0]["tools"] == {"get_availability": 2}, repeat
+
+turns = plan_exemption_records([
+    (allowed, 1, ["search_books"], ["search_books", "get_availability"]),
+    (allowed, 2, ["search_books"], ["search_books", "get_availability"]),
+])
+assert len(turns) == 2 and {r["turn"] for r in turns} == {1, 2}, turns
+assert all(r["samples"] == 1 for r in turns), turns
+
+assert plan_exemption_records([
+    (strict, 0, ["search_books"], ["search_books", "get_availability"])
+]) == [], "未声明豁免的用例不该出现在汇总里"
 
 print("plan_allow_extra selfcheck OK")

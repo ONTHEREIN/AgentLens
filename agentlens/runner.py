@@ -18,7 +18,7 @@ from typing import Iterator
 
 from .adapters.base import BaseAdapter
 from .attribute import attribute
-from .cases import Case, plan_exemption_count
+from .cases import Case, plan_exemption_records
 from .judge.llm import JudgeConfig, applicable, judge_faithfulness
 from .judge.rules import judge
 from .metrics import score_metrics
@@ -128,27 +128,15 @@ class RunResult:
         }
 
     def plan_exemptions(self) -> list[dict]:
-        """本次运行里实际用到的用例级 plan 豁免：哪条用例、放行了哪些工具、各几次。
+        """本次运行实际用到的用例级 plan 豁免：哪条用例、放行了哪些工具、各几次。
 
+        按 (用例, 轮次) 汇总：`--repeat N` 不会写出 N 条重复条目，次数跨样本合计。
         通过率旁边必须能看到这个数 —— 只给数字不给豁免量，等于用口径换数字。
         """
-        out: list[dict] = []
-        for case, trace in self.pairs:
-            allow = case.expect.plan_allow_extra
-            if allow is None:
-                continue
-            counts = plan_exemption_count(
-                case, trace.plan.steps if trace.plan else [], trace.tool_names
-            )
-            if counts:
-                out.append({
-                    "case_id": case.id,
-                    "turn": trace.turn,
-                    "tools": counts,
-                    "calls": sum(counts.values()),
-                    "reason": allow.reason,
-                })
-        return out
+        return plan_exemption_records(
+            (case, trace.turn, trace.plan.steps if trace.plan else [], trace.tool_names)
+            for case, trace in self.pairs
+        )
 
     def summary(self) -> dict:
         return {
