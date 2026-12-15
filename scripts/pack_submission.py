@@ -293,12 +293,15 @@ def exemptions_md(exemptions: list[dict]) -> str:
         "判定口径不变：**计划了未执行仍判失败**，**未声明的计划外调用仍判失败**；"
         "只放行声明过的那几个工具，且每条用例必须写明理由。",
         "",
-        "| 套件 | 用例 | 计划外放行（工具×次数） | 理由 |",
-        "|---|---|---|---|",
+        "| 套件 | 用例 | 轮次 | 计划外放行（工具×次数） | 样本数 | 理由 |",
+        "|---|---|---|---|---|---|",
     ]
     for e in exemptions:
         tools = "、".join(f"{name}×{n}" for name, n in e["tools"].items())
-        lines.append(f"| {e['suite']} | {e['case_id']} | {tools} | {e['reason']} |")
+        lines.append(
+            f"| {e['suite']} | {e['case_id']} | {e.get('turn', 0)} | {tools} | "
+            f"{e.get('samples', 1)} | {e['reason']} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -308,7 +311,7 @@ def main() -> None:
     ap.add_argument("--gzus-ref", default="feat/agent")
     ap.add_argument(
         "--check", action="store_true",
-        help="只读校验：用 results/ 里各套件最新运行核对预期清单与校准阈值，不重跑、不写文件、不生成 zip",
+        help="只读校验：在临时目录回放六个套件，核对预期清单与校准阈值；不写 results/、不碰 dist/、不生成 zip",
     )
     args = ap.parse_args()
 
