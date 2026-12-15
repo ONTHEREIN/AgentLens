@@ -1,23 +1,31 @@
-"""red-proof 目录校验（事项 34）：名单 → 用例 → run → manifest → 事实 → 白名单。
+"""red-proof 目录校验（事项 34）：名单 → 用例 → 红证目录 → manifest → 事实 → 白名单。
 
 打包与红证生成共用这一份校验，但两边都直接读 run 数据（summary.json / traces.jsonl），
 不读对方生成的结论文件。白名单单一来源是 `agentlens/judge/rules.py:SEMANTIC_CHECKS`。
 
-证据目录约定：
+目录结构（目录名是规格的一部分，只认 red-proof-stub / red-proof-real）：
 
-    notes/evidence/<kind>/<case_id>__turnN/
-        manifest.json        # case_id / turn / expected_red_check / kind
-        README.md            # 这条红证怎么造、怎么复现
-        <run_id>/
-            traces.jsonl
-            summary.json
+    notes/evidence/red-proof-stub/<case_id>__turnN/
+        manifest.json
+        README.md
+        run-<run_id>/traces.jsonl
+        run-<run_id>/summary.json
 
-`turn: null` 表示单轮，对应 trace 的 turn=0。
+条数按 `<case_id>__turnN` 目录唯一计；`run-<run_id>/` 只是子项，三臂录制多跑几次
+不会让条数变。`turn` 一律整数，单轮写 0（目录名 `<case_id>__turn0`）。
+
+manifest 字段：case_id / turn / kind / assert_scope / expected_red_check /
+actual_reason / script_sha256 / recorded_at / runs / canonical_run。
+`runs` 是 `[{run_id, superseded_reason?}]`：非 canonical 的 run 必须写
+`superseded_reason`（取值见 SUPERSEDED_REASONS），canonical 自己不需要。
+第 4、5、8 条（声明一致、核对事实、白名单）只对 canonical_run 生效；`runs` 里
+其余 run 只要求目录完整、manifest 自洽。
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -29,8 +37,17 @@ from agentlens.cases import load_cases  # noqa: E402
 from agentlens.judge.rules import SEMANTIC_CHECKS  # noqa: E402
 
 KINDS = ("stub", "real")
+KIND_DIRS = {"stub": "red-proof-stub", "real": "red-proof-real"}
+DIR_KINDS = {name: kind for kind, name in KIND_DIRS.items()}
 MAX_EVIDENCE_BYTES = 5 * 1024 * 1024
-MANIFEST_KEYS = ("case_id", "turn", "expected_red_check", "kind")
+MANIFEST_KEYS = (
+    "case_id", "turn", "kind", "assert_scope", "expected_red_check",
+    "actual_reason", "script_sha256", "recorded_at", "runs", "canonical_run",
+)
+_TURN_IN_NAME = re.compile(r"^(?P<case_id>.+)__turn(?P<turn>\d+)$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# 非 canonical 的 run 必须说明为什么还留着（改值要在这里加并写理由）
+SUPERSEDED_REASONS = ("重录—判定能力变化", "三臂对照中的非目标臂", "早期草稿")
 
 
 class RedProofError(Exception):
@@ -42,12 +59,16 @@ class RedProofError(Exception):
         super().__init__(f"{self.where}: {message}")
 
 
-def _dump_turn(turn: int | None) -> str:
-    return "单轮" if turn is None else f"turn{turn}"
+def _dump_turn(turn: int) -> str:
+    return f"turn{turn}"
+
+
+def _entry_label(entry: dict) -> str:
+    return f"{entry['case_id']} {_dump_turn(entry['turn'])}"
 
 
 def load_expected(path: Path) -> list[dict]:
-    """读名单：每条 case_id / turn（可为 null）/ expected_red_check；重复 (case_id, turn) 直接拒。"""
+    """读名单：每条 case_id / turn（整数，单轮写 0）/ expected_red_check；重复 (case_id, turn) 直接拒。"""
     if not path.is_file():
         raise RedProofError(path, "缺红证名单")
     try:
@@ -65,8 +86,8 @@ def load_expected(path: Path) -> list[dict]:
         case_id, turn, check = item.get("case_id"), item.get("turn"), item.get("expected_red_check")
         if not isinstance(case_id, str) or not case_id:
             raise RedProofError(path, f"第 {index} 条缺 case_id")
-        if turn is not None and (not isinstance(turn, int) or isinstance(turn, bool) or turn < 1):
-            raise RedProofError(path, f"{case_id} 的 turn 必须是正整数或 null")
+        if not isinstance(turn, int) or isinstance(turn, bool) or turn < 0:
+            raise RedProofError(path, f"{case_id} 的 turn 必须是 >=0 的整数（单轮写 0）")
         if not isinstance(check, str) or not check:
             raise RedProofError(path, f"{case_id} 缺 expected_red_check")
         key = (case_id, turn)
@@ -77,31 +98,22 @@ def load_expected(path: Path) -> list[dict]:
     return entries
 
 
-def run_dirs(root: Path) -> list[Path]:
-    """证据根下所有带 traces.jsonl 的目录，即一条红证的运行记录。"""
-    return sorted(p for p in root.rglob("*") if p.is_dir() and (p / "traces.jsonl").is_file())
+def case_dirs(root: Path) -> list[Path]:
+    """证据根下的红证目录（<kind>/<case_id>__turnN）；缺 manifest 的也要找得到。"""
+    out: list[Path] = []
+    for kind_name in KIND_DIRS.values():
+        kind_dir = root / kind_name
+        if not kind_dir.is_dir():
+            continue
+        for case_dir in sorted(p for p in kind_dir.iterdir() if p.is_dir()):
+            if (case_dir / "manifest.json").is_file() or any(case_dir.glob("run-*")):
+                out.append(case_dir)
+    return out
 
 
-def check_whitelist(entries: list[dict]) -> None:
-    """expected_red_check 必须取语义断言；名单外的名字（含将来的新 id）一律拒。"""
-    for entry in entries:
-        if entry["expected_red_check"] not in SEMANTIC_CHECKS:
-            raise RedProofError(
-                f"{entry['case_id']} {_dump_turn(entry['turn'])}",
-                f"expected_red_check={entry['expected_red_check']!r} 不在 judge/rules.py 的 "
-                f"SEMANTIC_CHECKS 里；要扩白名单，在 rules.py 里加并写理由",
-            )
-
-
-def check_case_yaml(entries: list[dict], cases_root: Path) -> None:
-    """名单 → 用例：每个 case_id 在 cases/ 下必须有 YAML。"""
-    known: dict[str, Path] = {}
-    for file in sorted(cases_root.rglob("*.yaml")):
-        for case in load_cases(file):
-            known[case.id] = file
-    for entry in entries:
-        if entry["case_id"] not in known:
-            raise RedProofError(cases_root, f"名单里的 {entry['case_id']} 在 cases/ 下没有 YAML")
+def run_dirs(case_dir: Path) -> list[Path]:
+    """一个红证目录下的 run-<run_id>/ 子项（只认带 traces.jsonl 的）。"""
+    return sorted(p for p in case_dir.glob("run-*") if p.is_dir() and (p / "traces.jsonl").is_file())
 
 
 def _read_json(path: Path) -> dict:
@@ -126,25 +138,155 @@ def _summary(run_dir: Path) -> dict:
     return _read_json(path)
 
 
-def manifest_of(run_dir: Path) -> dict:
-    """run 目录同级的 manifest.json：红证声明（case_id / turn / expected_red_check / kind）。"""
-    path = run_dir.parent / "manifest.json"
+def manifest_of(case_dir: Path) -> dict:
+    """红证目录的 manifest.json：声明（case_id / turn / check / kind / runs / canonical）。"""
+    path = case_dir / "manifest.json"
     if not path.is_file():
-        raise RedProofError(run_dir.parent, f"缺 manifest.json（红证 {_case_label(run_dir)}）")
+        raise RedProofError(case_dir, f"缺 manifest.json（红证目录 {case_dir.name}）")
     body = _read_json(path)
     missing = [key for key in MANIFEST_KEYS if key not in body]
     if missing:
-        raise RedProofError(path, f"manifest 缺字段 {missing}（红证 {_case_label(run_dir)}）")
+        raise RedProofError(path, f"manifest 缺字段 {missing}（红证目录 {case_dir.name}）")
+    turn = body["turn"]
+    if not isinstance(turn, int) or isinstance(turn, bool) or turn < 0:
+        raise RedProofError(
+            path, f"manifest.turn 必须是 >=0 的整数（单轮写 0；红证目录 {case_dir.name}）")
+    runs = body["runs"]
+    if not isinstance(runs, list) or not runs:
+        raise RedProofError(path, f"manifest.runs 必须是非空列表（红证目录 {case_dir.name}）")
+    ids: list[str] = []
+    for index, item in enumerate(runs):
+        if not isinstance(item, dict) or not isinstance(item.get("run_id"), str) or not item["run_id"]:
+            raise RedProofError(
+                path, f"manifest.runs[{index}] 必须是带 run_id 的对象（红证目录 {case_dir.name}）")
+        ids.append(item["run_id"])
+    if len(set(ids)) != len(ids):
+        raise RedProofError(path, f"manifest.runs 有重复 run_id（红证目录 {case_dir.name}）")
+    if body["canonical_run"] not in ids:
+        raise RedProofError(
+            path, f"manifest.canonical_run={body['canonical_run']!r} 不在 runs 里（红证目录 {case_dir.name}）")
+    for item in runs:
+        if item["run_id"] == body["canonical_run"]:
+            continue
+        reason = item.get("superseded_reason")
+        if reason not in SUPERSEDED_REASONS:
+            raise RedProofError(
+                path,
+                f"非 canonical run {item['run_id']!r} 缺合法 superseded_reason（{reason!r}）；"
+                f"允许 {list(SUPERSEDED_REASONS)}（红证目录 {case_dir.name}）",
+            )
+    if body["kind"] not in KINDS:
+        raise RedProofError(path, f"kind={body['kind']!r} 不在 {KINDS}（红证目录 {case_dir.name}）")
+    for key in ("assert_scope", "actual_reason", "recorded_at"):
+        if not isinstance(body[key], str) or not body[key]:
+            raise RedProofError(path, f"manifest.{key} 必须是非空字符串（红证目录 {case_dir.name}）")
+    if not isinstance(body["script_sha256"], str) or not _SHA256.match(body["script_sha256"]):
+        raise RedProofError(path, f"manifest.script_sha256 不是 64 位小写 sha256（红证目录 {case_dir.name}）")
     return body
 
 
-def _case_label(run_dir: Path) -> str:
-    """报错用标签：优先读 manifest，读不到就退回目录名，不能因坏 manifest 丢 case_id。"""
-    try:
-        body = _read_json(run_dir.parent / "manifest.json")
-        return f"{body.get('case_id', run_dir.parent.name)} {_dump_turn(body.get('turn'))}"
-    except (RedProofError, OSError):
-        return run_dir.parent.name
+def _check_path_name(case_dir: Path, manifest: dict) -> None:
+    """路径本身也是声明：<case_id>__turnN（单轮为 __turn0）必须与 manifest 相等。"""
+    match = _TURN_IN_NAME.match(case_dir.name)
+    if match is None:
+        raise RedProofError(case_dir, f"目录名 {case_dir.name!r} 必须是 <case_id>__turnN")
+    case_id = match.group("case_id")
+    turn = int(match.group("turn"))
+    if (case_id, turn) != (manifest["case_id"], manifest["turn"]):
+        raise RedProofError(
+            case_dir,
+            f"目录名 {case_dir.name!r} 与 manifest 的 case_id={manifest['case_id']!r}、"
+            f"turn={manifest['turn']!r} 不相等（路径本身也是声明）",
+        )
+
+
+def check_whitelist(entries: list[dict]) -> None:
+    """expected_red_check 必须取语义断言；名单外的名字（含将来的新 id）一律拒。"""
+    for entry in entries:
+        if entry["expected_red_check"] not in SEMANTIC_CHECKS:
+            raise RedProofError(
+                _entry_label(entry),
+                f"expected_red_check={entry['expected_red_check']!r} 不在 judge/rules.py 的 "
+                f"SEMANTIC_CHECKS 里；要扩白名单，在 rules.py 里加并写理由",
+            )
+
+
+def check_case_yaml(entries: list[dict], cases_root: Path) -> None:
+    """名单 → 用例：每个 case_id 在 cases/ 下必须有 YAML。"""
+    known: dict[str, Path] = {}
+    for file in sorted(cases_root.rglob("*.yaml")):
+        for case in load_cases(file):
+            known[case.id] = file
+    for entry in entries:
+        if entry["case_id"] not in known:
+            raise RedProofError(cases_root, f"名单里的 {entry['case_id']} 在 cases/ 下没有 YAML")
+
+
+def check_layout(root: Path) -> None:
+    """目录完整性：只认两套 kind 目录；红证目录齐备；runs 与磁盘一一对应；路径是声明。"""
+    for child in sorted(root.iterdir()):
+        if child.is_dir() and child.name not in DIR_KINDS:
+            raise RedProofError(
+                child, f"未知的证据目录 {child.name!r}；只认 {sorted(KIND_DIRS.values())}")
+
+    for case_dir in case_dirs(root):
+        for name in ("manifest.json", "README.md"):
+            if not (case_dir / name).is_file():
+                raise RedProofError(
+                    case_dir, f"缺 {name}（红证目录 {case_dir.name}：manifest 与 README 必须齐备）")
+        manifest = manifest_of(case_dir)
+        expected_dir = KIND_DIRS[manifest["kind"]]
+        if case_dir.parent.name != expected_dir:
+            raise RedProofError(
+                case_dir,
+                f"manifest.kind={manifest['kind']!r} 应放在 {expected_dir!r}，"
+                f"实际 {case_dir.parent.name!r}（红证目录 {case_dir.name}）",
+            )
+        _check_path_name(case_dir, manifest)
+
+        dirs = {p.name[4:]: p for p in case_dir.iterdir() if p.is_dir() and p.name.startswith("run-")}
+        unknown = sorted(p.name for p in case_dir.iterdir() if p.is_dir() and not p.name.startswith("run-"))
+        if unknown:
+            raise RedProofError(case_dir, f"红证目录下只能有 run-<run_id>/ 子目录，发现 {unknown}")
+        declared = {item["run_id"] for item in manifest["runs"]}
+        if declared != set(dirs):
+            raise RedProofError(
+                case_dir,
+                f"manifest.runs 与磁盘上的 run 目录对不上：manifest 多 "
+                f"{sorted(declared - set(dirs))}，磁盘多 {sorted(set(dirs) - declared)}",
+            )
+        for run_id, run_dir in sorted(dirs.items()):
+            for name in ("traces.jsonl", "summary.json"):
+                if not (run_dir / name).is_file():
+                    raise RedProofError(
+                        run_dir, f"run 目录缺 {name}（红证目录 {case_dir.name} · run {run_id}）")
+            if _summary(run_dir).get("run_id") != run_id:
+                raise RedProofError(
+                    run_dir,
+                    f"summary.run_id={_summary(run_dir).get('run_id')!r} 与目录名 run-{run_id} 不符",
+                )
+
+
+def check_runs_vs_list(root: Path, entries: list[dict]) -> None:
+    """名单 ↔ 红证目录：目录的 (case_id, turn) 必须在名单里；名单里有而包里没有的，点名缺的。"""
+    wanted = {(entry["case_id"], entry["turn"]) for entry in entries}
+    seen: set[tuple[str, int | None]] = set()
+    for case_dir in case_dirs(root):
+        manifest = manifest_of(case_dir)
+        key = (manifest["case_id"], manifest["turn"])
+        if key not in wanted:
+            raise RedProofError(case_dir, f"{_dump_turn(manifest['turn'])} 不在 red-proof 名单里（{manifest['case_id']}）")
+        seen.add(key)
+        for run in run_dirs(case_dir):
+            ids = _run_case_ids(run)
+            if len(ids) != 1 or next(iter(ids)) != manifest["case_id"]:
+                raise RedProofError(
+                    run, f"run 的 case_id {sorted(ids)} 与 manifest 的 {manifest['case_id']!r} 不符")
+
+    missing = sorted(wanted - seen)
+    if missing:
+        label = "、".join(f"{case} {_dump_turn(turn)}" for case, turn in missing)
+        raise RedProofError(root, f"名单里的红证没有对应目录：{label}")
 
 
 def _run_case_ids(run_dir: Path) -> set[str]:
@@ -155,65 +297,17 @@ def _run_case_ids(run_dir: Path) -> set[str]:
     return ids
 
 
-def check_layout(root: Path) -> None:
-    """目录完整性：run 目录同级有 manifest.json + README.md；kind 与所在目录一致。"""
-    for run in run_dirs(root):
-        case_dir = run.parent
-        for name in ("manifest.json", "README.md"):
-            if not (case_dir / name).is_file():
-                raise RedProofError(
-                    case_dir, f"缺 {name}（红证 {_case_label(run)}：run 目录同级必须齐备）")
-        manifest = manifest_of(run)
-        kind = manifest["kind"]
-        if kind not in KINDS:
-            raise RedProofError(
-                case_dir / "manifest.json", f"kind={kind!r} 不在 {KINDS}（红证 {_case_label(run)}）")
-        if case_dir.parent.name != kind:
-            raise RedProofError(
-                case_dir,
-                f"manifest.kind={kind!r} 与所在目录 {case_dir.parent.name!r} 不符（红证 {_case_label(run)}）",
-            )
-
-
-def check_runs_vs_list(root: Path, entries: list[dict]) -> None:
-    """名单 ↔ run：run 的 case_id 必须在名单里；名单里有而包里没有 run 的，点名缺的 case_id。"""
-    wanted = {(entry["case_id"], entry["turn"]) for entry in entries}
-    seen: dict[tuple[str, int | None], Path] = {}
-    for run in run_dirs(root):
-        ids = _run_case_ids(run)
-        if len(ids) != 1:
-            raise RedProofError(run, f"一个 run 目录里出现多个 case_id：{sorted(ids)}")
-        case_id = next(iter(ids))
-        manifest = manifest_of(run)
-        if manifest["case_id"] != case_id:
-            raise RedProofError(
-                run.parent / "manifest.json",
-                f"manifest.case_id={manifest['case_id']!r} 与运行记录 {case_id!r} 不符",)
-        key = (case_id, manifest["turn"])
-        if key not in wanted:
-            raise RedProofError(run, f"{case_id} {_dump_turn(manifest['turn'])} 不在 red-proof 名单里")
-        if key in seen:
-            raise RedProofError(
-                run, f"{case_id} {_dump_turn(manifest['turn'])} 有两份 run 目录：{seen[key]} 与 {run}")
-        seen[key] = run
-
-    missing = sorted(wanted - set(seen))
-    if missing:
-        label = "、".join(f"{case} {_dump_turn(turn)}" for case, turn in missing)
-        raise RedProofError(root, f"名单里的红证没有对应 run 目录：{label}")
-
-
 def check_declaration(root: Path, entries: list[dict]) -> None:
-    """声明一致：名单与 manifest 的 expected_red_check、turn 必须相等（null = 单轮）。"""
+    """声明一致：名单与 manifest 的 expected_red_check、turn 必须相等。"""
     by_key = {(entry["case_id"], entry["turn"]): entry for entry in entries}
-    for run in run_dirs(root):
-        manifest = manifest_of(run)
+    for case_dir in case_dirs(root):
+        manifest = manifest_of(case_dir)
         entry = by_key.get((manifest["case_id"], manifest["turn"]))
         if entry is None:
-            continue  # 缺 run / 名单外由 check_runs_vs_list 报
+            continue  # 名单外由 check_runs_vs_list 报
         if entry["expected_red_check"] != manifest["expected_red_check"]:
             raise RedProofError(
-                run.parent / "manifest.json",
+                case_dir / "manifest.json",
                 f"{manifest['case_id']} {_dump_turn(manifest['turn'])} 名单写 "
                 f"{entry['expected_red_check']!r}，manifest 写 {manifest['expected_red_check']!r}",
             )
@@ -224,58 +318,58 @@ def _failed_checks(trace: dict) -> set[str]:
 
 
 def check_fact(root: Path) -> None:
-    """核对事实：指定 check 在指定轮必须是 failed；summary 与 traces 对不上也失败。
+    """核对事实：canonical_run 的指定 check 在指定轮必须 failed；summary 与 traces 对不上也失败。
 
-    `turn: null` = 单轮，读 trace 的 turn=0。两个文件各查一次，互为交叉验证。
+    其余 run 只做自洽校验（summary ↔ traces、case_id / turn 对齐），不要求判红。
     """
-    for run in run_dirs(root):
-        _check_fact_one(run)
+    for case_dir in case_dirs(root):
+        manifest = manifest_of(case_dir)
+        for run in run_dirs(case_dir):
+            _check_run_consistency(run, manifest)
+        canonical = case_dir / f"run-{manifest['canonical_run']}"
+        if not canonical.is_dir() or not (canonical / "traces.jsonl").is_file():
+            raise RedProofError(case_dir, f"canonical_run={manifest['canonical_run']!r} 的目录不存在")
+        _check_canonical_red(canonical, manifest)
 
 
-def _check_fact_one(run_dir: Path) -> None:
-    manifest = manifest_of(run_dir)
-    case_id = manifest["case_id"]
-    turn = 0 if manifest["turn"] is None else manifest["turn"]
-    check = manifest["expected_red_check"]
-    label = f"{case_id} {_dump_turn(manifest['turn'])}"
-
-    summary = _summary(run_dir)
-    rows = {(row["case_id"], row["turn"]): row for row in summary.get("cases", [])}
+def _check_run_consistency(run_dir: Path, manifest: dict) -> None:
+    rows = {(row["case_id"], row["turn"]): row for row in _summary(run_dir).get("cases", [])}
     traces = {(trace["case_id"], trace["turn"]): trace for trace in _read_traces(run_dir)}
     if set(rows) != set(traces):
-        only_summary = sorted(set(rows) - set(traces))
-        only_traces = sorted(set(traces) - set(rows))
         raise RedProofError(
             run_dir,
-            f"summary.json 与 traces.jsonl 的 (case_id, turn) 对不上：仅在 summary {only_summary}，"
-            f"仅在 traces {only_traces}（红证 {label}）",
+            f"summary.json 与 traces.jsonl 的 (case_id, turn) 对不上：仅在 summary "
+            f"{sorted(set(rows) - set(traces))}，仅在 traces {sorted(set(traces) - set(rows))}",
         )
-
     for key, row in rows.items():
         summary_failed = set(row.get("failed_checks") or [])
-        trace = traces[key]
-        trace_failed = _failed_checks(trace)
+        trace_failed = _failed_checks(traces[key])
         if summary_failed != trace_failed:
             raise RedProofError(
                 run_dir,
                 f"{key[0]} turn{key[1]} 的 failed_checks 对不上：summary {sorted(summary_failed)}，"
-                f"traces {sorted(trace_failed)}（红证 {label}）",
+                f"traces {sorted(trace_failed)}",
             )
 
+
+def _check_canonical_red(run_dir: Path, manifest: dict) -> None:
+    case_id = manifest["case_id"]
+    turn = manifest["turn"]
+    check = manifest["expected_red_check"]
+    label = f"{case_id} {_dump_turn(manifest['turn'])}"
+
+    rows = {(row["case_id"], row["turn"]): row for row in _summary(run_dir).get("cases", [])}
+    traces = {(trace["case_id"], trace["turn"]): trace for trace in _read_traces(run_dir)}
     key = (case_id, turn)
-    if key not in rows:
-        raise RedProofError(run_dir, f"找不到 {label} 的 trace（红证 {label}）")
+    if key not in rows or key not in traces:
+        raise RedProofError(run_dir, f"canonical_run 里找不到 {label} 的 trace")
     if rows[key].get("verdict") != "fail":
-        raise RedProofError(
-            run_dir, f"{label} 判定是 {rows[key].get('verdict')!r}，红证必须判红（红证 {label}）")
+        raise RedProofError(run_dir, f"{label} 判定是 {rows[key].get('verdict')!r}，红证必须判红")
     if check not in set(rows[key].get("failed_checks") or []):
         raise RedProofError(
-            run_dir,
-            f"{label} 的 failed_checks={rows[key].get('failed_checks')} 里没有 {check!r}（红证 {label}）",
-        )
+            run_dir, f"{label} 的 failed_checks={rows[key].get('failed_checks')} 里没有 {check!r}")
     if check not in _failed_checks(traces[key]):
-        raise RedProofError(
-            run_dir, f"{label} 的 trace 里 {check!r} 不是 failed（红证 {label}）")
+        raise RedProofError(run_dir, f"{label} 的 trace 里 {check!r} 不是 failed")
 
 
 def check_size(root: Path, limit: int = MAX_EVIDENCE_BYTES) -> None:
@@ -286,28 +380,26 @@ def check_size(root: Path, limit: int = MAX_EVIDENCE_BYTES) -> None:
     total = _size(root)
     if total <= limit:
         return
-    sizes: list[tuple[int, Path]] = []
-    for kind_dir in sorted(root.iterdir()):
-        if not kind_dir.is_dir():
-            continue
-        for case_dir in sorted(kind_dir.iterdir()):
-            if case_dir.is_dir():
-                sizes.append((_size(case_dir), case_dir))
+    sizes = sorted(
+        ((_size(case_dir), case_dir) for case_dir in case_dirs(root)), reverse=True)[:5]
     top = "、".join(
-        f"{path.relative_to(root)}（{size / 1024 / 1024:.1f}MB）"
-        for size, path in sorted(sizes, reverse=True)[:5]) or "无"
+        f"{path.relative_to(root)}（{size / 1024 / 1024:.1f}MB）" for size, path in sizes) or "无"
     raise RedProofError(
         root, f"红证证据总大小 {total / 1024 / 1024:.1f}MB 超过 {limit // 1024 // 1024}MB；"
               f"最大的目录：{top}")
 
 
 def check_manifest_count(manifest_path: Path, root: Path) -> None:
-    """汇总：顶层 red-proof-manifest.json 条数 == 实际 run 目录数（不写常量）。"""
+    """汇总：顶层清单条数 == 实际 <case_id>__turnN 目录数（不写常量）。
+
+    run-<run_id>/ 只是子项，三臂录制多跑几次不影响条数。
+    """
     entries = load_expected(manifest_path)
-    actual = len(run_dirs(root))
+    actual = len(case_dirs(root))
     if len(entries) != actual:
         raise RedProofError(
-            manifest_path, f"红证清单 {len(entries)} 条，实际 run 目录 {actual} 个，数量对不上")
+            manifest_path,
+            f"红证清单 {len(entries)} 条，实际红证目录 {actual} 个，数量对不上")
 
 
 def check_evidence(root: Path, expected_path: Path, cases_root: Path | None = None) -> list[dict]:

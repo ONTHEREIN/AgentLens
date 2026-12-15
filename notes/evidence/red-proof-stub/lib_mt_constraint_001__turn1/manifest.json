@@ -1,0 +1,16 @@
+{
+  "case_id": "lib_mt_constraint_001",
+  "turn": 1,
+  "kind": "stub",
+  "assert_scope": "turn",
+  "expected_red_check": "answer_text",
+  "actual_reason": "答案缺少必要内容：['2022']",
+  "script_sha256": "bc5edca64b1ec71acf593d3b22421b7efd60e0e76a7e30f030fdee429251d38b",
+  "recorded_at": "2026-12-15T09:54:50+08:00",
+  "runs": [
+    {
+      "run_id": "20261215-0954-e712"
+    }
+  ],
+  "canonical_run": "20261215-0954-e712"
+}

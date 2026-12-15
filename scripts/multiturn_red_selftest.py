@@ -108,12 +108,14 @@ def _index() -> dict[str, Case]:
 
 
 def _write_evidence(root: Path, list_path: Path) -> int:
-    """把每条红证的运行记录写进 notes/evidence/stub/，并验事项 34 的第 4、5、8 条。
+    """把每条红证的运行记录写进 notes/evidence/red-proof-stub/，并验事项 34 的第 4、5、8 条。
 
-    名单是权威：场景与名单对不上直接报错，不静默改名单。每次重建 stub/，
-    real/（别人录的真实红证）不动。
+    名单是权威：场景与名单对不上直接报错，不静默改名单。每次重建 red-proof-stub/，
+    red-proof-real/（别人录的真实红证）不动。
     """
+    import hashlib
     import shutil
+    from datetime import datetime
 
     from scripts import red_proof
 
@@ -122,11 +124,12 @@ def _write_evidence(root: Path, list_path: Path) -> int:
     red_proof.check_case_yaml(entries, ROOT / "cases")
     wanted = {(entry["case_id"], entry["turn"]): entry for entry in entries}
 
-    stub_root = root / "stub"
+    stub_root = root / "red-proof-stub"
     if stub_root.exists():
         shutil.rmtree(stub_root)
     stub_root.mkdir(parents=True)
 
+    script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     by_id = _index()
     rows = 0
     for case_id, turn, want_check, want_reason, label, outputs in SCENARIOS:
@@ -136,19 +139,29 @@ def _write_evidence(root: Path, list_path: Path) -> int:
             f"{case_id} turn{turn} 名单写 {entry['expected_red_check']}，场景按 {want_check} 造")
         assert want_check in SEMANTIC_CHECKS, f"{want_check} 不在 SEMANTIC_CHECKS 里"
 
-        name = f"{case_id}__turn{turn}" if turn is not None else case_id
+        name = f"{case_id}__turn{turn}"
         case_dir = stub_root / name
         case_dir.mkdir()
         result = run([by_id[case_id]], _Stub(outputs), out_dir=case_dir)
         run_dir = result.out_dir
         assert run_dir is not None
+        run_id = run_dir.name
+        # run 降为子项：目录名统一 run-<run_id>（summary 里的 run_id 不带前缀）
+        run_dir = run_dir.rename(case_dir / f"run-{run_id}")
 
+        target = next(t for c, t in result.pairs if t.turn == turn)
+        actual_reason = next(ck.reason for ck in target.verdict.failed if ck.check == want_check)
         manifest = {
             "case_id": case_id,
             "turn": turn,
-            "expected_red_check": want_check,
             "kind": "stub",
-            "run_id": run_dir.name,
+            "assert_scope": "turn" if turn else "case",
+            "expected_red_check": want_check,
+            "actual_reason": actual_reason,
+            "script_sha256": script_sha256,
+            "recorded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "runs": [{"run_id": run_id}],
+            "canonical_run": run_id,
         }
         (case_dir / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -156,12 +169,15 @@ def _write_evidence(root: Path, list_path: Path) -> int:
             f"# {case_id} {red_proof._dump_turn(turn)} · {want_check}\n\n{label}\n\n"
             f"- kind: stub（内存桩输出；不读不写 recordings/，不联网）\n"
             f"- 期望判红检查：{want_check}\n"
-            f"- 运行记录：{run_dir.name}\n\n"
+            f"- canonical run：run-{run_id}\n"
+            f"- 旧 run：换掉时在 manifest.runs 里写 superseded_reason"
+            f"（{'/'.join(red_proof.SUPERSEDED_REASONS)}），并在本文件标 superseded\n\n"
             f"复现：.venv/bin/python scripts/multiturn_red_selftest.py --write {root}\n",
             encoding="utf-8")
 
-        red_proof._check_fact_one(run_dir)          # 第 5 条：直接读 run 数据
-        red_proof.check_declaration(case_dir, entries)  # 第 4 条：名单 vs manifest
+        red_proof._check_run_consistency(run_dir, manifest)  # 第 5 条：直接读 run 数据
+        red_proof._check_canonical_red(run_dir, manifest)
+        red_proof.check_declaration(root, entries)  # 第 4 条：名单 vs manifest
         rows += 1
         print(f"{rows}. {name}  {want_check}  -> {run_dir}")
 
