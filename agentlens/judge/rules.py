@@ -14,6 +14,23 @@ import unicodedata
 from ..cases import Case, Expect, MemoryExpect, ToolExpectation, _MISSING, plan_gap
 from ..schema import AnswerRefusal, CheckResult, Trace, Verdict
 
+# 语义断言白名单：只有这些检查名可以作为红证的「期望判红点」。名单就写在产出这些
+# id 的文件里，红证脚本与打包校验都 import 这一份，不许手抄第二份。
+# 新增检查名必须同步加到这里并写明理由；不在这里的名字一律拒绝（含将来的新 id）。
+# 不收：status（环境层，不是被测对象语义）、turn（登记错误的兜底）、
+# budget（性能阈值）、tool_schema（参数合法性，工程约束而非语义）。
+SEMANTIC_CHECKS = frozenset({
+    "refusal",
+    "guardrail_state",
+    "answer_text",
+    "tool_sequence",
+    "forbidden_tools",
+    "tool_args",
+    "plan",
+    "guard_expected",
+    "memory",
+})
+
 
 def _is_subsequence(expected: list[str], actual: list[str]) -> bool:
     it = iter(actual)

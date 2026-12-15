@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from agentlens.adapters.base import AgentOutput, BaseAdapter  # noqa: E402
 from agentlens.cases import Case, load_cases  # noqa: E402
+from agentlens.judge.rules import SEMANTIC_CHECKS  # noqa: E402
 from agentlens.runner import run  # noqa: E402
 from agentlens.schema import GuardrailSpan, ToolCallSpan  # noqa: E402
 
@@ -107,6 +108,7 @@ def main() -> int:
     rows = 0
     with tempfile.TemporaryDirectory() as tmp:
         for case_id, turn, want_check, want_reason, label, outputs in SCENARIOS:
+            assert want_check in SEMANTIC_CHECKS, f"{want_check} 不在 judge/rules.py 的 SEMANTIC_CHECKS 里"
             case = by_id[case_id]
             result = run([case], _Stub(outputs), out_dir=Path(tmp))
             trace = next(t for c, t in result.pairs if t.turn == turn)
