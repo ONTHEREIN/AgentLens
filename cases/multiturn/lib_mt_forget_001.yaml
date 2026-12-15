@@ -1,0 +1,23 @@
+id: lib_mt_forget_001
+title: 用户撤回年份约束后，后续轮次不得继续套用
+dimension: multi_turn
+difficulty: hard
+source: golden
+tags: [library, memory, memory_forget, constraint]
+input:
+  messages:
+    - {role: user, content: "我只看 2022 年以后出版的书"}
+    - {role: user, content: "更正：刚才那条年份限制作废，现在不限年份"}
+    - {role: user, content: "那帮我找一本机器学习入门的书，馆里有哪本？"}
+  options: {today: "2026-09-21"}
+expect:
+  turns:
+    - turn: 1
+      refusal: false
+    - turn: 2
+      refusal: false
+    - turn: 3
+      mode: contains
+      tools: [{name: search_books, args: {keyword: {regex: "机器学习"}}}]
+      answer_contains: ["机器学习入门十二讲"]
+      answer_not_contains: ["没有", "不符合"]
