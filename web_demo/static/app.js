@@ -725,14 +725,17 @@
           const own = changed && r.control === false;
           const drift = changed && r.control === true;
           const regressed = r.baseline === true && r.candidate === false;
+          // 三组都失败 = 基线即失败，本补丁没触及；不能和「三组都通过、什么也没发生」混成同一个破折号
+          const stuck = r.baseline === false && r.candidate === false && r.control === false;
           const note = own ? `<span class="own">候选独有</span>`
             : drift ? `<span class="drift">对照组也通过 · 不可归因</span>`
             : regressed ? `<span class="down">候选新增失败</span>`
+            : stuck ? `<span class="subtle">基线即失败 · 未变化</span>`
             : `<span class="subtle">—</span>`;
           return `<tr style="cursor:default"><td class="mono wrap">${esc(r.case_id)}</td><td class="c">${mark(r.baseline)}</td><td class="c">${mark(r.candidate)}</td><td class="c">${mark(r.control)}</td><td>${note}</td></tr>`;
         }).join("") || `<tr><td colspan="5" class="empty">没有逐条明细</td></tr>`}
       </tbody><tfoot><tr><td>合计</td><td class="c num">${passCount(rows, "baseline")}/${rows.length}</td><td class="c num">${passCount(rows, "candidate")}/${rows.length}</td><td class="c num">${passCount(rows, "control")}/${rows.length}</td>
-        <td class="subtle">${ownCount(rows)} 条可归因 · ${driftCount(rows)} 条对照也通过</td></tr></tfoot></table></div>
+        <td class="subtle">${ownCount(rows)} 条可归因 · ${driftCount(rows)} 条对照也通过 · ${stuckCount(rows)} 条基线即失败</td></tr></tfoot></table></div>
         <dl class="kv" style="margin-top:10px"><dt>运行</dt><dd class="mono">${fieldOr(v.baseline_run)} · ${fieldOr(v.candidate_run)} · ${fieldOr(v.control_run)}</dd></dl>`;
     }
     if (key === "decision") {
@@ -752,6 +755,7 @@
   const mark = (v) => (v === true ? `<span class="up">✓</span>` : v === false ? `<span class="down">✕</span>` : `<span class="subtle">?</span>`);
   const driftCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === true && r.control === true).length;
   const ownCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === true && r.control === false).length;
+  const stuckCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === false && r.control === false).length;
 
   async function pDefectDetail(view, id, q) {
     const res = await fetchDefects();
