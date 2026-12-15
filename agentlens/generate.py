@@ -104,6 +104,8 @@ def generate(case: Case, config: JudgeConfig) -> tuple[list[dict[str, Any]], lis
             rejected.append(f"{case.id}/{style}: {why}（{text[:40]}）")
             continue
         doc = json.loads(json.dumps(base))
+        # 改写用例 source=llm，不继承用例级 plan 豁免（契约只允许 golden 带它）
+        doc.get("expect", {}).pop("plan_allow_extra", None)
         doc["input"]["messages"][-1]["content"] = text
         doc.update(
             id=f"{case.id}__gen_{style}",

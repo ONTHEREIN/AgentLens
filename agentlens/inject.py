@@ -237,6 +237,8 @@ def mutate(case: Case, rec: dict[str, Any]) -> list[Mutant]:
 def mutant_case(case: Case, mutant: Mutant) -> dict[str, Any]:
     """变异用例 = 基准用例的输入与期望原样保留 + 注入来历。期望不改：要考的就是能不能发现。"""
     doc = case.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_defaults=True)
+    # 用例级 plan 豁免不能继承：注入的正是「计划外多调」，带着豁免就考不出来了
+    doc.get("expect", {}).pop("plan_allow_extra", None)
     doc.update(
         id=f"{case.id}__{mutant.op}",
         title=f"[注入 {mutant.layer}·{mutant.op}] {case.title}".strip(),
