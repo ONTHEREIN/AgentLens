@@ -61,6 +61,7 @@ def rejects(description: str, **expect) -> None:
 
 ALLOW = {"tools": ["get_availability"], "reason": "命中后才决定查哪几本"}
 rejects("exact 模式带豁免", mode="exact", plan_allow_extra=ALLOW)
+rejects("多轮用例带豁免", mode="contains", turns=[{"turn": 1}], plan_allow_extra=ALLOW)
 rejects("纯空白的理由", mode="contains", plan_allow_extra={"tools": ["get_availability"], "reason": "   "})
 rejects("空理由", mode="contains", plan_allow_extra={"tools": ["get_availability"], "reason": ""})
 rejects("工具名带参数", mode="contains", plan_allow_extra={"tools": ["get_availability(book_id=1)"], "reason": "r"})

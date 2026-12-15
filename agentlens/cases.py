@@ -183,6 +183,9 @@ class PlanAllowExtra(BaseModel):
     白名单而不是布尔开关：整条用例放行所有计划外调用，等于把 plan 检查关掉，
     之后真正的规划漂移也判不出来。reason 必填——豁免必须在用例里说清为什么。
     只放宽「执行了未计划」一侧；「计划了未执行」仍判失败。
+
+    **仅单轮用例有效**：多轮用例（`Expect.turns`）的判定路径不跑 plan 检查，
+    声明了也不会被用到，却会在 summary 的豁免记录里出现 —— 所以加载时直接拒绝。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -226,6 +229,11 @@ class Expect(BaseModel):
         allow = self.plan_allow_extra
         if allow is None:
             return self
+        if self.turns:
+            raise ValueError(
+                "plan_allow_extra 只对单轮用例有效：多轮用例（Expect.turns）的判定路径不跑 plan 检查，"
+                "写了也不会被判定用到，却会出现在 summary 的豁免记录里，展示会误导"
+            )
         if self.mode != "contains":
             raise ValueError(
                 "plan_allow_extra 只能配 mode: contains —— exact 模式下多调本就是失败，"
