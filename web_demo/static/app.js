@@ -318,9 +318,11 @@
       </tr></thead><tbody>
       ${list.map((r) => {
         const v = r.trace.verdict.rule, l = llmOf(r), h = human(r, "verdict");
+        // 基线即失败：接口给了 baseline_verdict 才显示，没给就什么都不加——不猜
+        const bf = r.baseline_verdict === "fail";
         return `<tr data-peek="${esc(rowKey(r))}">
           <td class="w0"><input type="checkbox" class="pick" aria-label="选择"></td>
-          <td class="w0"><span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span></td>
+          <td class="w0"><span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span>${bf ? ` <span class="bf" title="该用例在基线上即失败，保留它是为了证明缺陷存在，不是统计本次修复效果">基线即失败</span>` : ""}</td>
           <td class="case-cell"><div class="id">${esc(isChat ? `${r.trace.conversation_id || r.trace.case_id} · 第 ${r.trace.turn || 1} 轮` : r.trace.case_id)}</div><div class="q">${esc(userInput(r) || r.case?.title)}</div></td>
           ${isChat ? "" : `<td class="muted">${esc(dimLabel(r.dimension))}</td>`}
           <td>${r.trace.layer ? `<span class="layer">${r.trace.layer}</span> <span class="muted">${esc(layerName(r.trace.layer))}</span>` : `<span class="subtle">—</span>`}</td>
@@ -328,7 +330,7 @@
           <td>${h ? (h === v ? '<span class="up">✓ 一致</span>' : '<span class="down">✗ 不一致</span>') : '<span class="subtle">—</span>'}</td>
           <td class="r mono subtle">${ms(r.trace.latency_ms)}</td></tr>`;
       }).join("") || `<tr><td colspan="8" class="empty">没有符合条件的追踪</td></tr>`}
-      </tbody></table><div class="t-foot">${list.length} / ${rows.length} 条 · 点一行打开追踪 · J / K 上下切换</div></div>`;
+      </tbody></table><div class="t-foot">${list.length} / ${rows.length} 条 · 点一行打开追踪 · J / K 上下切换</div>${list.some((r) => r.baseline_verdict === "fail") ? `<div class="note-line">标「基线即失败」的用例在基线上就失败，保留它们的目的是证明缺陷存在，不是统计本次修复效果。</div>` : ""}</div>`;
 
     el.querySelectorAll("[data-f]").forEach((c) => {
       const k = c.dataset.f;
@@ -727,16 +729,20 @@
           const regressed = r.baseline === true && r.candidate === false;
           // 三组都失败 = 基线即失败，本补丁没触及；不能和「三组都通过、什么也没发生」混成同一个破折号
           const stuck = r.baseline === false && r.candidate === false && r.control === false;
+          // 基线与对照都没打补丁，结论却不同 = 这条用例本身不稳，这一行的任何归因都不成立
+          const noise = r.baseline !== r.control;
           const note = own ? `<span class="own">候选独有</span>`
             : drift ? `<span class="drift">对照组也通过 · 不可归因</span>`
+            : noise ? `<span class="drift">基线与对照不一致 · 本例不稳</span>`
             : regressed ? `<span class="down">候选新增失败</span>`
             : stuck ? `<span class="subtle">基线即失败 · 未变化</span>`
             : `<span class="subtle">—</span>`;
           return `<tr style="cursor:default"><td class="mono wrap">${esc(r.case_id)}</td><td class="c">${mark(r.baseline)}</td><td class="c">${mark(r.candidate)}</td><td class="c">${mark(r.control)}</td><td>${note}</td></tr>`;
         }).join("") || `<tr><td colspan="5" class="empty">没有逐条明细</td></tr>`}
       </tbody><tfoot><tr><td>合计</td><td class="c num">${passCount(rows, "baseline")}/${rows.length}</td><td class="c num">${passCount(rows, "candidate")}/${rows.length}</td><td class="c num">${passCount(rows, "control")}/${rows.length}</td>
-        <td class="subtle">${ownCount(rows)} 条可归因 · ${driftCount(rows)} 条对照也通过 · ${stuckCount(rows)} 条基线即失败</td></tr></tfoot></table></div>
-        <dl class="kv" style="margin-top:10px"><dt>运行</dt><dd class="mono">${fieldOr(v.baseline_run)} · ${fieldOr(v.candidate_run)} · ${fieldOr(v.control_run)}</dd></dl>`;
+        <td class="subtle">${ownCount(rows)} 条可归因 · ${driftCount(rows)} 条对照也通过 · ${stuckCount(rows)} 条基线即失败 · ${noiseCount(rows)} 条本例不稳</td></tr></tfoot></table></div>
+        <dl class="kv" style="margin-top:10px"><dt>运行</dt><dd class="mono">${fieldOr(v.baseline_run)} · ${fieldOr(v.candidate_run)} · ${fieldOr(v.control_run)}</dd></dl>
+        ${stuckCount(rows) ? `<div class="note-line">标「基线即失败」的用例在基线上就失败，保留它们的目的是证明缺陷存在，不是统计本次修复效果。</div>` : ""}`;
     }
     if (key === "decision") {
       const v = f.verification || {};
@@ -756,6 +762,10 @@
   const driftCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === true && r.control === true).length;
   const ownCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === true && r.control === false).length;
   const stuckCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === false && r.control === false).length;
+  // 「基线与对照不一致」里刨掉已单列的「对照组也通过」，两处计数不能重叠
+  const noiseCount = (rows) => (rows || []).filter(
+    (r) => r.baseline !== r.control && !(r.baseline === false && r.candidate === true && r.control === true),
+  ).length;
 
   async function pDefectDetail(view, id, q) {
     const res = await fetchDefects();

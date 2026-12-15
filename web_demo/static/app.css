@@ -157,6 +157,8 @@ kbd { font-family: var(--mono); font-size: 10.5px; color: var(--fg-subtle); bord
 .tri tfoot td { padding: 7px 12px; border-top: 1px solid var(--border); background: var(--bg-subtle); font-weight: 500; }
 .own { color: var(--accent); font-weight: 500; }
 .drift { color: var(--warn); }
+/* 基线即失败：不参与通过与失败配色，只用中性小标 —— 它不是本次改动的结果 */
+.bf { display: inline-block; font-size: 11px; line-height: 1.5; padding: 0 5px; border: 1px dashed var(--border-strong); border-radius: var(--radius); color: var(--fg-subtle); white-space: nowrap; }
 @media (max-width: 900px) {
   .vnums { grid-template-columns: repeat(2, 1fr); }
   .vnum:nth-child(2) { border-right: 0; }
