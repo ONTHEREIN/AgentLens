@@ -222,7 +222,7 @@ def _score_kpi(summary: dict, calib_only: bool) -> tuple[str, str]:
         judged = round(passed / judged_n * 100, 1)
     if judged is None:
         sub = f"已判定 0 / 0 · 跳过 {skip} 条未计入" if skip else "已判定通过 / 已判定"
-        return "—", sub
+        return "无已判定样本", sub
     if skip:
         return f"{judged}", f"已判定 {passed} / {judged_n} · 跳过 {skip} 条未计入"
     return f"{judged}", "已判定通过 / 已判定"

@@ -64,7 +64,7 @@ def main() -> int:
     ok &= _compare("B. 全部未判定", skipped.metrics(), _roundtrip(skipped))
     value, sub = report._score_kpi(skipped.metrics(), False)
     print(f"  报告首页：可靠性分 {value} · {sub}")
-    ok &= value == "—" and "跳过 3 条未计入" in sub
+    ok &= value == "无已判定样本" and "跳过 3 条未计入" in sub
 
     legacy = {"pass": 9, "fail": 2, "skip": 2}  # 历史 summary 没有 score_judged
     value, sub = report._score_kpi(legacy, False)

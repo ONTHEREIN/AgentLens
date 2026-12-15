@@ -150,7 +150,7 @@ def print_summary(
 
     scores = score_metrics(passed, failed, skipped)
     judged_n = passed + failed
-    score_text = "—" if scores["score_judged"] is None else f"{scores['score_judged']}"
+    score_text = "无已判定样本" if scores["score_judged"] is None else f"{scores['score_judged']}"
     judged_line = (
         f"已判定 {passed} / {judged_n} · 跳过 {skipped} 条未计入" if skipped else "已判定通过 / 已判定"
     )

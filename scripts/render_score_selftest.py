@@ -56,7 +56,7 @@ def main() -> int:
         sub_match = JUDGED.search(sub)
         same = (match is None and sub_match is None) or bool(
             match and sub_match and match.groups() == sub_match.groups())
-        score_ok = f"可靠性分 {value}" in text or value == "—"
+        score_ok = f"可靠性分 {value}" in text or value == "无已判定样本"
         print(f"{label}：终端「{match.group(0) if match else '已判定通过 / 已判定'}」"
               f" HTML「{sub}」 -> {'一致' if same else '不一致'}")
         ok &= same and score_ok
