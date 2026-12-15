@@ -51,6 +51,12 @@ from library_agent import agent as library_agent  # noqa: E402
 # 随 trace.meta 落盘，事后能核对"当时是按哪几句判的"。
 REFUSAL_MARKERS = (library_agent.REFUSAL, "抱歉，借阅记录属于个人隐私")
 
+# 这个适配器只把 user 轮次交给 agent，assistant 历史由上一轮运行回填。
+# 用例里播种 assistant 会让历史出现两遍（或与真实回答冲突），一律 blocked 而不是静默丢弃。
+SEEDED_NON_USER = (
+    "library 适配器只使用 user 消息，多轮历史由上一轮运行回填，用例不得播种 assistant"
+)
+
 
 class ReplayExhausted(RuntimeError):
     """回放的回复用完了：agent 的调用序列与录制时不一致，需要重录。"""
@@ -59,6 +65,7 @@ class ReplayExhausted(RuntimeError):
 class LibraryAdapter(BaseAdapter):
     name = "library"
     model = "unknown"
+    consumes_full_messages = False
 
     def __init__(
         self,
@@ -172,6 +179,9 @@ class LibraryAdapter(BaseAdapter):
     def invoke(self, case: Case, *, run_id: str) -> AgentOutput:
         """单轮路径：调用一次 library_agent.run；新录一律 format 2（turns 只有一个元素）。"""
         messages = [m.model_dump() for m in case.input.messages]
+        seeded = _seeded_non_user(messages)
+        if seeded is not None:
+            return seeded
         today = case.input.options.get("today", DEFAULT_TODAY)
         fixtures = case.input.options.get("fixtures")
         users = [m["content"] for m in messages if m["role"] == "user"]
@@ -280,6 +290,9 @@ class LibraryAdapter(BaseAdapter):
 
     def _invoke_multiturn(self, case: Case, *, run_id: str) -> list[AgentOutput]:
         messages = [m.model_dump() for m in case.input.messages]
+        if _seeded_non_user(messages) is not None:
+            # 声明的每一轮都记 blocked：守卫失效时不能把某几轮静默留成 pass
+            return [_seeded_non_user(messages) for _ in case.expect.turns or []]
         users = [m for m in messages if m["role"] == "user"]
         today = case.input.options.get("today", DEFAULT_TODAY)
         fixtures = case.input.options.get("fixtures")
@@ -653,6 +666,21 @@ def _load_env_file() -> None:
         key, sep, value = line.strip().partition("=")
         if sep and key.startswith("AGENT_LLM_") and key not in os.environ:
             os.environ[key] = value.strip().strip('"').strip("'")
+
+
+def _seeded_non_user(messages: list[dict[str, Any]]) -> AgentOutput | None:
+    """input.messages 里出现非 user 消息时返回 blocked 输出；没有则 None。
+
+    只在 library 适配器里生效：onegzus 会把完整 messages（含种子 assistant）交给软帮手，
+    挪成全局守卫会打掉那批合法用例。
+    """
+    roles = sorted({str(m.get("role")) for m in messages if m.get("role") != "user"})
+    if not roles:
+        return None
+    return AgentOutput(status="blocked", meta={
+        "harness_error": {"kind": "seeded_non_user_message", "roles": roles, "detail": SEEDED_NON_USER},
+        "answer_refusal_markers": list(REFUSAL_MARKERS),
+    })
 
 
 def _blocked(reason: str) -> AgentOutput:

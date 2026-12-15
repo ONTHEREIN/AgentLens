@@ -42,6 +42,36 @@ ADAPTERS = {
     "dsh": DshAdapter,
 }
 
+# 用例目录名 → 运行它的适配器。只用于 validate 的能力报告；run 仍由 --adapter 显式指定。
+SUITE_ADAPTERS = {
+    "cases": "campus_copilot",
+    "library": "library",
+    "onegzus": "onegzus",
+    "generated": "onegzus",
+    "faults": "onegzus",
+    "calibration": "onegzus",
+    "dsh": "dsh",
+}
+
+
+def _report_seed_messages(console: Console, path: Path, cases: list[Case]) -> None:
+    """按套件报告种子消息与适配器能力：只报告，不拦截（不做门禁）。"""
+    adapter_name = SUITE_ADAPTERS.get(Path(path).resolve().name)
+    if adapter_name is None:
+        return
+    seeded = sum(1 for c in cases for m in c.input.messages if m.role != "user")
+    with_seed = sum(1 for c in cases if any(m.role != "user" for m in c.input.messages))
+    adapter = ADAPTERS[adapter_name]
+    capability = (
+        "消费完整 messages（种子消息原样传给被测对象）"
+        if adapter.consumes_full_messages
+        else "只消费 user 轮次（非 user 种子消息会被判 blocked）"
+    )
+    console.print(
+        f"[cyan]种子[/cyan] 非 user 消息 {seeded} 条（{with_seed} 条用例）· "
+        f"适配器 {adapter_name} {capability}"
+    )
+
 
 def _resolve_run(spec: str) -> Path | None:
     target = Path(spec)
@@ -90,6 +120,7 @@ def cmd_validate(args: argparse.Namespace, console: Console) -> int:
     console.print(f"[green]通过[/green] {len(cases)} 条用例")
     for c in cases:
         console.print(f"  [bold]{c.id}[/bold]  {c.dimension} · {c.source} · tools={c.expected_tools}")
+    _report_seed_messages(console, Path(args.path), cases)
     return 0
 
 

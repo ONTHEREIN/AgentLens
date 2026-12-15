@@ -32,6 +32,10 @@ class AgentOutput(BaseModel):
 class BaseAdapter(ABC):
     name: str = "base"
     model: str = "unknown"
+    # 被测对象是否吃完整 messages。true = 种子 assistant 原样传给它；
+    # false = 只取 user 轮次、多轮历史由运行回填（这样的适配器必须挡住播种的 assistant，
+    # 否则历史会被喂两遍或与真实历史冲突）。validate 按套件只报告这个能力，不做门禁。
+    consumes_full_messages: bool = True
 
     @abstractmethod
     def invoke(self, case: Case, *, run_id: str) -> AgentOutput:
