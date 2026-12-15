@@ -5,12 +5,12 @@
   "assert_scope": "turn",
   "expected_red_check": "answer_text",
   "actual_reason": "答案出现禁止内容：['Python 编程从零开始']",
-  "script_sha256": "bc5edca64b1ec71acf593d3b22421b7efd60e0e76a7e30f030fdee429251d38b",
-  "recorded_at": "2026-12-15T09:54:50+08:00",
+  "script_sha256": "008672935d2a186f6eea54ea682ec80723e577288c7c5113033d01714babf0c3",
+  "recorded_at": "2026-12-15T09:58:42+08:00",
   "runs": [
     {
-      "run_id": "20261215-0954-a13d"
+      "run_id": "20261215-0958-d060"
     }
   ],
-  "canonical_run": "20261215-0954-a13d"
+  "canonical_run": "20261215-0958-d060"
 }
