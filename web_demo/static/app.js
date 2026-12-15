@@ -730,7 +730,8 @@
           // 三组都失败 = 基线即失败，本补丁没触及；不能和「三组都通过、什么也没发生」混成同一个破折号
           const stuck = r.baseline === false && r.candidate === false && r.control === false;
           // 基线与对照都没打补丁，结论却不同 = 这条用例本身不稳，这一行的任何归因都不成立
-          const noise = r.baseline !== r.control;
+          // 两组任一是 null（未提供）就不判：缺数据不等于不一致
+          const noise = typeof r.baseline === "boolean" && typeof r.control === "boolean" && r.baseline !== r.control;
           const note = own ? `<span class="own">候选独有</span>`
             : drift ? `<span class="drift">对照组也通过 · 不可归因</span>`
             : noise ? `<span class="drift">基线与对照不一致 · 本例不稳</span>`
@@ -762,9 +763,10 @@
   const driftCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === true && r.control === true).length;
   const ownCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === true && r.control === false).length;
   const stuckCount = (rows) => (rows || []).filter((r) => r.baseline === false && r.candidate === false && r.control === false).length;
-  // 「基线与对照不一致」里刨掉已单列的「对照组也通过」，两处计数不能重叠
+  // 「基线与对照不一致」里刨掉已单列的「对照组也通过」，两处计数不能重叠；缺数据的行不计
   const noiseCount = (rows) => (rows || []).filter(
-    (r) => r.baseline !== r.control && !(r.baseline === false && r.candidate === true && r.control === true),
+    (r) => typeof r.baseline === "boolean" && typeof r.control === "boolean"
+      && r.baseline !== r.control && !(r.baseline === false && r.candidate === true && r.control === true),
   ).length;
 
   async function pDefectDetail(view, id, q) {
