@@ -88,6 +88,8 @@ class PlanSpan(BaseSpan):
     span: Literal["plan"] = "plan"
     intent: str
     steps: list[str] = Field(default_factory=list)
+    # 与 steps 一一对应的参数（name(k=v) 的 k=v），可选；历史 trace 没有这个字段
+    step_args: list[dict[str, Any]] = Field(default_factory=list)
     notes: str | None = None
 
 

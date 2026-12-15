@@ -18,7 +18,7 @@ from typing import Iterator
 
 from .adapters.base import BaseAdapter
 from .attribute import attribute
-from .cases import Case, plan_exemption_records
+from .cases import Case, PlanStepParseError, parse_step, plan_exemption_records
 from .judge.llm import JudgeConfig, applicable, judge_faithfulness
 from .judge.rules import judge
 from .metrics import score_metrics
@@ -81,6 +81,13 @@ def _run_dir_guard(out_dir: Path, run_id: str) -> Iterator[Path]:
         raise
 
 
+def _fill_plan_step_args(trace: Trace) -> None:
+    """plan 事件保留 name(k=v) 的参数；解析失败抛 PlanStepParseError（运行级 error）。"""
+    for span in trace.spans:
+        if span.span == "plan" and not span.step_args:
+            span.step_args = [parse_step(step)[1] for step in span.steps]
+
+
 @dataclass
 class RunResult:
     run_id: str
@@ -116,6 +123,7 @@ class RunResult:
         ]
 
         scores = score_metrics(passed, failed, total - passed - failed)
+        harness_errors = [t for t in traces if t.meta.get("harness_error")]
         return {
             "total": total,
             "pass": passed,
@@ -123,6 +131,7 @@ class RunResult:
             "skip": total - passed - failed,
             "score": scores["score"],
             "score_judged": scores["score_judged"],
+            "error": len(harness_errors),
             "layers": dict(sorted(layers.items())),
             "unstable_cases": unstable,
         }
@@ -145,6 +154,10 @@ class RunResult:
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "metrics": self.metrics(),
             "plan_exemptions": self.plan_exemptions(),
+            "errors": [
+                {"case_id": t.case_id, "turn": t.turn, **t.meta["harness_error"]}
+                for t in self.traces if t.meta.get("harness_error")
+            ],
             "cases": [
                 {
                     "case_id": c.id,
@@ -222,6 +235,17 @@ def run(
                         latency_ms=out.latency_ms,
                         meta=out.meta,
                     )
+                    try:
+                        _fill_plan_step_args(trace)
+                    except PlanStepParseError as exc:
+                        # harness 的错与用例失败分开：status=error / verdict=skip / 无归因层
+                        trace.status = "error"
+                        trace.meta["harness_error"] = {
+                            "kind": "plan_step_parse", "step": exc.step, "detail": exc.detail,
+                        }
+                        trace.verdict = Verdict(rule="skip")
+                        result.pairs.append((case, trace))
+                        continue
                     trace.verdict = judge(case, trace)
                     if llm_judge and trace.verdict.rule != "skip" and applicable(case, trace):
                         # 双轨判定：规则轨之后补语义轨；无法判定时只标记降级，不算失败

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,45 @@ def tool_name(step: str) -> str:
     """
     m = _STEP_TOOL.match(step or "")
     return m.group(1) if m else (step or "").strip()
+
+
+class PlanStepParseError(ValueError):
+    """计划步解析失败（括号有内容但读不出参数）：运行级 harness 错误，不是用例 FAIL。"""
+
+    def __init__(self, step: str, detail: str) -> None:
+        super().__init__(detail)
+        self.step = step
+        self.detail = detail
+
+
+def parse_step(step: str) -> tuple[str, dict[str, Any]]:
+    """把 plan step 解析成 (工具名, kwargs)；保留 `name(k=v)` 里的参数，不猜默认值。
+
+    裸工具名返回空 dict；`name(k=v, ...)` 只接受字面量参数。解析不出来抛
+    PlanStepParseError，由 runner 记 status=error / verdict=skip，不进通过率。
+    """
+    text = (step or "").strip()
+    if not text:
+        return "", {}
+    try:
+        node = ast.parse(text, mode="eval").body
+    except SyntaxError as exc:
+        raise PlanStepParseError(text, f"无法解析计划步 {text!r}：{exc.msg}") from exc
+    if isinstance(node, ast.Name):
+        return node.id, {}
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        kwargs: dict[str, Any] = {}
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise PlanStepParseError(text, f"计划步 {text!r} 含 **kwargs，无法静态比对各参数")
+            try:
+                kwargs[keyword.arg] = ast.literal_eval(keyword.value)
+            except (ValueError, SyntaxError) as exc:
+                raise PlanStepParseError(
+                    text, f"计划步 {text!r} 的参数 {keyword.arg} 不是字面量"
+                ) from exc
+        return node.func.id, kwargs
+    raise PlanStepParseError(text, f"计划步 {text!r} 不是工具名或 name(k=v) 形式")
 
 
 _TOOL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
