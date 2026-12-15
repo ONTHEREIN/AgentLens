@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .schema import DIMENSIONS, Dimension, Layer
 
@@ -85,16 +85,18 @@ class PlanGap:
     missing: list[str]     # 计划了未执行（始终算脱节）
     extra: list[str]       # 执行了未计划，且用例没有声明放行
     allowed: list[str]     # 执行了未计划，但用例声明了放行（按实际调用次数，含重复）
+    plan_empty: bool = False  # plan 没给出任何步骤，却真的调了工具（豁免也不能绕过）
 
     @property
     def drifted(self) -> bool:
-        return bool(self.missing or self.extra)
+        return bool(self.missing or self.extra or self.plan_empty)
 
 
 def plan_gap(plan_steps: list[str], actual: list[str], allow: list[str] | None = None) -> PlanGap:
     """按工具名比较计划与实际；`allow` 里的工具允许出现在计划外。
 
-    只放宽「执行了未计划」这一侧：「计划了未执行」无论如何都算脱节。
+    只放宽「执行了未计划」这一侧：「计划了未执行」无论如何都算脱节；
+    plan 一步都没写却调了工具，同样算脱节（否则豁免会把「没规划」洗成通过）。
     """
     planned = list(dict.fromkeys(tool_name(s) for s in plan_steps))
     called = set(actual)
@@ -103,6 +105,7 @@ def plan_gap(plan_steps: list[str], actual: list[str], allow: list[str] | None =
         missing=[n for n in planned if n not in called],
         extra=list(dict.fromkeys(n for n in actual if n not in planned and n not in allowed_tools)),
         allowed=[n for n in actual if n not in planned and n in allowed_tools],
+        plan_empty=not planned and bool(actual),
     )
 
 
@@ -186,6 +189,15 @@ class PlanAllowExtra(BaseModel):
 
     tools: list[str] = Field(min_length=1)
     reason: str = Field(min_length=1)
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        # min_length 只数字符："   " 能过，报告里会渲染成「（）」的空理由
+        text = value.strip()
+        if not text:
+            raise ValueError("plan_allow_extra.reason 不能是空白：豁免必须在用例里说清为什么")
+        return text
 
 
 class Expect(BaseModel):
@@ -282,6 +294,20 @@ class Case(BaseModel):
                 "派生的变异/改写用例继承它，会把注入的错误洗成通过"
             )
         return self
+
+
+def plan_exemption_count(case: Case, plan_steps: list[str], actual: list[str]) -> dict[str, int]:
+    """本用例声明放行、且实际发生过的计划外调用（按工具名计次）；没有则为空。
+
+    summary.json 与报告用它汇总「哪条用例用了豁免、放行了什么、几次」。
+    """
+    allow = case.expect.plan_allow_extra
+    if allow is None:
+        return {}
+    counts: dict[str, int] = {}
+    for name in plan_gap(plan_steps, actual, allow.tools).allowed:
+        counts[name] = counts.get(name, 0) + 1
+    return counts
 
 
 # ---------------------------------------------------------------- loading

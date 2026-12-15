@@ -187,6 +187,7 @@ def _check_plan(case: Case, trace: Trace) -> CheckResult | None:
     else:
         reason = "计划与执行脱节：" + "；".join(
             x for x in (
+                f"plan 未给出任何步骤却调用了 {sorted(set(actual))}" if gap.plan_empty else "",
                 f"计划了未执行 {sorted(gap.missing)}" if gap.missing else "",
                 f"执行了未计划 {sorted(gap.extra)}" if gap.extra else "",
             ) if x
