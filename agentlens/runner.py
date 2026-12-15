@@ -22,7 +22,7 @@ from .cases import Case, plan_exemption_records
 from .judge.llm import JudgeConfig, applicable, judge_faithfulness
 from .judge.rules import judge
 from .metrics import score_metrics
-from .schema import Trace
+from .schema import Trace, Verdict
 
 
 def new_run_id() -> str:
@@ -180,6 +180,31 @@ def run(
             multi_turn = bool(case.expect.turns)
             for _ in range(repeat):
                 outputs = adapter.invoke_turns(case, run_id=run_id)
+                if multi_turn and len(outputs) != len(case.expect.turns or []):
+                    # 没覆盖 invoke_turns 的适配器只会返回一个输出（整条用例当单轮跑）。
+                    # 拿它判第 1 轮就是静默假绿：声明的每一轮都记 blocked，不进通过率。
+                    expected = len(case.expect.turns or [])
+                    for spec in case.expect.turns or []:
+                        trace = Trace(
+                            run_id=run_id,
+                            case_id=case.id,
+                            adapter=adapter.name,
+                            conversation_id=f"{run_id}:{case.id}",
+                            turn=spec.turn,
+                            seed=seed,
+                            model=adapter.model,
+                            status="blocked",
+                            meta={"harness_error": {
+                                "kind": "turn_count_mismatch",
+                                "expected": expected,
+                                "actual": len(outputs),
+                                "detail": "适配器返回的输出数与用例声明的轮数不一致；"
+                                          "没有覆盖 invoke_turns 的适配器不能判多轮",
+                            }},
+                        )
+                        trace.verdict = Verdict(rule="skip")
+                        result.pairs.append((case, trace))
+                    continue
                 for index, out in enumerate(outputs, start=1):
                     trace = Trace(
                         run_id=run_id,
