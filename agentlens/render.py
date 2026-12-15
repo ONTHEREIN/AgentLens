@@ -13,6 +13,7 @@ from rich.table import Table
 from rich.tree import Tree
 
 from .cases import Case
+from .metrics import score_metrics
 from .schema import (
     LAYER_NAMES,
     GenerateSpan,
@@ -147,8 +148,14 @@ def print_summary(
             layers[t.layer] = layers.get(t.layer, 0) + 1
     layer_line = "  ".join(f"{k}({LAYER_NAMES.get(k, '')})×{v}" for k, v in sorted(layers.items())) or "无"
 
+    scores = score_metrics(passed, failed, skipped)
+    judged_n = passed + failed
+    score_text = "—" if scores["score_judged"] is None else f"{scores['score_judged']}"
+    judged_line = (
+        f"已判定 {passed} / {judged_n} · 跳过 {skipped} 条未计入" if skipped else "已判定通过 / 已判定"
+    )
     console.print(
-        f"可靠性分 [bold]{passed / total * 100:.1f}[/bold] / 100    "
+        f"可靠性分 [bold]{score_text}[/bold] / 100    {judged_line}    "
         f"通过 {passed} · 失败 {failed} · 跳过 {skipped}    "
         f"可定位缺陷 [bold]{failed}[/bold] 个"
     )
