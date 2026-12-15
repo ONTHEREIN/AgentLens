@@ -151,9 +151,8 @@ def print_summary(
     scores = score_metrics(passed, failed, skipped)
     judged_n = passed + failed
     score_text = "无已判定样本" if scores["score_judged"] is None else f"{scores['score_judged']}"
-    judged_line = (
-        f"已判定 {passed} / {judged_n} · 跳过 {skipped} 条未计入" if skipped else "已判定通过 / 已判定"
-    )
+    # 无跳过也要显示「跳过 0」：这是主动声明，表示没把任何用例排除在分母外
+    judged_line = f"已判定 {passed} / {judged_n} · 跳过 {skipped} 条未计入"
     console.print(
         f"可靠性分 [bold]{score_text}[/bold] / 100    {judged_line}    "
         f"通过 {passed} · 失败 {failed} · 跳过 {skipped}    "

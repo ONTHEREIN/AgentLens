@@ -221,11 +221,9 @@ def _score_kpi(summary: dict, calib_only: bool) -> tuple[str, str]:
     if judged is None and judged_n:
         judged = round(passed / judged_n * 100, 1)
     if judged is None:
-        sub = f"已判定 0 / 0 · 跳过 {skip} 条未计入" if skip else "已判定通过 / 已判定"
-        return "无已判定样本", sub
-    if skip:
-        return f"{judged}", f"已判定 {passed} / {judged_n} · 跳过 {skip} 条未计入"
-    return f"{judged}", "已判定通过 / 已判定"
+        # 无跳过也要写明「跳过 0」：主动声明没有任何用例被排除在分母外
+        return "无已判定样本", f"已判定 0 / 0 · 跳过 {skip} 条未计入"
+    return f"{judged}", f"已判定 {passed} / {judged_n} · 跳过 {skip} 条未计入"
 
 
 def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = None) -> str:

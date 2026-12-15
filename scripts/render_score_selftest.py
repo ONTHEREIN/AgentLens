@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import io
-import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +18,6 @@ from rich.console import Console  # noqa: E402
 from agentlens import report  # noqa: E402
 from agentlens.render import print_summary  # noqa: E402
 from agentlens.schema import Trace, Verdict  # noqa: E402
-
-JUDGED = re.compile(r"已判定 (\d+) / (\d+) · 跳过 (\d+) 条未计入")
 
 
 def _pairs(rules: list[str]):
@@ -45,21 +42,20 @@ def _summary(rules: list[str]) -> dict:
 
 def main() -> int:
     ok = True
-    for label, rules in (
-        ("有跳过", ["pass"] * 9 + ["fail"] * 2 + ["skip"] * 2),
-        ("无跳过", ["pass"] * 9 + ["fail"] * 2),
-        ("全跳过", ["skip"] * 3),
+    # 无跳过也照常显示「跳过 0」：这是主动声明，不是可省略的装饰
+    for label, rules, want in (
+        ("有跳过", ["pass"] * 9 + ["fail"] * 2 + ["skip"] * 2, "已判定 9 / 11 · 跳过 2 条未计入"),
+        ("无跳过", ["pass"] * 9 + ["fail"] * 2, "已判定 9 / 11 · 跳过 0 条未计入"),
+        ("全跳过", ["skip"] * 3, "已判定 0 / 0 · 跳过 3 条未计入"),
     ):
         text = _terminal(rules)
-        match = JUDGED.search(text)
         value, sub = report._score_kpi(_summary(rules), False)
-        sub_match = JUDGED.search(sub)
-        same = (match is None and sub_match is None) or bool(
-            match and sub_match and match.groups() == sub_match.groups())
+        terminal_ok = want in text
+        html_ok = sub == want
         score_ok = f"可靠性分 {value}" in text or value == "无已判定样本"
-        print(f"{label}：终端「{match.group(0) if match else '已判定通过 / 已判定'}」"
-              f" HTML「{sub}」 -> {'一致' if same else '不一致'}")
-        ok &= same and score_ok
+        print(f"{label}：终端『{want if terminal_ok else '缺该段'}』"
+              f" HTML『{sub}』 -> {'一致' if terminal_ok and html_ok else '不一致'}")
+        ok &= terminal_ok and html_ok and score_ok
     print("通过" if ok else "失败")
     return 0 if ok else 1
 
