@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .cases import Case
+from .cases import Case, plan_exemption_count
 from .judge.llm import CACHE_DIR, LOCAL_CACHE_DIR, JudgeConfig, applicable_to, evidence_for, judge_evidence
 from .judge.rules import _check_status
 from .metrics import score_metrics
@@ -380,6 +380,35 @@ def case_row(trace: dict[str, Any], case: Case | None, run_id: str) -> dict[str,
         "trace_key": trace_key(trace),
         "run_id": run_id,
     }
+
+
+def plan_exemptions(pairs: list[tuple[Case | None, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """从落盘 trace 现算本次运行用到的计划豁免（用例、工具、次数、理由）。
+
+    与 runner 写 summary.json 的口径一致，供报告首页显示；没有豁免时为空列表。
+    """
+    out: dict[tuple[str, int], dict[str, Any]] = {}
+    for case, trace in pairs:
+        if case is None:
+            continue
+        spans = trace.get("spans", [])
+        plan = next((s for s in spans if s.get("span") == "plan"), None)
+        counts = plan_exemption_count(
+            case,
+            plan.get("steps", []) if plan else [],
+            [s["name"] for s in spans if s.get("span") == "tool_call"],
+        )
+        if not counts:
+            continue
+        turn = trace.get("turn", 0)
+        out[(case.id, turn)] = {
+            "case_id": case.id,
+            "turn": turn,
+            "tools": counts,
+            "calls": sum(counts.values()),
+            "reason": case.expect.plan_allow_extra.reason,
+        }
+    return list(out.values())
 
 
 def run_detail(run_dir: Path, cases: dict[str, Case], suite_of: dict[str, str] | None = None) -> dict[str, Any]:

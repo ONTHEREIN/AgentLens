@@ -236,6 +236,20 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
     gate = audit.gate(load_run(baseline), traces) if baseline else None
     calib_only = bool(detail["calibration"]) and detail["calibration"]["detected"]["n"] == len(rows)
     score_value, score_sub = _score_kpi(s, calib_only)
+    exemptions = audit.plan_exemptions(
+        [(cases.get(r["trace"]["case_id"]), r["trace"]) for r in rows]
+    )
+    exempt_note = ""
+    if exemptions:
+        detail_text = "；".join(
+            f"{e['case_id']}：{'、'.join(f'{name}×{n}' for name, n in e['tools'].items())}"
+            for e in exemptions
+        )
+        exempt_note = (
+            f"<p class='muted'><span class='chip warn'>计划豁免</span> "
+            f"{len(exemptions)} 条用例使用了用例级 plan 豁免 · {_e(detail_text)}"
+            f"（理由见各用例的 plan_allow_extra；通过率旁必须同时看这个数）</p>"
+        )
     failures = sorted((r for r in rows if r["trace"]["verdict"]["rule"] == "fail"),
                       key=lambda r: (r["trace"].get("layer") or "Z", r["trace"]["case_id"]))
     by_layer = {layer: sum(1 for r in failures if r["trace"].get("layer") == layer) for layer in LAYER_NAMES}
@@ -260,6 +274,7 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
     <p class="eyebrow">AgentLens · 智能体分层归因体检报告</p>
     <h1>{_e(s['run_id'])}</h1>
     <p class="muted">{_e(s['generated_at'])} · 被测对象 {_e(s['adapter'])}（{_e(', '.join(s['models']))}）· {track}{degraded}</p>
+    {exempt_note}
   </header>
 
   <section class="kpis">

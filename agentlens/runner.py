@@ -18,7 +18,7 @@ from typing import Iterator
 
 from .adapters.base import BaseAdapter
 from .attribute import attribute
-from .cases import Case
+from .cases import Case, plan_exemption_count
 from .judge.llm import JudgeConfig, applicable, judge_faithfulness
 from .judge.rules import judge
 from .metrics import score_metrics
@@ -127,12 +127,36 @@ class RunResult:
             "unstable_cases": unstable,
         }
 
+    def plan_exemptions(self) -> list[dict]:
+        """本次运行里实际用到的用例级 plan 豁免：哪条用例、放行了哪些工具、各几次。
+
+        通过率旁边必须能看到这个数 —— 只给数字不给豁免量，等于用口径换数字。
+        """
+        out: list[dict] = []
+        for case, trace in self.pairs:
+            allow = case.expect.plan_allow_extra
+            if allow is None:
+                continue
+            counts = plan_exemption_count(
+                case, trace.plan.steps if trace.plan else [], trace.tool_names
+            )
+            if counts:
+                out.append({
+                    "case_id": case.id,
+                    "turn": trace.turn,
+                    "tools": counts,
+                    "calls": sum(counts.values()),
+                    "reason": allow.reason,
+                })
+        return out
+
     def summary(self) -> dict:
         return {
             "run_id": self.run_id,
             "name": self.name,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "metrics": self.metrics(),
+            "plan_exemptions": self.plan_exemptions(),
             "cases": [
                 {
                     "case_id": c.id,
