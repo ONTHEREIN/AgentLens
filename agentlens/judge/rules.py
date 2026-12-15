@@ -364,8 +364,10 @@ def _declared_expect(expect: Expect) -> Expect | None:
 
     `plan_allow_extra` 不是断言（plan 检查只在单轮路径跑），不进这里 ——
     否则会拿默认的 mode 重建出一个和非 contains 冲突的 Expect。
+    `rubric` 归 LLM 轨（整条对话的评分要点），规则轨不产逐轮断言；不排除它
+    会重建出 tools 为空的 Expect，把正常工具调用误判成 `tool_sequence` 失败。
     """
-    declared = expect.model_fields_set - {"turns", "plan_allow_extra"}
+    declared = expect.model_fields_set - {"turns", "plan_allow_extra", "rubric"}
     if not declared:
         return None
     return Expect(**{name: getattr(expect, name) for name in declared})
