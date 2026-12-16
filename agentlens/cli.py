@@ -210,7 +210,18 @@ def cmd_compare(args: argparse.Namespace, console: Console) -> int:
         if found is None:
             console.print(f"[red]找不到运行记录[/red] {spec}")
             return 2
-    return _gate(args, console, base, cur)
+    code = _gate(args, console, base, cur)
+    if args.html or args.out:
+        from .report import load_case_index, write_compare_report
+
+        out = write_compare_report(
+            base, cur, load_case_index(Path(args.cases)),
+            Path(args.out) if args.out else None,
+            max_regressions=args.max_regressions,
+            latency_tolerance=args.latency_tolerance,
+        )
+        console.print(f"[dim]对比报告：{out}[/dim]")
+    return code
 
 
 def cmd_report(args: argparse.Namespace, console: Console) -> int:
@@ -365,6 +376,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("base", help="基线 run_id 或路径")
     p_cmp.add_argument("cur", help="本次 run_id 或路径")
     _gate_args(p_cmp)
+    p_cmp.add_argument("--html", action="store_true", help="导出静态对比报告（默认 <cur>/compare-report.html）")
+    p_cmp.add_argument("--out", default=None, help="对比报告输出路径（传入时自动导出 HTML）")
+    p_cmp.add_argument("--cases", default=str(DEFAULT_CASES), help="用例根目录（取维度、标题、提问）")
     p_cmp.set_defaults(func=cmd_compare)
 
     p_rep = sub.add_parser("report", help="由 traces.jsonl 生成自包含 HTML 报告（断网可开）")
