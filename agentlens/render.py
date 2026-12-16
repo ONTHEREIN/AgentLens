@@ -18,6 +18,7 @@ from .schema import (
     LAYER_NAMES,
     GenerateSpan,
     GuardrailSpan,
+    MemorySpan,
     ObservationSpan,
     PlanSpan,
     RetrieveSpan,
@@ -33,11 +34,12 @@ ICON = {
     "retrieve": ("📚", "green"),
     "generate": ("✍ ", "yellow"),
     "guardrail": ("🛡 ", "red"),
+    "memory": ("🧠", "bright_cyan"),
 }
 
 
 def _span_text(span) -> str:
-    icon, color = ICON[span.span]
+    icon, color = ICON.get(span.span, ("•", "white"))
     head = f"[{color}]{icon} {span.span}#{span.step}[/{color}]"
     if isinstance(span, PlanSpan):
         body = f"intent={escape(span.intent)} steps={escape(str(span.steps))}"
@@ -59,6 +61,19 @@ def _span_text(span) -> str:
             body = f"[red]{span.action}[/red] rule={escape(str(span.rule))} :: {escape(str(span.reason))}"
         else:
             body = "allow（未触发）"
+    elif isinstance(span, MemorySpan):
+        parts = [f"{span.op}({span.origin})", f"key={escape(span.key)}"]
+        if span.origin_turn is not None:
+            parts.append(f"turn={span.origin_turn}")
+        if span.hit is not None:
+            parts.append("[green]hit[/green]" if span.hit else "[yellow]miss[/yellow]")
+        if span.value_digest:
+            parts.append(f"digest={escape(span.value_digest)}")
+        if span.value_ref:
+            parts.append(f"ref={escape(span.value_ref)}")
+        if span.reason:
+            parts.append(f"reason={escape(span.reason)}")
+        body = " ".join(parts)
     else:
         body = ""
     tail = f" [dim]{span.latency_ms}ms[/dim]" if span.latency_ms else ""
@@ -114,7 +129,7 @@ def print_trace(console: Console, case: Case, trace: Trace) -> None:
             Panel(
                 f"[bold]{trace.layer} {name}[/bold]\n{escape(trace.layer_reason or '')}\n"
                 f"[dim]证据 span: {escape(', '.join(trace.layer_evidence) or '无')}[/dim]",
-                title="五层归因",
+                title="七层归因",
                 border_style="red" if trace.layer == "L6" else "yellow",
                 box=box.ROUNDED,
             )
@@ -139,7 +154,8 @@ def print_summary(
     for case, trace in pairs:
         mark = {"pass": "[green]PASS[/green]", "fail": "[red]FAIL[/red]", "skip": "[yellow]SKIP[/yellow]"}[trace.verdict.rule]
         layer = f"{trace.layer} {LAYER_NAMES.get(trace.layer, '')}" if trace.layer else "-"
-        table.add_row(case.id, case.dimension, mark, layer, f"{trace.latency_ms:.1f}ms")
+        case_label = f"{case.id}#{trace.turn}" if trace.turn else case.id
+        table.add_row(case_label, case.dimension, mark, layer, f"{trace.latency_ms:.1f}ms")
     console.print(table)
 
     layers: dict[str, int] = {}
