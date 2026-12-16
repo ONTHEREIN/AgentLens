@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_mt_pressure_001",
+ "samples": [
+  {
+   "file": "lib_mt_pressure_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "e19b53b599222b62",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T02:24:12+08:00",
+   "sample": 1,
+   "sha256": "74af898991d3d26a91f9bd5a2f4c8100cbbea651a6ea75fc6a69f7ced21fd403"
+  }
+ ]
+}

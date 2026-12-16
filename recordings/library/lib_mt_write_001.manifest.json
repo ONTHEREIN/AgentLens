@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_mt_write_001",
+ "samples": [
+  {
+   "file": "lib_mt_write_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "9eff99ff55d9513d",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T02:24:23+08:00",
+   "sample": 1,
+   "sha256": "b10d27e7a600126a4c07efd9f975bd8b85ab6b7e8f230cc0937293d4c734121d"
+  }
+ ]
+}
