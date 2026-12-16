@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from agentlens.audit import _run_dirs, run_detail  # noqa: E402
 from agentlens.cases import load_cases  # noqa: E402
+from agentlens.freeze import DIAGNOSTIC_FILENAME, FROZEN_FILENAME, FrozenError, verify_frozen  # noqa: E402
 from scripts import red_proof  # noqa: E402
 
 DIST = ROOT / "dist"
@@ -258,6 +259,34 @@ def check_public(pkg: Path) -> None:
         sys.exit("提交包里有不该公开的文件：\n" + "\n".join(map(str, bad)))
 
 
+def check_frozen(
+    *,
+    recordings_dir: Path | None = None,
+    cases_dir: Path | None = None,
+    require_frozen: bool = False,
+    diagnostic_path: Path | None = None,
+) -> dict | None:
+    """与冻结回放共用同一 verify_frozen() 函数校验 .frozen 指纹。"""
+    rec_dir = recordings_dir or (ROOT / "recordings" / "library")
+    if not require_frozen and not (rec_dir / FROZEN_FILENAME).is_file():
+        print(f"  ! library: {rec_dir / FROZEN_FILENAME} 不存在（尚未冻结，跳过指纹校验）")
+        return None
+    try:
+        res = verify_frozen(
+            rec_dir,
+            cases_dir=cases_dir,
+            repo_root=ROOT,
+            require_frozen=True,
+            diagnostic_path=diagnostic_path or (ROOT / "results" / DIAGNOSTIC_FILENAME),
+            check_git_untracked=True,
+        )
+    except FrozenError as exc:
+        sys.exit(str(exc))
+    assert res is not None
+    print(f"  frozen       {rec_dir.name} ({res['tree_sha256'][:12]}…)")
+    return res
+
+
 def check_red_proofs() -> list[dict]:
     """红证校验链：名单 → 用例 → run → manifest → 事实 → 白名单 → 体积。"""
     try:
@@ -268,12 +297,13 @@ def check_red_proofs() -> list[dict]:
     return entries
 
 
-def check_only() -> None:
+def check_only(*, require_frozen: bool = False) -> None:
     """只读校验：在临时目录回放各套件（不进 results/、不碰 dist/、不出 zip），再按清单与阈值核对。
 
     打包器正常路径会新建 results/ 运行并覆盖 dist/；这个模式只回答
     「照现在的仓库状态，提交包能过校验吗」，不产出任何提交物。
     """
+    check_frozen(require_frozen=require_frozen)
     expected_all = load_expectations()
     cal = load_calibration()
     with tempfile.TemporaryDirectory(prefix="packcheck-") as tmp:
@@ -328,15 +358,20 @@ def main() -> None:
         "--check", action="store_true",
         help="只读校验：在临时目录回放六个套件，核对预期清单与校准阈值；不写 results/、不碰 dist/、不生成 zip",
     )
+    ap.add_argument(
+        "--require-frozen", action="store_true",
+        help="强制要求 recordings/library/.frozen 存在并通过指纹校验",
+    )
     args = ap.parse_args()
 
     if args.check:
-        check_only()
+        check_only(require_frozen=args.require_frozen)
         return
 
     if subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
         sys.exit("AgentLens 工作区有未提交改动：提交包的源码取自 HEAD，先提交再打包")
 
+    check_frozen(require_frozen=args.require_frozen)
     pkg = DIST / NAME
     shutil.rmtree(pkg, ignore_errors=True)
     pkg.mkdir(parents=True)

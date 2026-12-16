@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cases import Case
+from ..freeze import DIAGNOSTIC_FILENAME, FROZEN_FILENAME, FrozenError, verify_frozen
 from ..schema import (
     GenerateSpan,
     GuardrailSpan,
@@ -76,12 +77,28 @@ class LibraryAdapter(BaseAdapter):
         force_overwrite: bool = False,
         record_repeat: int = 1,
         sample: int | None = None,
+        require_frozen: bool | None = None,
+        cases_dir: Path | str | None = None,
+        diagnostic_path: Path | str | None = None,
     ) -> None:
+        if sample is not None and sample < 1:
+            raise SystemExit(f"非法样本编号 {sample}：--sample 必须 >= 1")
         self.record = os.environ.get("AGENTLENS_RECORD") == "1" if record is None else record
         self.allow_existing = allow_existing
         self.force_overwrite = force_overwrite
         self.record_repeat = max(1, record_repeat)
         self.sample = sample
+        self.require_frozen = (
+            os.environ.get("AGENTLENS_REQUIRE_FROZEN") == "1"
+            if require_frozen is None
+            else require_frozen
+        )
+        self.cases_dir = Path(cases_dir).resolve() if cases_dir else None
+        self.diagnostic_path = (
+            Path(diagnostic_path)
+            if diagnostic_path is not None
+            else ROOT / "results" / DIAGNOSTIC_FILENAME
+        )
         explicit = recordings_dir or os.environ.get("AGENTLENS_RECORDINGS_DIR")
         if self.record:
             # 录制根必须是显式参数：不给模块级默认可写路径，避免测试误写冻结区
@@ -96,6 +113,17 @@ class LibraryAdapter(BaseAdapter):
             )
         else:
             self.recordings = Path(explicit).resolve() if explicit else RECORDINGS
+            if self.require_frozen or (self.recordings / FROZEN_FILENAME).is_file():
+                try:
+                    verify_frozen(
+                        self.recordings,
+                        cases_dir=self.cases_dir,
+                        repo_root=ROOT,
+                        require_frozen=self.require_frozen,
+                        diagnostic_path=self.diagnostic_path,
+                    )
+                except FrozenError as exc:
+                    raise SystemExit(str(exc)) from exc
 
     def _sample_index(self, case_id: str) -> int:
         """下一个空样本号：base = 1，sNN = N；已存在的一律不覆盖。"""
@@ -114,10 +142,10 @@ class LibraryAdapter(BaseAdapter):
             index = self._sample_index(case_id)
             return self.recordings / f"{case_id}.s{index:02d}.json", index
         base = self.recordings / f"{case_id}.json"
-        if not base.exists():
-            return base, 1
-        index = self._sample_index(case_id)
-        return self.recordings / f"{case_id}.s{index:02d}.json", index
+        s01 = self.recordings / f"{case_id}.s01.json"
+        if s01.exists() and not base.exists():
+            return s01, 1
+        return base, 1
 
     def _find_recording(self, case_id: str) -> tuple[Path | None, str | None]:
         """按 manifest 选样本；缺 manifest 时按单份样本，默认取第 1 份。"""
@@ -138,6 +166,13 @@ class LibraryAdapter(BaseAdapter):
             return None, f"没有录制：{path.name}（AGENTLENS_RECORD=1 录一次）" if wanted == 1 else (
                 f"没有第 {wanted} 份样本：{path.name}")
         return path, None
+
+    def _check_writable(self, case_id: str) -> None:
+        path, _ = self._recording_path(case_id)
+        if path.exists() and not self.force_overwrite:
+            raise SystemExit(
+                f"录制文件已存在，拒绝覆盖：{path}（确需覆盖加 --force-overwrite）"
+            )
 
     def _write_recording(self, case_id: str, payload: dict[str, Any]) -> Path:
         path, sample = self._recording_path(case_id)
@@ -166,12 +201,13 @@ class LibraryAdapter(BaseAdapter):
         manifest = self.recordings / f"{case_id}.manifest.json"
         doc = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {
             "case_id": case_id, "samples": []}
-        entry = {
-            "sample": sample, "file": path.name,
-            "input_sha": payload.get("input_sha"), "harness_sha": payload.get("harness_sha"),
-            "recorded_at": payload.get("recorded_at"), "model": payload.get("model"),
-        }
-        samples = [s for s in doc.get("samples") or [] if s.get("sample") != sample] + [entry]
+        samples = [s for s in doc.get("samples") or [] if s.get("sample") != sample]
+        if sample != 1 and not any(s.get("sample") == 1 for s in samples):
+            base = self.recordings / f"{case_id}.json"
+            if base.is_file():
+                base_payload = json.loads(base.read_text(encoding="utf-8"))
+                samples.append(_sample_entry(1, base, base_payload))
+        samples.append(_sample_entry(sample, path, payload))
         doc["samples"] = sorted(samples, key=lambda s: s["sample"])
         manifest.write_text(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
                             encoding="utf-8")
@@ -188,6 +224,7 @@ class LibraryAdapter(BaseAdapter):
         sha = _turns_input_sha(users, today, fixtures)
 
         if self.record:
+            self._check_writable(case.id)
             _load_env_file()
             if "AGENT_LLM_API_KEY" not in os.environ:
                 return _blocked(f"录制需要 AGENT_LLM_API_KEY / AGENT_LLM_MODEL（写在 {ENV_FILE.name}）")
@@ -302,6 +339,7 @@ class LibraryAdapter(BaseAdapter):
             return [_blocked(reason) for _ in users or [None]]
 
         if self.record:
+            self._check_writable(case.id)
             _load_env_file()
             if "AGENT_LLM_API_KEY" not in os.environ:
                 return blocked_turns(f"录制需要 AGENT_LLM_API_KEY / AGENT_LLM_MODEL（写在 {ENV_FILE.name}）")
@@ -431,6 +469,18 @@ class LibraryAdapter(BaseAdapter):
         return outputs
 
 
+def _sample_entry(sample: int, path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "sample": sample,
+        "file": path.name,
+        "input_sha": payload.get("input_sha"),
+        "harness_sha": payload.get("harness_sha"),
+        "recorded_at": payload.get("recorded_at"),
+        "model": payload.get("model"),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
 def _now() -> str:
     """录制时刻：系统时钟、带时区、到秒；不接受文件 mtime 或从输入继承。"""
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -484,8 +534,8 @@ def _validate_record_root(path: Path, *, allow_existing: bool, force_overwrite: 
     """录制根必须显式、位于 recordings/ 下、不写冻结区；覆盖与目录非空各有闸门。"""
     if "recordings" not in path.parts:
         raise SystemExit(f"录制根不合法：{path} 不在 recordings/ 下")
-    frozen = path / ".frozen"
-    if path == RECORDINGS.resolve() and frozen.is_file():
+    frozen = path / FROZEN_FILENAME
+    if frozen.is_file():
         raise SystemExit(f"录制根已冻结：{path}（.frozen 存在）；重录请用另一个 recordings/ 子目录")
     if path == RECORDINGS.resolve() and not frozen.is_file():
         print(f"[WARN] 录制根 {path} 没有 .frozen：它不是冻结基线，不得引作基线证据")

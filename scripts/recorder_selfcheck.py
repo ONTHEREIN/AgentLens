@@ -24,6 +24,7 @@ from agentlens.adapters.library import (  # noqa: E402
 )
 from agentlens.attribute import attribute  # noqa: E402
 from agentlens.cases import Case, Expect, TurnExpect  # noqa: E402
+from agentlens.freeze import FrozenError, verify_frozen, write_frozen_manifest  # noqa: E402
 from agentlens.judge.rules import judge  # noqa: E402
 from agentlens.schema import Trace  # noqa: E402
 
@@ -220,6 +221,114 @@ def check_samples(tmp: Path) -> None:
     print("  9. 多份样本：s01–s03 + manifest；默认样本 1，--sample 2 取第二份")
 
 
+def check_force_overwrite_and_backfill(tmp: Path) -> None:
+    """单文件已存在必须拒绝覆盖，--force-overwrite 写 .record-manifest.jsonl；再 --repeat 回填样本 1。"""
+    rec_dir = tmp / "recordings" / "overwrite"
+    c = case("sc_ow_001", ["问一句"])
+    record(rec_dir, c, stub_chat("初版"))
+
+    os.environ["AGENT_LLM_API_KEY"] = "selfcheck"
+    original = lib.library_agent.openai_chat
+    chat = stub_chat("覆盖版", "样本2")
+    lib.library_agent.openai_chat = lambda: chat
+    try:
+        try:
+            LibraryAdapter(record=True, recordings_dir=rec_dir, allow_existing=True).invoke(c, run_id="selfcheck")
+        except SystemExit as exc:
+            assert "--force-overwrite" in str(exc), exc
+        else:
+            raise AssertionError("已有录制未加 --force-overwrite 却允许覆盖")
+
+        LibraryAdapter(
+            record=True, recordings_dir=rec_dir, allow_existing=True, force_overwrite=True,
+        ).invoke(c, run_id="selfcheck")
+        manifest_log = rec_dir / ".record-manifest.jsonl"
+        assert manifest_log.is_file(), "缺少 .record-manifest.jsonl"
+        entry = json.loads(manifest_log.read_text(encoding="utf-8").splitlines()[-1])
+        assert entry["old_sha256"] != entry["new_sha256"] and entry["file"] == f"{c.id}.json"
+
+        # 旧 base.json 存在但删除 manifest 后再 --repeat 2，样本 1 必须自动回填进 manifest
+        (rec_dir / f"{c.id}.manifest.json").unlink()
+        LibraryAdapter(
+            record=True, recordings_dir=rec_dir, allow_existing=True, record_repeat=2,
+        ).invoke(c, run_id="selfcheck")
+    finally:
+        lib.library_agent.openai_chat = original
+
+    manifest = json.loads((rec_dir / f"{c.id}.manifest.json").read_text(encoding="utf-8"))
+    assert [s["sample"] for s in manifest["samples"]] == [1, 2], manifest
+    assert LibraryAdapter(record=False, recordings_dir=rec_dir, sample=1).invoke(c, run_id="sc").answer == "覆盖版"
+    assert LibraryAdapter(record=False, recordings_dir=rec_dir, sample=2).invoke(c, run_id="sc").answer == "样本2"
+    print(" 10. 覆盖闸门与回填：拒绝静默覆盖 / --force-overwrite 写变更记录 / --repeat 回填样本 1")
+
+
+def check_frozen_shared(tmp: Path) -> None:
+    """§4.1 未跟踪检查 / §4.2 失败诊断 / §6 两棵树 manifest，且冻结回放与打包预检共用同一校验。"""
+    import importlib
+    pack_sub = importlib.import_module("scripts.pack_submission")
+
+    rec_dir = tmp / "recordings" / "frozen_lib"
+    cases_dir = tmp / "cases_lib"
+    cases_dir.mkdir(parents=True)
+    (cases_dir / "sc_frozen_001.yaml").write_text("id: sc_frozen_001\n", encoding="utf-8")
+    c = case("sc_frozen_001", ["冻结测试"])
+    record(rec_dir, c, stub_chat("冻结答案"))
+
+    diag = tmp / "results" / "freeze-check.failed.json"
+    frozen_file = write_frozen_manifest(rec_dir, cases_dir=cases_dir, repo_root=tmp)
+    manifest = json.loads(frozen_file.read_text(encoding="utf-8"))
+    assert set(manifest["trees"]) == {"recordings", "cases"}, manifest["trees"]
+
+    # 共用函数：LibraryAdapter 冻结回放与 pack_submission.check_frozen 都通过
+    out = LibraryAdapter(
+        record=False, recordings_dir=rec_dir, require_frozen=True,
+        cases_dir=cases_dir, diagnostic_path=diag,
+    ).invoke(c, run_id="selfcheck")
+    assert out.status == "ok" and out.answer == "冻结答案"
+    res = pack_sub.check_frozen(recordings_dir=rec_dir, cases_dir=cases_dir, require_frozen=True, diagnostic_path=diag)
+    assert res is not None and res["status"] == "ok"
+    assert not diag.exists(), "校验通过时不应写出失败诊断文件"
+
+    # 冻结目录禁止重录
+    try:
+        LibraryAdapter(record=True, recordings_dir=rec_dir, allow_existing=True)
+    except SystemExit as exc:
+        assert ".frozen" in str(exc), exc
+    else:
+        raise AssertionError("已冻结目录未拒绝录制")
+
+    # §4.1 未跟踪文件检查 + §4.2 冻结失败诊断
+    stray = rec_dir / "untracked.json"
+    stray.write_text("{}", encoding="utf-8")
+    for fn in (
+        lambda: verify_frozen(rec_dir, cases_dir=cases_dir, repo_root=tmp, diagnostic_path=diag),
+        lambda: LibraryAdapter(record=False, recordings_dir=rec_dir, cases_dir=cases_dir, diagnostic_path=diag),
+        lambda: pack_sub.check_frozen(recordings_dir=rec_dir, cases_dir=cases_dir, require_frozen=True, diagnostic_path=diag),
+    ):
+        try:
+            fn()
+        except (FrozenError, SystemExit) as exc:
+            assert "untracked.json" in str(exc), exc
+        else:
+            raise AssertionError("未跟踪文件未拦截")
+        assert diag.is_file(), "§4.2 失败诊断未写出 freeze-check.failed.json"
+        body = json.loads(diag.read_text(encoding="utf-8"))
+        assert body["status"] == "failed" and "untracked.json" in body["untracked"], body
+        diag.unlink()
+    stray.unlink()
+
+    # §6 两棵树：cases 树内容变动也要拦截
+    (cases_dir / "sc_frozen_001.yaml").write_text("id: tampered\n", encoding="utf-8")
+    try:
+        LibraryAdapter(record=False, recordings_dir=rec_dir, cases_dir=cases_dir, diagnostic_path=diag)
+    except SystemExit as exc:
+        assert "cases" in str(exc), exc
+    else:
+        raise AssertionError("cases 树篡改未拦截")
+    assert diag.is_file()
+    print(" 11. 冻结校验：两棵树 manifest / 未跟踪文件 / freeze-check.failed.json / 打包与回放共用")
+
+
 def check_root_guards(tmp: Path) -> None:
     saved = os.environ.pop("AGENTLENS_RECORDINGS_DIR", None)
     try:
@@ -262,7 +371,9 @@ def main() -> int:
         check_root_guards(tmp)
         check_exhausted_is_not_guard(tmp)
         check_samples(tmp)
-    print("recorder selfcheck: OK（六条 + 录制根闸门 + 录制不足边界 + 多份样本）")
+        check_force_overwrite_and_backfill(tmp)
+        check_frozen_shared(tmp)
+    print("recorder selfcheck: OK（六条 + 录制根闸门 + 录制不足边界 + 多份样本 + 覆盖与冻结校验）")
     return 0
 
 
