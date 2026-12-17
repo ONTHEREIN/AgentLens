@@ -101,7 +101,7 @@ def test_adapter_fallback_and_blocked() -> None:
 
         with patch.dict(os.environ, {"AGENTLENS_RECORD": "0"}, clear=False):
             os.environ.pop("ONEGZUS_API_DIR", None)
-            with patch("agentlens.adapters.onegzus.ROOT", fake_root):
+            with patch("agentlens.adapters.onegzus.ROOT", fake_root), patch("pathlib.Path.cwd", return_value=fake_root):
                 adapter = OneGzusAdapter()
                 assert adapter.api_dir == api_dir.resolve()
                 out = adapter.invoke(case, run_id="test-run")

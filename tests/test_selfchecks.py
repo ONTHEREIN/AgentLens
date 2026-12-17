@@ -15,10 +15,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 SELFCHECK_MODULES = (
+    "scripts.compare_report_selftest",
+    "scripts.generate_adversarial_selftest",
     "scripts.library_seeded_guard_selftest",
     "scripts.multiturn_guard_selftest",
     "scripts.multiturn_red_selftest",
     "scripts.multiturn_rubric_selftest",
+    "scripts.onegzus_fallback_selftest",
     "scripts.plan_allow_extra_selfcheck",
     "scripts.plan_step_selftest",
     "scripts.recorder_selfcheck",
