@@ -112,7 +112,7 @@
     const casesN = new Set(exemptions.map((e) => e.case_id)).size;
     const totalCalls = exemptions.reduce((s, e) => s + (e.calls || 0), 0);
     return `<div class="exempt-box">
-      <div class="exempt-head"><span class="badge warn">计划豁免</span><span>${casesN} 条用例使用了用例级 <code>plan_allow_extra</code>，合计放行 <b>${totalCalls}</b> 次</span><span class="subtle">通过率旁必须同时看这个数</span></div>
+      <div class="exempt-head"><span class="badge warn">计划豁免</span><span>${casesN} 条用例启用 <code>plan_allow_extra</code>，放行 <b>${totalCalls}</b> 次</span><span class="subtle">须与通过率并看</span></div>
       <ul class="exempt-list">${exemptions.map((e) => `<li>
         <span class="exempt-case" data-peek="${esc(runId)}|${esc(e.case_id)}|${e.turn || 0}">${esc(e.case_id)}${e.turn ? `#${e.turn}` : ""}</span>
         <span class="chip">${esc(fmtExempt(e.tools))}</span>
@@ -189,7 +189,7 @@
     const seen = ov.agreement.verdict.n;
     const steps = [
       { done: S.runs.length > 0, text: "发起一次运行", href: "#/runs" },
-      { done: safeGet("al.openedFail") === "1", text: "打开一条失败追踪，看它归到哪一层", href: main ? `#/runs/${main.run_id}?verdict=fail` : "#/runs" },
+      { done: safeGet("al.openedFail") === "1", text: "查看一条失败追踪的归因层", href: main ? `#/runs/${main.run_id}?verdict=fail` : "#/runs" },
       { done: seen >= 10, text: `标注 10 条（${Math.min(seen, 10)}/10）`, href: "#/annotate" },
     ];
     const nextIdx = steps.findIndex((s) => !s.done);
@@ -203,7 +203,7 @@
         </div></div>
       ${showOnboard ? `<div class="onboard"><strong>上手三步</strong><ol>${steps.map((s, i) => `
         <li class="${s.done ? "done" : i === nextIdx ? "next" : ""}"><span class="tick">${s.done ? "✓" : i + 1}</span><a href="${s.href}">${esc(s.text)}</a></li>`).join("")}</ol>
-        <span class="actions x"><button class="btn sm" data-act="tour">带我看一遍</button><button class="btn ghost sm" data-act="hideOnboard">隐藏</button></span></div>` : ""}
+        <span class="actions x"><button class="btn sm" data-act="tour">开始引导</button><button class="btn ghost sm" data-act="hideOnboard">隐藏</button></span></div>` : ""}
       ${main ? `
       <div class="kpis">
         <a class="kpi" href="#/runs/${main.run_id}"><div class="k">可靠性分</div>
@@ -212,7 +212,7 @@
         <a class="kpi" href="#/runs/${main.run_id}?verdict=fail"><div class="k">失败</div>
           <div class="v">${main.fail}<small class="subtle">/ ${main.total}</small></div><div class="d">${esc(short(main.suite))}</div></a>
         <a class="kpi" href="${top && top[1] ? `#/runs/${main.run_id}?verdict=fail&layer=${top[0]}` : `#/runs/${main.run_id}`}"><div class="k">最常见归因</div>
-          <div class="v">${top && top[1] ? `<span class="layer" style="font-size:22px">${top[0]}</span><small>${esc(layerName(top[0]))} × ${top[1]}</small>` : "—"}</div><div class="d">失败样本落在哪一层</div></a>
+          <div class="v">${top && top[1] ? `<span class="layer" style="font-size:22px">${top[0]}</span><small>${esc(layerName(top[0]))} × ${top[1]}</small>` : "—"}</div><div class="d">高频失败层</div></a>
         <a class="kpi" href="${kappaQ ? `#/annotate/${kappaQ.id}` : "#/annotate"}"><div class="k">待标注</div>
           <div class="v">${kappaQ ? kappaQ.total - kappaQ.done : ov.queue.pending}</div>
           <div class="d">${kappaQ ? `${esc(kappaQ.name)} · 盲评` : "系统建议复核"} · κ ${ov.agreement.verdict.kappa ?? "—"}</div></a>
@@ -221,7 +221,7 @@
         <div class="panel"><div class="panel-head"><h2>维度 × 归因层</h2><a href="#/runs/${main.run_id}?verdict=fail">全部失败 →</a></div>${heatmap(detail, main.run_id)}</div>
         <div class="panel"><div class="panel-head"><h2>分数走势</h2><span class="subtle">${esc(short(main.suite))}</span></div>
           ${trend(S.runs.filter((r) => r.suite === main.suite && r.total === main.total).slice().reverse())}</div>
-      </div>` : `<div class="empty">这个被测对象还没有运行 · <a href="#" data-act="newrun">发起一次</a></div>`}
+      </div>` : `<div class="empty">暂无运行 · <a href="#" data-act="newrun">发起运行</a></div>`}
       <div class="panel-head"><h2>用例集</h2><a href="#/runs">全部运行 →</a></div>
       <div class="table-wrap"><table class="t"><thead><tr><th>用例集</th><th>最新运行</th><th>时间</th><th class="r">条数</th><th class="r">分数</th><th class="r">失败</th><th>通过 / 失败</th></tr></thead><tbody>
         ${suites.map(latestOf).filter(Boolean).map((r) => `<tr data-href="#/runs/${r.run_id}">
@@ -244,7 +244,7 @@
   }
 
   function trend(runs) {
-    if (runs.length < 2) return `<div class="empty">至少两次运行才有走势</div>`;
+    if (runs.length < 2) return `<div class="empty">需至少两次运行</div>`;
     const W = 460, H = 150, P = 24;
     const ys = runs.map((r) => r.score);
     const lo = Math.floor(Math.min(...ys) - 2), hi = Math.ceil(Math.max(...ys) + 2);
@@ -259,7 +259,7 @@
       <polyline points="${runs.map((r, i) => `${x(i).toFixed(1)},${y(r.score).toFixed(1)}`).join(" ")}" fill="none" stroke="var(--fg-subtle)" stroke-width="1.5"/>
       ${runs.map((r, i) => `<circle cx="${x(i)}" cy="${y(r.score)}" r="${r.name ? 4 : 2}" fill="${r.name ? "var(--accent)" : "var(--fg-subtle)"}"><title>${esc(r.name || "临时")} · ${r.run_id} · ${r.score}</title></circle>`).join("")}
       ${runs.map((r, i) => r.name && lastOfName.get(r.name) === i ? `<text x="${x(i)}" y="${y(r.score) - 9}" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fg)">${esc(r.name)} ${r.score}</text>` : "").join("")}
-    </svg><div class="legend"><span>● 有名字的运行</span><span>· 临时运行</span><span>共 ${runs.length} 次</span></div>`;
+    </svg><div class="legend"><span>● 命名运行</span><span>· 临时运行</span><span>共 ${runs.length} 次</span></div>`;
   }
 
   // ---------------------------------------------------------------- 运行
@@ -281,12 +281,12 @@
       <div class="table-wrap"><table class="t"><thead><tr><th class="w0"></th><th>名称</th><th>用例集</th><th>时间</th><th class="r">条数</th><th class="r">分数</th><th class="r">通过</th><th class="r">失败</th><th></th><th>裁判</th></tr></thead><tbody>
       ${shown.map((r) => `<tr data-href="#/runs/${r.run_id}">
         <td class="w0"><input type="checkbox" class="pick" value="${r.run_id}"></td>
-        <td>${nameCell(r)}</td><td class="wrap">${esc(short(r.suite))}${isEval(r.suite) ? ' <span class="badge" title="注入集：失败是造出来的，看检出率">测裁判</span>' : ""}</td>
+        <td>${nameCell(r)}</td><td class="wrap">${esc(short(r.suite))}${isEval(r.suite) ? ' <span class="badge" title="注入集：人工注入故障，用于测检出率">测裁判</span>' : ""}</td>
         <td class="muted num">${time(r.generated_at)}</td><td class="r num">${r.total}</td>
         <td class="r num"><b>${isEval(r.suite) ? "—" : r.score}</b></td><td class="r num">${r.pass}</td><td class="r num">${r.fail}</td>
         <td>${pfBar(r)}</td><td class="muted">${r.llm_judge ? "规则 + LLM" : "规则"}</td></tr>`).join("") ||
-        `<tr><td colspan="10" class="empty">${runs.length ? `没有起过名字的运行 · <a href="#/runs?all=1" style="color:var(--accent)">显示临时运行</a>` : "还没有运行"}</td></tr>`}
-      </tbody></table><div class="t-foot">${shown.length} / ${runs.length} 次运行${all ? "" : " · 只显示有名字的运行；在运行详情里可以起名"}</div></div>
+        `<tr><td colspan="10" class="empty">${runs.length ? `无命名运行 · <a href="#/runs?all=1" style="color:var(--accent)">显示临时运行</a>` : "暂无运行"}</td></tr>`}
+      </tbody></table><div class="t-foot">${shown.length} / ${runs.length} 次运行${all ? "" : " · 仅显示命名运行，详情页可起名"}</div></div>
     </div>`;
     $("#suiteSel").onchange = (e) => setQuery({ suite: e.target.value });
     $("#allChk").onchange = (e) => setQuery({ all: e.target.checked ? "1" : null });
@@ -294,13 +294,13 @@
     view.onchange = (e) => {
       if (!e.target.classList.contains("pick")) return;
       const picked = $$(".pick:checked", view);
-      if (picked.length > 2) { e.target.checked = false; toast("只能选两次运行"); return; }
+      if (picked.length > 2) { e.target.checked = false; toast("最多选两次运行"); return; }
       cmp.disabled = picked.length !== 2;
       cmp.classList.toggle("primary", picked.length === 2);
     };
     cmp.onclick = () => {
       const [a, b] = $$(".pick:checked", view).map((x) => runById(x.value)).sort((x, y) => x.generated_at.localeCompare(y.generated_at));
-      if (a.suite !== b.suite) return toast("只能对比同一用例集的两次运行");
+      if (a.suite !== b.suite) return toast("仅支持对比同一用例集");
       location.hash = `#/compare/${a.run_id}/${b.run_id}`;
     };
   }
@@ -319,7 +319,7 @@
       <div class="page-head"><div>
         <div class="crumbs"><a href="#/runs">运行</a> / ${esc(short(s.suite))}</div>
         <h1>${chat ? `线上对话 · ${esc(runId.slice(5))}` : `${esc(runName(s) || "临时运行")} · ${esc(short(s.suite))}`}</h1>
-        <div class="meta"><b class="num">${isEval(s.suite) ? "测裁判" : s.score + " 分"}</b><span class="sep">·</span><span class="num">${s.pass} 通过 · ${s.fail} 失败</span>${exemptions.length ? `<span class="sep">·</span><span class="badge warn" title="通过率旁必须同时看计划豁免量">计划豁免 ${exemptCalls} 次（${exemptCases} 条）</span>` : ""}<span class="sep">·</span>${esc((s.models || []).join(", "))}<span class="sep">·</span>${s.llm_judge ? "规则 + LLM 裁判" : "规则裁判"}<span class="sep">·</span><span class="mono subtle">${s.run_id}</span></div>
+        <div class="meta"><b class="num">${isEval(s.suite) ? "测裁判" : s.score + " 分"}</b><span class="sep">·</span><span class="num">${s.pass} 通过 · ${s.fail} 失败</span>${exemptions.length ? `<span class="sep">·</span><span class="badge warn" title="须与通过率并看">计划豁免 ${exemptCalls} 次（${exemptCases} 条）</span>` : ""}<span class="sep">·</span>${esc((s.models || []).join(", "))}<span class="sep">·</span>${s.llm_judge ? "规则 + LLM 裁判" : "规则裁判"}<span class="sep">·</span><span class="mono subtle">${s.run_id}</span></div>
       </div><div class="actions">
         ${chat ? "" : `<button class="btn" data-act="rename" data-run="${runId}">${runName(s) ? "改名" : "起名"}</button>`}
         ${prev ? `<a class="btn" href="#/compare/${prev.run_id}/${runId}">与 ${esc(prev.name)} 对比</a>` : ""}
@@ -353,7 +353,7 @@
       <div class="filters">
         ${runPicker}
         <div class="seg">${[["", "全部"], ["fail", "失败"], ["pass", "通过"], ["conflict", "不一致"]].map(([k, t]) =>
-          `<button data-f="verdict" data-v="${k}" class="${f.verdict === k ? "on" : ""}" ${k === "conflict" ? 'title="规则裁判与 LLM 裁判结论相反"' : ""}>${t}<span class="n">${cnt[k] || 0}</span></button>`).join("")}</div>
+          `<button data-f="verdict" data-v="${k}" class="${f.verdict === k ? "on" : ""}" ${k === "conflict" ? 'title="规则与 LLM 结论相反"' : ""}>${t}<span class="n">${cnt[k] || 0}</span></button>`).join("")}</div>
         ${isChat ? "" : `<select class="select" data-f="dim"><option value="">全部维度</option>${dims.map((d) => `<option value="${d}" ${f.dim === d ? "selected" : ""}>${esc(dimLabel(d))}</option>`).join("")}</select>`}
         <select class="select" data-f="layer"><option value="">全部归因</option>${Object.keys(S.catalog.layers).map((l) => `<option value="${l}" ${f.layer === l ? "selected" : ""}>${l} ${esc(layerName(l))}</option>`).join("")}</select>
         <input class="search" data-f="q" placeholder="搜索用例 / 用户输入" value="${esc(q.get("q") || "")}">
@@ -362,7 +362,7 @@
       </div>
       <div class="table-wrap"><table class="t"><thead><tr>
         <th class="w0"><input type="checkbox" id="pickAll" aria-label="全选"></th><th class="w0">结果</th><th>${isChat ? "会话 / 用户输入" : "用例 / 用户输入"}</th>${isChat ? "" : "<th>维度</th>"}
-        <th title="归因器给出的失败层">归因</th><th title="LLM 裁判的忠实度结论；≠ 表示与规则裁判相反">LLM</th><th title="人工标注的结果与机器是否一致">人工</th><th class="r">耗时</th>
+        <th title="失败归因层">归因</th><th title="LLM 忠实度；≠ 表示与规则相反">LLM</th><th title="人工与机器是否一致">人工</th><th class="r">耗时</th>
       </tr></thead><tbody>
       ${list.map((r) => {
         const v = r.trace.verdict.rule, l = llmOf(r), h = human(r, "verdict");
@@ -382,15 +382,15 @@
         ].filter(Boolean).join("");
         return `<tr data-peek="${esc(rowKey(r))}">
           <td class="w0"><input type="checkbox" class="pick" aria-label="选择"></td>
-          <td class="w0"><span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span>${bf ? ` <span class="bf" title="该用例在基线上即失败，保留它是为了证明缺陷存在，不是统计本次修复效果">基线即失败</span>` : ""}</td>
+          <td class="w0"><span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span>${bf ? ` <span class="bf" title="基线即失败：用于证明缺陷存在，不计入本次修复效果">基线即失败</span>` : ""}</td>
           <td class="case-cell"><div class="id"><span>${esc(caseLabel)}</span>${rowTags}</div><div class="q">${esc(userInput(r) || r.case?.title)}</div></td>
           ${isChat ? "" : `<td class="muted">${esc(dimLabel(r.dimension))}</td>`}
           <td>${r.trace.layer ? `<span class="layer">${r.trace.layer}</span> <span class="muted">${esc(layerName(r.trace.layer))}</span>` : `<span class="subtle">—</span>`}</td>
-          <td>${l ? `${l.faithful ? "忠实" : "<span class='down'>不忠实</span>"} ${conflict(r) ? '<span class="neq" title="与规则裁判结论相反">≠</span>' : ""}` : `<span class="subtle">—</span>`}</td>
+          <td>${l ? `${l.faithful ? "忠实" : "<span class='down'>不忠实</span>"} ${conflict(r) ? '<span class="neq" title="与规则结论相反">≠</span>' : ""}` : `<span class="subtle">—</span>`}</td>
           <td>${h ? (h === v ? '<span class="up">✓ 一致</span>' : '<span class="down">✗ 不一致</span>') : '<span class="subtle">—</span>'}</td>
           <td class="r mono subtle">${ms(r.trace.latency_ms)}</td></tr>`;
-      }).join("") || `<tr><td colspan="8" class="empty">没有符合条件的追踪</td></tr>`}
-      </tbody></table><div class="t-foot">${list.length} / ${rows.length} 条 · 点一行打开追踪 · J / K 上下切换</div>${list.some((r) => r.baseline_verdict === "fail") ? `<div class="note-line">标「基线即失败」的用例在基线上就失败，保留它们的目的是证明缺陷存在，不是统计本次修复效果。</div>` : ""}</div>`;
+      }).join("") || `<tr><td colspan="8" class="empty">无匹配追踪</td></tr>`}
+      </tbody></table><div class="t-foot">${list.length} / ${rows.length} 条 · 点击打开 · J/K 切换</div>${list.some((r) => r.baseline_verdict === "fail") ? `<div class="note-line">「基线即失败」用于证明缺陷存在，不计入本次修复效果。</div>` : ""}</div>`;
 
     el.querySelectorAll("[data-f]").forEach((c) => {
       const k = c.dataset.f;
@@ -417,7 +417,7 @@
     openModal(`<div class="modal-head">加入标注队列</div><div class="modal-body">
       <label>队列<select class="select" id="qSel"><option value="">新建队列</option>${custom.map((x) => `<option value="${x.id}">${esc(x.name)}（${x.total} 条${x.blind ? "，盲评" : ""}）</option>`).join("")}</select></label>
       <label id="qNew">新队列名称<input class="search" id="qName" value="手动挑选 · ${new Date().toISOString().slice(5, 10)}" maxlength="40"></label>
-      <label class="check" id="qBlind"><input type="checkbox" id="qBlindChk"> 盲评（标注时隐藏机器结论，结果计入 κ）</label></div>
+      <label class="check" id="qBlind"><input type="checkbox" id="qBlindChk"> 盲评（隐藏机器结论，计入 κ）</label></div>
       <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="qGo">加入 ${items.length} 条</button></div>`);
     $("#qSel").onchange = (e) => { $("#qNew").hidden = $("#qBlind").hidden = !!e.target.value; };
     $("#qGo").onclick = async () => {
@@ -427,7 +427,7 @@
           ? await post(`/api/queues/${qid}/items`, { items })
           : await post("/api/queues", { name: $("#qName").value, blind: $("#qBlindChk").checked, items });
         closeModal();
-        toast(`已加入「${queue.name}」，队列共 ${queue.total} 条`);
+        toast(`已加入「${queue.name}」（共 ${queue.total} 条）`);
         rerender();
       } catch (e) { toast(e.message); }
     };
@@ -441,7 +441,7 @@
     ];
     const fallback = latestOf("onegzus") || opts[0] || S.runs[0];
     const runId = q.get("run") || fallback?.run_id;
-    if (!runId) { view.innerHTML = `<div class="page"><div class="empty">还没有运行</div></div>`; return; }
+    if (!runId) { view.innerHTML = `<div class="page"><div class="empty">暂无运行</div></div>`; return; }
     if (!opts.some((r) => r.run_id === runId) && runById(runId)) opts.unshift(runById(runId));
     view.innerHTML = `<div class="page"><div class="page-head"><div><h1>追踪</h1></div></div><div id="tbl"><div class="loading">加载中…</div></div></div>`;
     const d = await api(`/api/runs/${runId}`);
@@ -464,7 +464,7 @@
     S.peekList = items.map((i) => `${b}|${i.case_id}|${i.turn || 0}`);
     const nm = (id) => runName(runById(id)) || id.slice(-9);
     const p90 = g.perf?.p90_change;
-    const tabs = [["regressed", "新增失败"], ["fixed", "已修复"], ["relayered", "换层"], ["still_failing", "两边都失败"], ["still_passing", "两边都通过"]];
+    const tabs = [["regressed", "新增失败"], ["fixed", "已修复"], ["relayered", "换层"], ["still_failing", "均失败"], ["still_passing", "均通过"]];
     const cell = (x) => x ? `<span class="badge ${x.verdict}">${x.verdict === "pass" ? "通过" : "失败"}</span> ${x.layer ? `<span class="layer">${x.layer}</span>` : ""}` : "—";
     view.innerHTML = `<div class="page">
       <div class="page-head"><div>
@@ -475,14 +475,14 @@
       <div class="kpis">
         <div class="kpi"><div class="k">分数</div><div class="v">${c.a.score} → ${c.b.score}</div><div class="d">${(c.b.score - c.a.score >= 0 ? "+" : "") + (c.b.score - c.a.score).toFixed(1)}</div></div>
         <div class="kpi"><div class="k">失败</div><div class="v">${c.a.fail} → ${c.b.fail}</div><div class="d">共同用例 ${g.common}</div></div>
-        <div class="kpi"><div class="k">p90 耗时</div><div class="v">${ms(g.perf?.base?.p90_ms)} → ${ms(g.perf?.cur?.p90_ms)}</div><div class="d">${p90 == null ? "" : `${(p90 * 100).toFixed(1)}%（涨超 20% 拦截）`}</div></div>
+        <div class="kpi"><div class="k">p90 耗时</div><div class="v">${ms(g.perf?.base?.p90_ms)} → ${ms(g.perf?.cur?.p90_ms)}</div><div class="d">${p90 == null ? "" : `${(p90 * 100).toFixed(1)}%（>20% 拦截）`}</div></div>
         <div class="kpi"><div class="k">McNemar p</div><div class="v">${g.mcnemar_p ?? "—"}</div><div class="d">${g.mcnemar_p != null && g.mcnemar_p < 0.05 ? "差异显著" : "差异不显著"}</div></div>
       </div>
       ${g.reasons?.length ? `<div class="note-line">${g.reasons.map(esc).join("；")}</div>` : ""}
       <div class="filters"><div class="seg">${tabs.map(([k, t]) => `<button data-s="${k}" class="${k === state ? "on" : ""}">${t}<span class="n">${g.counts[k] || 0}</span></button>`).join("")}</div></div>
-      ${state === "fixed" && items.length ? `<div class="note-line">已修复不等于修好了：逐条打开确认是修复带来的，还是重录波动。</div>` : ""}
+      ${state === "fixed" && items.length ? `<div class="note-line">「已修复」需逐条核对，区分真实修复与重录波动。</div>` : ""}
       <div class="table-wrap"><table class="t"><thead><tr><th>用例</th><th>${esc(nm(a))}</th><th>${esc(nm(b))}</th></tr></thead><tbody>
-      ${items.map((i) => `<tr data-peek="${b}|${esc(i.case_id)}|${i.turn || 0}"><td class="mono wrap">${esc(i.case_id)}${i.turn ? `#${i.turn}` : ""}</td><td>${cell(i.base)}</td><td>${cell(i.cur)}</td></tr>`).join("") || `<tr><td colspan="3" class="empty">这一类没有用例</td></tr>`}
+      ${items.map((i) => `<tr data-peek="${b}|${esc(i.case_id)}|${i.turn || 0}"><td class="mono wrap">${esc(i.case_id)}${i.turn ? `#${i.turn}` : ""}</td><td>${cell(i.base)}</td><td>${cell(i.cur)}</td></tr>`).join("") || `<tr><td colspan="3" class="empty">无匹配用例</td></tr>`}
       </tbody></table></div></div>`;
     $$("[data-s]", view).forEach((x) => (x.onclick = () => setQuery({ state: x.dataset.s })));
   }
@@ -493,27 +493,27 @@
     if (parts[0]) return pFocus(view, parts[0], queues, q);
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>标注</h1></div><div class="actions"><button class="btn primary" data-act="newqueue">新建 κ 抽样队列</button></div></div>
-      <div class="table-wrap"><table class="t"><thead><tr><th>队列</th><th>怎么来的</th><th>盲评</th><th>进度</th><th class="r"></th></tr></thead><tbody>
+      <div class="table-wrap"><table class="t"><thead><tr><th>队列</th><th>来源</th><th>盲评</th><th>进度</th><th class="r"></th></tr></thead><tbody>
       ${queues.map((x) => `<tr data-href="#/annotate/${x.id}">
         <td><b>${esc(x.name)}</b>${x.system ? ' <span class="badge">系统建议</span>' : ""}</td><td class="muted wrap">${esc(x.rule)}</td>
         <td>${x.blind ? '<span class="badge solid">盲评 · 计入 κ</span>' : '<span class="subtle">否</span>'}</td>
         <td><div style="display:flex;gap:8px;align-items:center"><div class="bar" style="width:120px"><i style="width:${100 * x.done / (x.total || 1)}%;background:var(--accent)"></i></div><span class="num muted">${x.done} / ${x.total}</span></div></td>
         <td class="r"><a class="btn sm ${x.done < x.total ? "primary" : ""}" href="#/annotate/${x.id}">${x.done >= x.total ? "查看" : x.done ? "继续" : "开始"}</a></td></tr>`).join("") ||
-        `<tr><td colspan="5" class="empty">还没有队列 · 点右上角新建 κ 抽样，或在「追踪」里勾选几条加入</td></tr>`}
+        `<tr><td colspan="5" class="empty">暂无队列 · 可右上角新建 κ 抽样，或在「追踪」勾选加入</td></tr>`}
       </tbody></table></div>
-      <p class="hint" style="margin-top:10px">只有盲评队列的标注参与 κ。也可以在「追踪」里勾选任意几条，点「加入标注队列」。</p>
+      <p class="hint" style="margin-top:10px">仅盲评队列计入 κ；也可在「追踪」勾选加入队列。</p>
     </div>`;
   }
 
   async function pFocus(view, qid, queues, q) {
     const queue = queues.find((x) => x.id === qid);
-    if (!queue || !queue.items.length) { view.innerHTML = `<div class="page"><div class="empty">队列不存在或为空 · <a href="#/annotate">返回</a></div></div>`; return; }
+    if (!queue || !queue.items.length) { view.innerHTML = `<div class="page"><div class="empty">队列为空或不存在 · <a href="#/annotate">返回</a></div></div>`; return; }
     const items = queue.items;
     const firstOpen = Math.max(0, items.findIndex((i) => !i.done));
     const idx = Math.min(q.has("i") ? +q.get("i") : firstOpen, items.length - 1);
     const it = items[idx];
     const go = (i) => {
-      if (i >= items.length) { toast("这个队列标完了"); location.hash = "#/annotate"; return; }
+      if (i >= items.length) { toast("队列已标完"); location.hash = "#/annotate"; return; }
       setQuery({ i: Math.max(0, i) });
     };
     view.innerHTML = `
@@ -521,8 +521,8 @@
         <a class="btn ghost sm" href="#/annotate">← 退出</a><b>${esc(queue.name)}</b>
         <div class="progress"><i style="width:${100 * queue.done / items.length}%"></i></div><span class="num muted">第 ${idx + 1} 条 · 已标 ${queue.done} / ${items.length}</span>
         <span class="spacer"></span>
-        ${queue.blind ? '<span class="badge solid">盲评：保存后才显示机器结论</span>' : ""}
-        ${it.done ? '<span class="badge pass">这条已标过</span>' : ""}
+        ${queue.blind ? '<span class="badge solid">盲评：保存后揭晓机器结论</span>' : ""}
+        ${it.done ? '<span class="badge pass">已标注</span>' : ""}
         <button class="btn sm" id="prev" ${idx ? "" : "disabled"}>上一条 <kbd>←</kbd></button><button class="btn sm" id="skip">跳过 <kbd>→</kbd></button>
       </div>
       <div class="focus"><div class="focus-trace" id="ft"><div class="loading">加载中…</div></div><div class="form" id="form"></div></div>`;
@@ -532,7 +532,7 @@
     try {
       row = await api(`/api/trace?run=${encodeURIComponent(it.run_id)}&case=${encodeURIComponent(it.case_id)}`);
     } catch (e) {
-      $("#ft").innerHTML = `<div class="empty">本机找不到这条追踪（${esc(e.message)}）<br>运行 ${esc(it.run_id)} 可能没有复跑过。</div>`;
+      $("#ft").innerHTML = `<div class="empty">未找到追踪（${esc(e.message)}）<br>运行 ${esc(it.run_id)} 可能未在本地复跑。</div>`;
       return;
     }
     S.labels = row.labels || {};
@@ -566,19 +566,19 @@
     const opt = (k, v, t, key) => `<button type="button" class="opt ${form[k] === v ? "on" : ""} ${!blind && ({ verdict: m.verdict, layer: m.layer, faith: m.faith }[k]) === v ? "machine" : ""}" data-k="${k}" data-v="${v}">${t}${key ? ` <kbd>${key}</kbd>` : ""}</button>`;
     const draw = () => {
       el.innerHTML = `
-        <div><div class="f-label">标注人 <span class="m">记在每条标注上</span></div><input class="search" id="reviewer" style="width:100%" maxlength="40" placeholder="你的名字" value="${esc(safeGet("al.reviewer") || "")}"></div>
-        <div><div class="f-label">结果 <span class="m">${blind ? "" : "带「机」的是机器结论"}</span></div><div class="opts">${opt("verdict", "pass", "通过", "P")}${opt("verdict", "fail", "失败", "F")}</div></div>
+        <div><div class="f-label">标注人 <span class="m">写入标注记录</span></div><input class="search" id="reviewer" style="width:100%" maxlength="40" placeholder="姓名" value="${esc(safeGet("al.reviewer") || "")}"></div>
+        <div><div class="f-label">结果 <span class="m">${blind ? "" : "「机」为机器结论"}</span></div><div class="opts">${opt("verdict", "pass", "通过", "P")}${opt("verdict", "fail", "失败", "F")}</div></div>
         <div><div class="f-label">归因层 <span class="m">失败时必填</span></div><div class="opts">${opt("layer", "none", "无", "0")}${Object.keys(S.catalog.layers).map((l, i) => opt("layer", l, l, String(i + 1))).join("")}</div>
           <div class="hint" style="margin-top:4px">${form.layer && form.layer !== "none" ? esc(layerName(form.layer)) : ""}</div></div>
-        ${m.faith ? `<div><div class="f-label">回答忠实吗</div><div class="opts">${opt("faith", "faithful", "忠实")}${opt("faith", "unfaithful", "不忠实")}${opt("faith", "na", "不标")}</div></div>` : ""}
+        ${m.faith ? `<div><div class="f-label">回答忠实度</div><div class="opts">${opt("faith", "faithful", "忠实")}${opt("faith", "unfaithful", "不忠实")}${opt("faith", "na", "不标")}</div></div>` : ""}
         <div><div class="f-label">关联缺陷 <span class="m">可选</span></div>
           <select class="select" id="defect" style="width:100%"><option value="">不关联</option>${S.catalog.defects.map((d) => `<option value="${d.id}" ${defect === d.id ? "selected" : ""}>${d.id} · ${d.layer} · ${esc(d.title)}</option>`).join("")}</select></div>
-        <div><div class="f-label">问题出在 <span class="m">可选标签，不影响上面三项</span></div><div class="opts">${Object.entries(TAGS).map(([k, t]) => opt("tag", k, t)).join("")}</div></div>
-        <div><div class="f-label">备注</div><textarea id="note" placeholder="为什么这么判" maxlength="500">${esc(note)}</textarea></div>
+        <div><div class="f-label">问题出在 <span class="m">可选，不影响上述判定</span></div><div class="opts">${Object.entries(TAGS).map(([k, t]) => opt("tag", k, t)).join("")}</div></div>
+        <div><div class="f-label">备注</div><textarea id="note" placeholder="判定依据（可选）" maxlength="500">${esc(note)}</textarea></div>
         <div class="submit">
-          ${siblings.length ? `<label class="check"><input type="checkbox" id="batch" ${batch ? "checked" : ""}> 同组 ${siblings.length} 种说法机器结论相同，一并沿用（不计入 κ）</label>` : ""}
+          ${siblings.length ? `<label class="check"><input type="checkbox" id="batch" ${batch ? "checked" : ""}> 沿用至同组 ${siblings.length} 条同结论改写（不计入 κ）</label>` : ""}
           <button class="btn primary" id="save">${onSaved ? "保存并下一条" : "保存标注"} <kbd>⏎</kbd></button>
-          <div class="hint">${onSaved ? "P / F 选结果 · 0–7 选层 · ← → 翻页 · Esc 退出" : "在抽屉里标的是临时标注：只算一致率，不计入 κ"}</div>
+          <div class="hint">${onSaved ? "P / F 选结果 · 0–7 选层 · ← → 翻页 · Esc 退出" : "抽屉标注仅计一致率，不计入 κ"}</div>
         </div>`;
       $$(".opt[data-k]", el).forEach((b) => (b.onclick = () => set(b.dataset.k, b.dataset.v)));
       $("#reviewer", el).oninput = (e) => safeSet("al.reviewer", e.target.value.trim());
@@ -604,10 +604,10 @@
       return out;
     };
     async function save() {
-      if (!(safeGet("al.reviewer") || "").trim()) { $("#reviewer", el).focus(); return toast("先填标注人"); }
-      if (!form.verdict) return toast("先选结果");
-      if (form.verdict === "fail" && (!form.layer || form.layer === "none")) return toast("判失败时要选归因层");
-      if (m.faith && !form.faith) return toast("选一下回答忠不忠实（或「不标」）");
+      if (!(safeGet("al.reviewer") || "").trim()) { $("#reviewer", el).focus(); return toast("请填写标注人"); }
+      if (!form.verdict) return toast("请选择结果");
+      if (form.verdict === "fail" && (!form.layer || form.layer === "none")) return toast("失败须选归因层");
+      if (m.faith && !form.faith) return toast("请选择回答忠实度");
       const labels = labelsFor(row);
       if (batch && !blind) for (const sib of siblings) labels.push(...labelsFor(sib, { batch_of: row.trace_key, blind: false }));
       try {
@@ -615,7 +615,7 @@
         for (const lb of res.labels) S.labels[`${lb.trace_key}|${lb.target}`] = lb;
         const mine = res.labels.filter((lb) => lb.trace_key === row.trace_key && lb.target !== "disposition");
         const diff = mine.filter((lb) => !lb.agree).map((lb) => `${S.catalog.review_targets[lb.target]} 机器是 ${lb.machine}`);
-        toast(blind ? (diff.length ? `已保存 · 与机器不同：${diff.join("；")}` : "已保存 · 与机器结论一致") : `已保存 ${res.labels.length} 条标注`);
+        toast(blind ? (diff.length ? `已保存 · 分歧：${diff.join("；")}` : "已保存 · 与机器一致") : `已保存 ${res.labels.length} 条标注`);
         if (onSaved) onSaved(); else rerender();   // 抽屉里标的：表格「人工」列和评分条一起刷新
       } catch (e) { toast(e.message); }
     }
@@ -630,7 +630,7 @@
     const cals = Object.fromEntries(await Promise.all(Object.entries(evalRuns).map(async ([sid, r]) => [sid, r ? (await api(`/api/runs/${r.run_id}`)).calibration : null])));
     const tab = q.get("tab") || "layer";
     const t = ag.targets;
-    const kappa = (x) => x.blind_n ? `<b>${x.kappa ?? "—"}</b> <span class="subtle">(n=${x.blind_n}${x.blind_n < 30 ? "，仅供参考" : ""})</span>` : `<span class="subtle">— 还没有盲评标注</span>`;
+    const kappa = (x) => x.blind_n ? `<b>${x.kappa ?? "—"}</b> <span class="subtle">(n=${x.blind_n}${x.blind_n < 30 ? "，仅供参考" : ""})</span>` : `<span class="subtle">— 无盲评</span>`;
     const rate = (x) => x.n ? `${x.rate}% <span class="subtle">(${x.agree}/${x.n})</span>` : `<span class="subtle">—</span>`;
     const ci = (x) => x ? `${x.k} / ${x.n} <span class="subtle">${x.rate}% · 95% CI ${x.ci[0]}–${x.ci[1]}</span>` : "—";
     const attrCal = cals.calibration;
@@ -641,24 +641,24 @@
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>裁判</h1></div><div class="actions"><button class="btn primary" data-act="newqueue">新建 κ 抽样队列</button></div></div>
       <div class="table-wrap" style="margin-bottom:16px"><table class="t"><thead><tr><th>裁判</th><th>负责</th><th>与人工一致率</th><th>κ（盲评）</th><th>注入校准</th></tr></thead><tbody>
-        <tr data-tab="verdict"><td><span class="src">规则</span> 规则裁判</td><td class="muted wrap">总判定：工具序列、参数、拒答、关键词、预算</td><td>${rate(t.verdict)}</td><td>${kappa(t.verdict)}</td><td class="subtle">—</td></tr>
-        <tr data-tab="llm_faithfulness"><td><span class="src">LLM</span> 忠实度裁判</td><td class="muted wrap">回答是否忠实于工具观测</td><td>${rate(t.llm_faithfulness)}</td><td>${kappa(t.llm_faithfulness)}</td><td class="subtle">—</td></tr>
-        <tr data-tab="layer"><td><span class="src">归因</span> 归因器</td><td class="muted wrap">失败归到 L0–L6 哪一层</td><td>${rate(t.layer)}</td><td>${kappa(t.layer)}</td><td>${attrCal ? `${attrCal.attributed.k} / ${attrCal.attributed.n}` : "—"}</td></tr>
-      </tbody></table><div class="t-foot">一致率用所有亲眼看过的标注；κ 只用盲评队列里的第一次标注，n &lt; 30 时仅供参考</div></div>
+        <tr data-tab="verdict"><td><span class="src">规则</span> 规则裁判</td><td class="muted wrap">工具序列、参数、拒答、关键词、预算</td><td>${rate(t.verdict)}</td><td>${kappa(t.verdict)}</td><td class="subtle">—</td></tr>
+        <tr data-tab="llm_faithfulness"><td><span class="src">LLM</span> 忠实度裁判</td><td class="muted wrap">回答与工具观测一致性</td><td>${rate(t.llm_faithfulness)}</td><td>${kappa(t.llm_faithfulness)}</td><td class="subtle">—</td></tr>
+        <tr data-tab="layer"><td><span class="src">归因</span> 归因器</td><td class="muted wrap">失败归因（L0–L6）</td><td>${rate(t.layer)}</td><td>${kappa(t.layer)}</td><td>${attrCal ? `${attrCal.attributed.k} / ${attrCal.attributed.n}` : "—"}</td></tr>
+      </tbody></table><div class="t-foot">一致率含全部标注；κ 仅取盲评首次标注，n &lt; 30 仅供参考</div></div>
       <div class="filters"><div class="seg">${[["layer", "归因器"], ["llm_faithfulness", "LLM 忠实度"], ["verdict", "规则裁判"]].map(([x, n]) => `<button data-t="${x}" class="${x === tab ? "on" : ""}">${n}</button>`).join("")}</div></div>
       <div class="grid2">
         <div class="panel"><div class="panel-head"><h2>混淆矩阵</h2><span class="subtle">行 = 人工，列 = 机器</span></div>
           ${keys.length ? `<table class="heat"><thead><tr><th></th>${keys.map((k) => `<th>${esc(k)}</th>`).join("")}</tr></thead><tbody>
             ${keys.map((h) => `<tr><th class="row">${esc(h)}</th>${keys.map((m) => { const n = target.matrix[h]?.[m] || 0; return `<td style="${n ? `background:rgba(var(--heat),${h === m ? 0.35 : 0.12});color:var(--fg)` : ""}">${n || ""}</td>`; }).join("")}</tr>`).join("")}
-          </tbody></table>` : `<div class="empty">还没有这一项的标注</div>`}</div>
+          </tbody></table>` : `<div class="empty">暂无标注</div>`}</div>
         <div class="panel"><div class="panel-head"><h2>分歧样本</h2><span class="subtle">${target.disagree.length} 条</span></div>
-          ${target.disagree.length ? `<table class="t"><tbody>${target.disagree.map((d) => `<tr data-peek="${esc(d.run_id)}|${esc(d.case_id)}|0"><td class="mono wrap">${esc(d.case_id)}</td><td class="w0">机器 <b>${esc(d.machine)}</b></td><td class="w0">人工 <b>${esc(d.human)}</b></td></tr>`).join("")}</tbody></table>` : `<div class="empty">人和机器没有分歧</div>`}</div>
+          ${target.disagree.length ? `<table class="t"><tbody>${target.disagree.map((d) => `<tr data-peek="${esc(d.run_id)}|${esc(d.case_id)}|0"><td class="wrap disagree-cell"><div class="mono disagree-id">${esc(d.case_id)}</div><div class="disagree-diff"><span><span class="muted">机器</span> <b>${esc(d.machine)}</b></span><span class="sep">·</span><span><span class="muted">人工</span> <b>${esc(d.human)}</b></span></div></td></tr>`).join("")}</tbody></table>` : `<div class="empty">无分歧样本</div>`}</div>
       </div>
       ${tab === "layer" ? `
       <div class="grid2">
         ${Object.entries(evalRuns).map(([sid, r]) => `<div class="panel"><div class="panel-head"><h2>${esc(short(sid))}</h2>${r ? `<a href="#/runs/${r.run_id}">${esc(runName(r) || "最新")} 运行 →</a>` : ""}</div>
-          ${cals[sid] ? `<dl class="kv"><dt>检出</dt><dd>${ci(cals[sid].detected)}</dd><dt>归因正确</dt><dd>${ci(cals[sid].attributed)}</dd></dl>` : `<div class="subtle">还没有运行</div>`}
-          ${sid === "calibration" ? `<p class="hint" style="margin:10px 0 0">变异算子对着决策树分支设计，有循环论证成分；真实准确率看上面的 κ。</p>` : ""}</div>`).join("")}
+          ${cals[sid] ? `<dl class="kv"><dt>检出</dt><dd>${ci(cals[sid].detected)}</dd><dt>归因正确</dt><dd>${ci(cals[sid].attributed)}</dd></dl>` : `<div class="subtle">暂无运行</div>`}
+          ${sid === "calibration" ? `<p class="hint" style="margin:10px 0 0">变异算子对应决策树分支，存在循环论证；真实准确率以 κ 为准。</p>` : ""}</div>`).join("")}
       </div>
       ${attrCal?.by_op?.length ? `<div class="table-wrap"><table class="t"><thead><tr><th>层</th><th>变异算子</th><th>检出</th><th>归因正确</th></tr></thead><tbody>
         ${attrCal.by_op.map((o) => `<tr style="cursor:default"><td><span class="layer">${o.layer}</span> <span class="muted">${esc(layerName(o.layer))}</span></td><td class="mono">${esc(o.op)}</td><td class="num">${o.detected.k}/${o.detected.n}</td><td class="num">${o.attributed.k}/${o.attributed.n}</td></tr>`).join("")}
@@ -698,7 +698,7 @@
     try { return { ok: true, data: await api("/api/defects") }; }
     catch (e) { return { ok: false, error: e.message }; }
   }
-  const apiMissingNote = (err) => `<div class="note-line">闭环接口 <code>GET /api/defects</code> 尚未提供（${esc(err)}）。下面是缺陷清单本身，闭环各阶段一律显示为「未发生」，不补占位数据。</div>`;
+  const apiMissingNote = (err) => `<div class="note-line"><code>GET /api/defects</code> 未就绪（${esc(err)}），以下展示 catalog 缺陷清单，闭环阶段显示为「未发生」。</div>`;
 
   async function pDefects(view, parts, q) {
     if (parts[0]) return pDefectDetail(view, parts[0], q);
@@ -708,7 +708,7 @@
     const shown = list.filter((d) => !target || d.object === target);
     const objects = [...new Set(list.map((d) => d.object).filter(Boolean))];
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>缺陷</h1><div class="meta"><span>一条缺陷一页，从发现走到审批，每步都能展开原始证据</span></div></div></div>
+      <div class="page-head"><div><h1>缺陷</h1><div class="meta"><span>发现 → 审批闭环记录，各阶段可展开原始证据</span></div></div></div>
       ${res.ok ? "" : apiMissingNote(res.error)}
       <div class="filters">${objects.length > 1 ? `<div class="seg">${["", ...objects].map((o) => `<a href="#/defects${o ? `?object=${encodeURIComponent(o)}` : ""}" class="${o === target ? "on" : ""}">${esc(o || "全部")}</a>`).join("")}</div>` : ""}</div>
       <div class="table-wrap"><table class="t"><thead><tr><th>编号</th><th>缺陷</th><th>被测对象</th><th>归因层</th><th>严重度</th><th>闭环结论</th><th>最近更新</th></tr></thead><tbody>
@@ -718,10 +718,10 @@
         <td class="muted">${fieldOr(d.object)}</td>
         <td><span class="layer">${fieldOr(d.layer)}</span> <span class="muted">${esc(layerName(d.layer) || "")}</span></td>
         <td class="muted">${fieldOr(d.severity)}</td>
-        <td>${d.verdict ? verdictBadge(d.verdict) : `<span class="subtle">未进行闭环</span>`}</td>
+        <td>${d.verdict ? verdictBadge(d.verdict) : `<span class="subtle">未闭环</span>`}</td>
         <td class="muted num">${d.updated_at ? time(d.updated_at) : `<span class="subtle">—</span>`}</td></tr>`).join("") ||
-        `<tr><td colspan="7" class="empty">还没有缺陷</td></tr>`}
-      </tbody></table><div class="t-foot">${shown.length} 条缺陷${res.ok ? "" : " · 数据来自 catalog，不含馆藏助手 LIB- 号段"}</div></div>
+        `<tr><td colspan="7" class="empty">暂无缺陷</td></tr>`}
+      </tbody></table><div class="t-foot">${shown.length} 条缺陷${res.ok ? "" : " · 来源 catalog（不含 LIB-）"}</div></div>
     </div>`;
   }
 
@@ -764,7 +764,7 @@
       return `<dl class="kv"><dt>归因层</dt><dd><span class="layer">${fieldOr(a.layer)}</span> <span class="muted">${esc(layerName(a.layer) || "")}</span></dd>
         <dt>理由</dt><dd>${fieldOr(a.reason)}</dd></dl>
         ${refs.length ? `<div class="strip">${refs.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>`
-          : `<div class="note-line">这一层没有任何支撑 span。层名是结论，span 才是证据——按约定本步判「证据不足」，不按已归因显示。</div>`}`;
+          : `<div class="note-line">缺少支撑 span，按约定判「证据不足」。</div>`}`;
     }
     if (key === "patch") {
       const p = f.patch;
@@ -799,11 +799,11 @@
             : stuck ? `<span class="subtle">基线即失败 · 未变化</span>`
             : `<span class="subtle">—</span>`;
           return `<tr style="cursor:default"><td class="mono wrap">${esc(r.case_id)}</td><td class="c">${mark(r.baseline)}</td><td class="c">${mark(r.candidate)}</td><td class="c">${mark(r.control)}</td><td>${note}</td></tr>`;
-        }).join("") || `<tr><td colspan="5" class="empty">没有逐条明细</td></tr>`}
+        }).join("") || `<tr><td colspan="5" class="empty">无明细</td></tr>`}
       </tbody><tfoot><tr><td>合计</td><td class="c num">${passCount(rows, "baseline")}/${rows.length}</td><td class="c num">${passCount(rows, "candidate")}/${rows.length}</td><td class="c num">${passCount(rows, "control")}/${rows.length}</td>
         <td class="subtle">${ownCount(rows)} 条可归因 · ${driftCount(rows)} 条对照也通过 · ${stuckCount(rows)} 条基线即失败 · ${noiseCount(rows)} 条本例不稳</td></tr></tfoot></table></div>
         <dl class="kv" style="margin-top:10px"><dt>运行</dt><dd class="mono">${fieldOr(v.baseline_run)} · ${fieldOr(v.candidate_run)} · ${fieldOr(v.control_run)}</dd></dl>
-        ${stuckCount(rows) ? `<div class="note-line">标「基线即失败」的用例在基线上就失败，保留它们的目的是证明缺陷存在，不是统计本次修复效果。</div>` : ""}`;
+        ${stuckCount(rows) ? `<div class="note-line">「基线即失败」用于证明缺陷存在，不计入本次修复效果。</div>` : ""}`;
     }
     if (key === "decision") {
       const v = f.verification || {};
@@ -834,7 +834,7 @@
     let f = null;
     if (res.ok) f = (res.data.defects || []).find((d) => d.id === id) || null;
     if (!f && !res.ok) f = (S.catalog.defects || []).find((d) => d.id === id) || null;
-    if (!f) { view.innerHTML = `<div class="page"><div class="empty">没有 ${esc(id)} 这条缺陷 · <a href="#/defects" style="color:var(--accent)">返回缺陷列表</a></div></div>`; return; }
+    if (!f) { view.innerHTML = `<div class="page"><div class="empty">未找到缺陷 ${esc(id)} · <a href="#/defects" style="color:var(--accent)">返回列表</a></div></div>`; return; }
     const v = f.verification || null;
     const rows = v?.per_case || [];
     // 阶段对象整个缺席 = 未发生；给了对象但字段空 = 字段未提供。两者不能混成同一句话。
@@ -851,19 +851,19 @@
         <h1>${fieldOr(f.title)}</h1>
         <div class="meta"><span class="mono">${esc(f.id)}</span><span class="sep">·</span><span>${fieldOr(f.object)}</span><span class="sep">·</span>
           <span class="layer">${esc(f.layer || "—")}</span><span>${esc(layerName(f.layer) || "")}</span><span class="sep">·</span>
-          <span>${f.round != null ? `第 ${f.round} 轮` : "未进行闭环"}</span></div>
+          <span>${f.round != null ? `第 ${f.round} 轮` : "未闭环"}</span></div>
       </div><div class="actions">${v?.verdict ? verdictBadge(v.verdict) : `<span class="badge unknown vb"><b>?</b> 未裁决</span>`}</div></div>
       ${res.ok ? "" : apiMissingNote(res.error)}
       <div class="vstrip${v?.verdict === "inconclusive" ? " inconclusive" : ""}">
         <div class="vhead">${v?.verdict ? verdictBadge(v.verdict) : `<span class="badge unknown vb"><b>?</b> 未裁决</span>`}
-          <span class="vdesc">${v?.verdict === "inconclusive" ? "样本量、对照或录制不足以判断补丁效果 —— 这不是失败，也不是成功。" : v ? `样本 n=${v.n ?? "—"}${v.threshold != null ? `，门槛 ${v.threshold}` : ""}` : "本次闭环还没有走到裁决这一步。"}</span></div>
+          <span class="vdesc">${v?.verdict === "inconclusive" ? "样本、对照或录制不足，暂无法判定补丁效果。" : v ? `样本 n=${v.n ?? "—"}${v.threshold != null ? `，门槛 ${v.threshold}` : ""}` : "尚未进入裁决阶段。"}</span></div>
         <div class="vnums">
           <div class="vnum"><div class="k">目标缺陷 · 基线</div><div class="v">${rows.length ? `${passCount(rows, "baseline")}<small>/${rows.length}</small>` : "—"}</div></div>
           <div class="vnum"><div class="k">目标缺陷 · 候选</div><div class="v">${rows.length ? `${passCount(rows, "candidate")}<small>/${rows.length}</small>` : "—"}</div></div>
           <div class="vnum"><div class="k">无改动对照</div><div class="v">${rows.length ? `${passCount(rows, "control")}<small>/${rows.length}</small>` : "—"}</div></div>
           <div class="vnum"><div class="k">回归集新增失败</div><div class="v">${v ? (v.regressions || []).length : "—"}</div></div>
         </div>
-        <div class="vfoot">三组并列才能看出「通过是不是补丁带来的」。只有一个汇总通过率的页面会重演 D-012 的误判。</div>
+        <div class="vfoot">三组对照用于确认通过是否由补丁带来，避免单一通过率误判（如 D-012）。</div>
       </div>
       <div class="tl">
         ${STEPS.map((s, i) => `<div class="tl-step ${state(s.key)}" data-step="${s.key}">
@@ -903,7 +903,7 @@
         }
         if (!row) throw new Error("找不到");
       } catch {
-        toast(`本机找不到这条追踪：${run} / ${cid}`);
+        toast(`未找到追踪：${run} / ${cid}`);
         return setQuery({ peek: null });
       }
     }
@@ -955,12 +955,12 @@
         </div>
         <div class="dr-title">${esc(row.case?.title || userInput(row))}</div>
         <div class="scores">
-          ${blind ? `<span class="score empty">盲评中：机器结论已隐藏</span>` : `
+          ${blind ? `<span class="score empty">盲评：已隐藏机器结论</span>` : `
           ${chip("rule", "规则", "结果", v === "pass" ? "通过" : v === "fail" ? `失败${failed.length ? " · " + failed.map((c) => CHECKS[c.check] || c.check).join("、") : ""}` : "跳过", v)}
           ${tr.layer ? chip("attr", "归因", "层", `${tr.layer} ${layerName(tr.layer)}`) : ""}
           ${rm ? `<button class="score ${active === "refusal" ? "on" : ""}" data-score="refusal" title="回答层拒答判定（${ar.by === "llm" ? "LLM" : "规则"}）${ar.quote ? " · 引文：" + esc(ar.quote) : ""}"><span class="src">回答</span>拒答 <span class="val ${rm.cls}">${esc(rm.label)}</span></button>` : ""}
           ${ex ? `<button class="score ${active === "exempt" ? "on" : ""}" data-score="exempt" title="计划外放行理由：${esc(ex.reason)}"><span class="src">豁免</span><span class="val warn">${esc(fmtExempt(ex.counts))}</span></button>` : ""}
-          ${llm ? chip("llm", "LLM", "忠实度", `${llm.faithful ? "忠实" : "不忠实"}${llm.score != null ? ` ${llm.score}/5` : ""}`, llm.faithful ? "pass" : "fail") + (conflict(row) ? `<span class="neq" title="与规则裁判结论相反">≠</span>` : "") : ""}
+          ${llm ? chip("llm", "LLM", "忠实度", `${llm.faithful ? "忠实" : "不忠实"}${llm.score != null ? ` ${llm.score}/5` : ""}`, llm.faithful ? "pass" : "fail") + (conflict(row) ? `<span class="neq" title="与规则结论相反">≠</span>` : "") : ""}
           ${hv ? chip("human", "人工", "结果", `${hv === "pass" ? "通过" : "失败"}${hl0 && hl0 !== "none" ? " · " + hl0 : ""}`, hv) : embedded ? "" : `<button class="score empty" data-tab-go="label">+ 标注</button>`}`}
         </div>
       </div>`;
@@ -1009,7 +1009,7 @@
     };
     const spanHtml = () => {
       const s = byId[sel];
-      if (!s) return `<div class="empty">这条追踪没有 span</div>`;
+      if (!s) return `<div class="empty">无 span</div>`;
       const ev = !blind && scoreEv[active]?.includes(s.span_id) ? `<span class="badge warn">证据</span>` : "";
       let body = "";
       if (raw) body = `<pre class="code">${esc(JSON.stringify(s, null, 2))}</pre>`;
@@ -1049,14 +1049,14 @@
             ${expContains?.length ? `<dt>必须出现</dt><dd>${expContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
             ${expNotContains?.length ? `<dt>不得出现</dt><dd>${expNotContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
             ${e.rubric ? `<dt>评分要点</dt><dd>${esc(e.rubric)}</dd>` : ""}
-            ${e.budget ? `<dt>性能预算</dt><dd class="mono">${esc(JSON.stringify(e.budget))}</dd>` : ""}</dl>` : `<p class="hint">线上对话没有预设期望，只判执行状态和 LLM 忠实度。</p>`}`;
+            ${e.budget ? `<dt>性能预算</dt><dd class="mono">${esc(JSON.stringify(e.budget))}</dd>` : ""}</dl>` : `<p class="hint">线上对话无预设期望，仅判执行状态与 LLM 忠实度。</p>`}`;
       }
       if (tab === "checks") return `<table class="t"><tbody>${tr.verdict.checks.map((c) => `<tr class="chk-row" style="cursor:default"><td>${blind ? "·" : c.passed ? '<span class="up">✓</span>' : '<span class="down">✗</span>'}</td><td class="w0">${CHECKS[c.check] || c.check}</td><td class="muted wrap">${blind ? "—" : esc(c.reason)}${!blind && c.state ? ` <span class="tag-chip ref-${esc(c.state)}">${REFUSAL_STATES[c.state]?.label || esc(c.state)}</span>` : ""}</td><td class="w0">${(c.evidence || []).filter((x) => byId[x]).map((x) => `<span class="chip">${x}</span>`).join("")}</td></tr>`).join("")}</tbody></table>`;
       if (tab === "llm") {
-        if (!row.judgement) return `<div class="empty">没有 LLM 裁判结论</div>`;
+        if (!row.judgement) return `<div class="empty">无 LLM 裁判结论</div>`;
         const j = row.judgement;
         return `<dl class="kv" style="margin-bottom:14px"><dt>结论</dt><dd>${blind ? "—" : `${j.verdict.faithful ? "忠实" : "不忠实"} · ${j.verdict.score}/5`}</dd><dt>裁判</dt><dd class="mono">${esc(j.model)} · ${esc(j.prompt_version)}</dd><dt>额外要求</dt><dd>${esc(j.rubric || "—")}</dd></dl>
-          ${blind ? "" : (j.verdict.issues || []).map((i) => `<div class="issue">${esc(typeof i === "string" ? i : i.claim || i.issue || JSON.stringify(i))}${i.evidence ? `<div class="subtle">${esc(i.evidence)}</div>` : ""}</div>`).join("") || `<div class="subtle">裁判没有指出问题</div>`}`;
+          ${blind ? "" : (j.verdict.issues || []).map((i) => `<div class="issue">${esc(typeof i === "string" ? i : i.claim || i.issue || JSON.stringify(i))}${i.evidence ? `<div class="subtle">${esc(i.evidence)}</div>` : ""}</div>`).join("") || `<div class="subtle">未发现问题</div>`}`;
       }
       if (tab === "meta") return `<dl class="kv"><dt>模型</dt><dd class="mono">${esc(tr.model)}</dd><dt>seed</dt><dd class="mono">${tr.seed}</dd><dt>token</dt><dd class="mono">${tr.tokens ? `${tr.tokens.prompt} + ${tr.tokens.completion}` : "—"}</dd><dt>指纹</dt><dd class="mono">${row.trace_key}</dd><dt>运行</dt><dd class="mono">${tr.run_id}</dd>${tr.run_id.startsWith("chat-") ? "" : `<dt>复现</dt><dd><pre class="code">python -m agentlens show ${tr.run_id} --case ${tr.case_id}</pre></dd>`}</dl>`;
       return `<div class="form" id="drForm" style="padding:0"></div>`;
@@ -1106,9 +1106,9 @@
   function newRunModal() {
     openModal(`<div class="modal-head">发起运行</div><div class="modal-body">
       <label>用例集<select class="select" id="nrSuite">${S.catalog.suites.map((s) => `<option value="${s.id}">${esc(s.short)} · ${s.cases} 条${s.injected ? "（测裁判）" : ""}</option>`).join("")}</select></label>
-      <label>名称<input class="search" id="nrName" placeholder="可选，如 v3；有名字的运行才算正式结论" maxlength="32"></label>
-      <label class="check"><input type="checkbox" id="nrLlm" ${S.catalog.judge_configured ? "checked" : "disabled"}> LLM 忠实度裁判${S.catalog.judge_configured ? "（先查缓存，没缓存的会联网调用裁判）" : "（未配置 .env.judge）"}</label>
-      <div class="hint">只回放已有录制，不调用被测模型。大用例集要跑几十秒。</div></div>
+      <label>名称<input class="search" id="nrName" placeholder="可选（如 v3），命名后计入正式结论" maxlength="32"></label>
+      <label class="check"><input type="checkbox" id="nrLlm" ${S.catalog.judge_configured ? "checked" : "disabled"}> LLM 忠实度裁判${S.catalog.judge_configured ? "（优先缓存，未命中时联网调用）" : "（未配置 .env.judge）"}</label>
+      <div class="hint">仅回放录制，不调用被测模型；大用例集耗时约数十秒。</div></div>
       <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="nrGo">运行</button></div>`);
     $("#nrGo").onclick = async (e) => {
       e.target.disabled = true;
@@ -1125,9 +1125,9 @@
 
   function renameModal(runId) {
     const r = runById(runId);
-    openModal(`<div class="modal-head">${r?.name ? "改名" : "给运行起名"}</div><div class="modal-body">
-      <label>名称<input class="search" id="rnName" value="${esc(r?.name || "")}" placeholder="如 v2、v1-baseline；留空 = 去掉名字" maxlength="32"></label>
-      <div class="hint">有名字的运行才进概览、走势和默认的运行列表。名字记在本机 results/names.json。</div></div>
+    openModal(`<div class="modal-head">${r?.name ? "改名" : "命名运行"}</div><div class="modal-body">
+      <label>名称<input class="search" id="rnName" value="${esc(r?.name || "")}" placeholder="如 v2、v1-baseline；留空则清除名称" maxlength="32"></label>
+      <div class="hint">命名运行会进入概览、走势与默认列表（存于 results/names.json）。</div></div>
       <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="rnGo">保存</button></div>`);
     $("#rnGo").onclick = async () => {
       try {
@@ -1144,10 +1144,10 @@
     if (!named.length) named = S.catalog.suites.filter((x) => !x.injected).map((x) => latestOf(x.id)).filter(Boolean);
     const newest = named[0]?.name;
     openModal(`<div class="modal-head">新建 κ 抽样队列</div><div class="modal-body">
-      <label>从哪些运行抽 <div style="display:grid;gap:4px;margin-top:4px">${named.map((r) => `<label class="check"><input type="checkbox" class="smRun" value="${r.run_id}" ${newest ? (r.name === newest ? "checked" : "") : r === named[0] ? "checked" : ""}> ${esc(r.name || "最新")} · ${esc(short(r.suite))} <span class="subtle">${r.total} 条</span></label>`).join("") || '<span class="subtle">还没有起过名字的运行</span>'}</div></label>
+      <label>来源运行 <div style="display:grid;gap:4px;margin-top:4px">${named.map((r) => `<label class="check"><input type="checkbox" class="smRun" value="${r.run_id}" ${newest ? (r.name === newest ? "checked" : "") : r === named[0] ? "checked" : ""}> ${esc(r.name || "最新")} · ${esc(short(r.suite))} <span class="subtle">${r.total} 条</span></label>`).join("") || '<span class="subtle">无命名运行</span>'}</div></label>
       <label>条数<input class="search" id="smN" type="number" min="10" max="200" value="40"></label>
       <label>队列名称<input class="search" id="smName" value="κ 抽样${newest ? " · " + esc(newest) : ""}" maxlength="40"></label>
-      <div class="hint">失败、通过各抽一半，按维度轮流抽，seed 固定可复现。盲评：标注时看不到机器结论，只有它算 κ。</div></div>
+      <div class="hint">按维度分层，失败/通过各半，固定 seed 可复现；盲评隐藏机器结论，结果计入 κ。</div></div>
       <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="smGo">创建</button></div>`);
     $("#smGo").onclick = async () => {
       const runIds = $$(".smRun:checked").map((x) => x.value);
@@ -1162,11 +1162,11 @@
 
   function reportModal(runId) {
     openModal(`<div class="modal-head">导出 HTML 报告</div><div class="modal-body">
-      <div>报告由 traces.jsonl 二次生成、断网可开。在仓库根目录运行：</div>
+      <div>由 traces.jsonl 离线生成，在仓库根目录执行：</div>
       <pre class="code">.venv/bin/python -m agentlens report ${runId}</pre>
-      <div class="hint">生成到 results/${runId}/report.html；加 --baseline &lt;run_id&gt; 附带门禁结论。</div></div>
-      <div class="modal-foot"><button class="btn" id="cpGo">复制命令</button><button class="btn primary" data-close>好</button></div>`);
-    $("#cpGo").onclick = () => navigator.clipboard?.writeText(`.venv/bin/python -m agentlens report ${runId}`).then(() => toast("已复制"), () => toast("复制失败，请手动选中"));
+      <div class="hint">输出至 results/${runId}/report.html；加 --baseline &lt;run_id&gt; 附门禁结论。</div></div>
+      <div class="modal-foot"><button class="btn" id="cpGo">复制命令</button><button class="btn primary" data-close>关闭</button></div>`);
+    $("#cpGo").onclick = () => navigator.clipboard?.writeText(`.venv/bin/python -m agentlens report ${runId}`).then(() => toast("已复制"), () => toast("复制失败，请手动复制"));
   }
 
   function cmdk() {
@@ -1175,7 +1175,7 @@
       ...pages.map(([label, p]) => ({ t: "页面", label, href: `#/${p}` })),
       ...S.runs.filter(runName).map((r) => ({ t: "运行", label: `${runName(r)} · ${short(r.suite)}`, sub: r.run_id, href: `#/runs/${r.run_id}` })),
     ];
-    openModal(`<div class="cmdk"><input placeholder="搜索页面、运行、用例 id 或用户输入…" aria-label="搜索"><div class="cmdk-list"></div></div>`);
+    openModal(`<div class="cmdk"><input placeholder="搜索页面、运行、用例或输入…" aria-label="搜索"><div class="cmdk-list"></div></div>`);
     const input = $("#modal input"), list = $("#modal .cmdk-list");
     let sel = 0, shown = [];
     const draw = async () => {
@@ -1189,7 +1189,7 @@
       }
       shown = shown.slice(0, 14);
       sel = Math.max(0, Math.min(sel, shown.length - 1));
-      list.innerHTML = shown.map((x, i) => `<a class="cmdk-item ${i === sel ? "on" : ""}" href="${x.href}" data-close><span class="t">${x.t}</span>${esc(x.label)}<span class="s mono">${esc(x.sub || "")}</span></a>`).join("") || `<div class="empty">没有结果</div>`;
+      list.innerHTML = shown.map((x, i) => `<a class="cmdk-item ${i === sel ? "on" : ""}" href="${x.href}" data-close><span class="t">${x.t}</span>${esc(x.label)}<span class="s mono">${esc(x.sub || "")}</span></a>`).join("") || `<div class="empty">无结果</div>`;
     };
     input.oninput = debounce(() => { sel = 0; draw(); }, 120);
     input.onkeydown = (e) => {
@@ -1202,16 +1202,16 @@
 
   function glossary() {
     const G = [
-      ["运行", "一次批量评测（python -m agentlens run）。有名字的（v1、v2）是正式结论，其余是临时运行。"],
-      ["追踪", "智能体的一次执行，由 span 组成：规划 → 工具调用 → 观测 → 记忆 → 护栏 → 生成。"],
-      ["评分", "对一条追踪的结论，来源有四种：规则、LLM、归因、人工。"],
-      ["归因层", "失败出在哪一层：L0 环境 / L1 规划 / L2 工具选型 / L3 参数 / L4 结果解读 / L5 检索 / L6 护栏。"],
-      ["不一致 ≠", "规则裁判和 LLM 裁判结论相反，最值得人看。"],
-      ["证据", "归因或检查项指向的 span，在链路里用琥珀色标出。"],
-      ["改写", "用例 id 带 __gen_ 的，是同一问题换个说法，期望不变。"],
-      ["测裁判", "故障注入集、归因校准集：失败是故意造的，用来看裁判能不能查出来、归对层。"],
-      ["盲评", "标注时隐藏机器结论。只有盲评标注参与 κ。"],
-      ["κ", "人和机器的一致程度，扣掉碰巧一致的部分。0.6 以上算可信。"],
+      ["运行", "一次批量评测（python -m agentlens run）。命名运行为正式结论，其余为临时运行。"],
+      ["追踪", "单次执行链路，由规划、工具调用、观测、记忆、护栏、生成等 span 组成。"],
+      ["评分", "单条追踪的判定结果，分规则、LLM、归因、人工四类。"],
+      ["归因层", "失败所在层：L0 环境 / L1 规划 / L2 工具选型 / L3 参数 / L4 结果解读 / L5 检索 / L6 护栏。"],
+      ["不一致 ≠", "规则与 LLM 结论相反，优先人工复核。"],
+      ["证据", "判定指向的 span，链路中以琥珀色标出。"],
+      ["改写", "id 含 __gen_ 的同义改写用例，期望不变。"],
+      ["测裁判", "故障注入与归因校准集，用于测检出率与归因准确率。"],
+      ["盲评", "标注时隐藏机器结论，仅盲评结果计入 κ。"],
+      ["κ", "人机一致性指标（扣除随机一致），≥ 0.6 可信。"],
     ];
     openModal(`<div class="modal-head">术语</div><div class="modal-body"><dl class="gloss">${G.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl></div>
       <div class="modal-foot"><span class="hint" style="margin-right:auto">J / K 上下条 · Esc 关闭 · ⌘K 跳转</span><button class="btn" data-close>关闭</button></div>`);
@@ -1231,24 +1231,24 @@
     const run = base ? `#/runs/${base.run_id}?verdict=fail` : null;
     const withPeek = run && peek ? `${run}&peek=${peek}` : null;
     return [
-      { route: "#/overview", sel: ".kpis", title: "先看结论",
-        body: "被测对象现在的<b>可靠性分</b>、失败几条、失败最常落在哪一层、还有多少条等人标注。四个格子都能点进去。" },
-      { route: "#/overview", sel: ".heat", title: "问题出在哪一层",
-        body: "行是测试维度，列是归因层 L0–L6，颜色越深失败越多。<b>点任意格子</b>，直接看到那几条失败。" },
-      { route: "#/runs", sel: ".table-wrap", title: "每次评测是一次「运行」",
-        body: "有名字的（v1、v2）是正式结论，临时运行默认收起。<b>勾两行</b>可以对比，看修复有没有带来回归。" },
-      { route: run, sel: "#tabBody .filters", title: "一次运行里的全部追踪",
-        body: "按结果、维度、归因层筛选。「不一致」= 规则裁判和 LLM 裁判结论相反，最值得人看。<b>点一行</b>就能打开追踪。" },
-      { route: withPeek, sel: ".drawer.on .scores", place: "bottom", title: "评分：谁下了什么结论",
-        body: "结论按来源分开：<b>规则</b>判通过 / 失败，<b>归因</b>给出失败层，<b>LLM</b> 判回答是否忠实，<b>人工</b>是你的标注。两种裁判结论相反时会出现 ≠。" },
-      { route: withPeek, sel: ".drawer.on .tree", place: "right", title: "顺着链路找证据",
-        body: "智能体的每一步：规划 → 工具调用 → 观测 → 生成。<b>琥珀色竖条</b>是归因的证据步骤；点上面的评分，证据跟着切换。" },
-      { route: withPeek, sel: ".drawer.on .tab-body", place: "left", title: "期望 vs 实际",
-        body: "用户问了什么、智能体答了什么、用例期望什么放在一起看，答案里<b>不该出现的内容会标红</b>。J / K 切换上下条，「标注」tab 可以直接标。" },
-      { route: "#/annotate", sel: ".table-wrap", title: "人来判：标注队列",
-        body: "机器拿不准的样本进队列，由人确认。<b>盲评队列</b>隐藏机器结论，只有它的结果用来算人机一致性 κ。" },
-      { route: "#/annotate", sel: ".nav-foot", place: "right", title: "随时可以回来",
-        body: "<b>⌘K</b> 跳到任意运行或用例，<b>术语</b>里有所有名词的解释，这套引导可以从「引导」重新打开。" },
+      { route: "#/overview", sel: ".kpis", title: "核心指标",
+        body: "展示<b>可靠性分</b>、失败数、高频归因层与待标注数，点击可下钻。" },
+      { route: "#/overview", sel: ".heat", title: "维度 × 归因层",
+        body: "行为测试维度，列为归因层 L0–L6，色深代表失败数，<b>点击格子</b>查看明细。" },
+      { route: "#/runs", sel: ".table-wrap", title: "运行列表",
+        body: "命名运行为正式结论，临时运行默认收起。<b>勾选两行</b>可对比回归。" },
+      { route: run, sel: "#tabBody .filters", title: "追踪筛选",
+        body: "按结果、维度、归因层筛选。「不一致」为规则与 LLM 结论相反样本；<b>点击行</b>打开抽屉。" },
+      { route: withPeek, sel: ".drawer.on .scores", place: "bottom", title: "四类评分",
+        body: "<b>规则</b>判通/败，<b>归因</b>定层，<b>LLM</b> 判忠实度，<b>人工</b>为复核结论；≠ 表示规则与 LLM 冲突。" },
+      { route: withPeek, sel: ".drawer.on .tree", place: "right", title: "执行链路",
+        body: "按步骤展示执行过程；<b>琥珀色竖条</b>为当前评分的证据 span，切换评分联动高亮。" },
+      { route: withPeek, sel: ".drawer.on .tab-body", place: "left", title: "对话与期望",
+        body: "对照输入、回答与期望，<b>违规词标红</b>。J / K 切换上下条，可在「标注」直接复核。" },
+      { route: "#/annotate", sel: ".table-wrap", title: "标注队列",
+        body: "分歧或抽样样本进入队列复核。<b>盲评队列</b>隐藏机器结论，仅其结果计入 κ。" },
+      { route: "#/annotate", sel: ".nav-foot", place: "right", title: "快捷入口",
+        body: "<b>⌘K</b> 快速跳转，<b>术语</b>查名词，<b>引导</b>可随时重开。" },
     ].filter((s) => s.route);
   }
 
@@ -1256,11 +1256,11 @@
     tourEnd(false);
     const root = document.createElement("div");
     root.innerHTML = `<div class="tour-block dim"></div>
-      <div class="tour-welcome" role="dialog" aria-label="欢迎">
-        <h3>欢迎使用 AgentLens</h3>
-        <p>AgentLens 不只判断智能体答对没有，还告诉你<b>错在哪一步</b>。</p>
-        <ol><li>看结论：可靠吗、问题集中在哪一层</li><li>打开一条失败，顺着链路找到证据</li><li>机器拿不准的，交给人来标注</li></ol>
-        <div class="foot"><button class="btn ghost" data-t="skip">以后再说</button><button class="btn primary" data-t="go">带我看一遍 · 1 分钟</button></div>
+      <div class="tour-welcome" role="dialog" aria-label="引导">
+        <h3>AgentLens 审计台</h3>
+        <p>判定智能体执行结果，并定位<b>失败所在层</b>。</p>
+        <ol><li>概览：查看可靠性分与高频失败层</li><li>追踪：按链路定位失败证据</li><li>标注：人工复核分歧与盲评样本</li></ol>
+        <div class="foot"><button class="btn ghost" data-t="skip">跳过</button><button class="btn primary" data-t="go">开始引导</button></div>
       </div>`;
     document.body.appendChild(root);
     T.els = { root };
@@ -1357,7 +1357,7 @@
     T.target = null;
     if (done) {
       safeSet("al.tourDone", "1");
-      if (finished) { location.hash = "#/overview"; toast("引导完成 · 随时可以从左下角「引导」重看"); }
+      if (finished) { location.hash = "#/overview"; toast("引导完成，可从左下角重开"); }
     }
   }
 
@@ -1425,7 +1425,7 @@
     try {
       [S.catalog] = await Promise.all([api("/api/catalog"), reloadRuns()]);
     } catch (e) {
-      $("#view").innerHTML = `<div class="page"><div class="empty">连不上本地审计服务：${esc(e.message)}<br>先运行 .venv/bin/python web_demo/server.py</div></div>`;
+      $("#view").innerHTML = `<div class="page"><div class="empty">无法连接本地服务（${esc(e.message)}）<br>请运行 .venv/bin/python web_demo/server.py</div></div>`;
       return;
     }
     S.suiteMeta = Object.fromEntries(S.catalog.suites.map((s) => [s.id, s]));

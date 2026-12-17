@@ -171,7 +171,7 @@ kbd { font-family: var(--mono); font-size: 10.5px; color: var(--fg-subtle); bord
 table.t { width: 100%; border-collapse: collapse; }
 .t th { text-align: left; font-weight: 500; color: var(--fg-muted); font-size: 12px; padding: 7px 12px; background: var(--bg-subtle); border-bottom: 1px solid var(--border); white-space: nowrap; position: sticky; top: 0; }
 .t td { padding: 7px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; white-space: nowrap; }
-.t td.case-cell, .t td.wrap { white-space: normal; width: 100%; }
+.t td.case-cell, .t td.wrap { white-space: normal; width: 100%; overflow-wrap: anywhere; }
 .t tr:last-child td { border-bottom: 0; }
 .t tbody tr { cursor: pointer; }
 .t tbody tr:hover td { background: var(--bg-hover); }
@@ -215,6 +215,10 @@ a.kpi:hover { background: var(--bg-hover); }
 .panel-head h2 { margin: 0; }
 .panel-head a { color: var(--fg-subtle); font-size: 12px; }
 .panel-head a:hover { color: var(--fg); }
+.disagree-cell { padding: 8px 10px; }
+.disagree-id { line-height: 1.4; overflow-wrap: anywhere; }
+.disagree-diff { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-top: 3px; font-size: 12px; }
+.disagree-diff .sep { color: var(--border-strong); }
 
 .heat { width: 100%; border-collapse: separate; border-spacing: 3px; }
 .heat th { font-weight: 500; font-size: 11.5px; color: var(--fg-muted); padding: 0 4px; white-space: nowrap; }
