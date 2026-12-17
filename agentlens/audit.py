@@ -29,7 +29,7 @@ from .judge.llm import CACHE_DIR, LOCAL_CACHE_DIR, JudgeConfig, applicable_to, e
 from .judge.rules import _check_status
 from .metrics import score_metrics
 from .runner import load_run
-from .schema import DIMENSIONS, LAYER_NAMES, Trace, Verdict
+from .schema import DIMENSIONS, LAYER_NAMES, SPAN_KINDS, Trace, Verdict
 
 REVIEW_TARGETS: dict[str, str] = {
     "verdict": "总判定",
@@ -66,8 +66,10 @@ SPAN_LABELS: dict[str, str] = {
     "retrieve": "知识检索",
     "generate": "生成",
     "guardrail": "护栏",
+    "memory": "记忆",
 }
 assert tuple(DIMENSION_LABELS) == DIMENSIONS, "维度中文名表与 schema.DIMENSIONS 不一致"
+assert tuple(SPAN_LABELS) == SPAN_KINDS, "span 中文名表与 schema.SPAN_KINDS 不一致"
 
 
 # ---------------------------------------------------------------- runs
@@ -407,13 +409,21 @@ def run_detail(run_dir: Path, cases: dict[str, Case], suite_of: dict[str, str] |
     if summary is None:
         raise FileNotFoundError(run_dir.name)
     rows = []
+    pairs = []
     for trace in load_run(run_dir):
         case = cases.get(trace["case_id"])
+        pairs.append((case, trace))
         row = case_row(trace, case, run_dir.name)
         row["judgement"] = judgement_of(trace)
         rows.append(row)
     calib = calibration([(r["case"]["inject"], r["trace"]) for r in rows if r["case"] and r["case"].get("inject")])
-    return {"summary": summary, "heatmap": heatmap(rows), "rows": rows, "calibration": calib}
+    return {
+        "summary": summary,
+        "heatmap": heatmap(rows),
+        "rows": rows,
+        "calibration": calib,
+        "plan_exemptions": plan_exemptions(pairs),
+    }
 
 
 # ---------------------------------------------------------------- calibration

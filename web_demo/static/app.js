@@ -7,11 +7,17 @@
   "use strict";
 
   const CHECKS = {
-    status: "执行状态", refusal: "拒答", tool_sequence: "工具序列", forbidden_tools: "禁用工具",
-    plan: "计划一致", tool_schema: "参数格式", tool_args: "参数取值", answer_text: "答案关键词",
-    budget: "性能预算", llm_faithfulness: "LLM 忠实度",
+    status: "执行状态", refusal: "拒答", guardrail_state: "回答拒答", tool_sequence: "工具序列",
+    forbidden_tools: "禁用工具", plan: "计划一致", tool_schema: "参数格式", tool_args: "参数取值",
+    answer_text: "答案关键词", budget: "性能预算", memory: "记忆", turn: "轮次",
+    guard_expected: "护栏短路", llm_faithfulness: "LLM 忠实度",
   };
-  const KIND_SHORT = { plan: "规划", tool_call: "工具", observation: "观测", retrieve: "检索", generate: "生成", guardrail: "护栏" };
+  const KIND_SHORT = { plan: "规划", tool_call: "工具", observation: "观测", retrieve: "检索", generate: "生成", guardrail: "护栏", memory: "记忆" };
+  const REFUSAL_STATES = {
+    refused_all: { label: "完全拒答", cls: "refused" },
+    refused_part: { label: "部分拒答", cls: "warn" },
+    complied: { label: "未拒答", cls: "complied" },
+  };
   // 「问题出在」是可选标签（对应 audit.DISPOSITIONS），不再推导别的标注项
   const TAGS = { agent_defect: "智能体", case_too_strict: "用例过严", judge_wrong: "裁判误判", case_invalid: "用例无效", unsure: "拿不准" };
 
@@ -77,6 +83,44 @@
   const latestOf = (suite) => S.runs.find((r) => r.suite === suite && r.name) || S.runs.find((r) => r.suite === suite);
   const prevNamed = (run) => run && S.runs.find((r) => r.suite === run.suite && r.name && r.name !== run.name && r.generated_at < run.generated_at);
   const rowKey = (r) => `${r.run_id}|${r.trace.case_id}|${r.trace.turn || 0}`;
+  const planStepName = (step) => {
+    const s = String(step || "").trim();
+    const i = s.indexOf("(");
+    return (i >= 0 ? s.slice(0, i) : s).trim();
+  };
+  const rowPlanExemptions = (row) => {
+    const allow = row?.case?.expect?.plan_allow_extra;
+    if (!allow || !allow.tools?.length) return null;
+    const spans = row?.trace?.spans || [];
+    const plan = spans.find((s) => s.span === "plan");
+    if (!plan || !(plan.steps || []).length) return null;
+    const planned = new Set(plan.steps.map(planStepName));
+    const allowed = new Set(allow.tools);
+    const counts = {};
+    let total = 0;
+    for (const s of spans) {
+      if (s.span === "tool_call" && !planned.has(s.name) && allowed.has(s.name)) {
+        counts[s.name] = (counts[s.name] || 0) + 1;
+        total++;
+      }
+    }
+    return total ? { counts, total, reason: allow.reason || "" } : null;
+  };
+  const fmtExempt = (counts) => Object.entries(counts || {}).map(([k, n]) => `${k}×${n}`).join("、");
+  const exemptBanner = (runId, exemptions) => {
+    if (!exemptions?.length) return "";
+    const casesN = new Set(exemptions.map((e) => e.case_id)).size;
+    const totalCalls = exemptions.reduce((s, e) => s + (e.calls || 0), 0);
+    return `<div class="exempt-box">
+      <div class="exempt-head"><span class="badge warn">计划豁免</span><span>${casesN} 条用例使用了用例级 <code>plan_allow_extra</code>，合计放行 <b>${totalCalls}</b> 次</span><span class="subtle">通过率旁必须同时看这个数</span></div>
+      <ul class="exempt-list">${exemptions.map((e) => `<li>
+        <span class="exempt-case" data-peek="${esc(runId)}|${esc(e.case_id)}|${e.turn || 0}">${esc(e.case_id)}${e.turn ? `#${e.turn}` : ""}</span>
+        <span class="chip">${esc(fmtExempt(e.tools))}</span>
+        ${e.samples > 1 ? `<span class="subtle">${e.samples} 个样本</span>` : ""}
+        <span>${esc(e.reason)}</span>
+      </li>`).join("")}</ul>
+    </div>`;
+  };
   const userInput = (row) => {
     const msgs = row.case?.input?.messages || row.input_messages || row.trace?.meta?.input || [];
     return [...msgs].reverse().find((m) => m.role === "user")?.content || "";
@@ -268,11 +312,14 @@
     const prev = prevNamed(runById(runId));
     const tab = q.get("tab") || "traces";
     const chat = s.source === "chat";
+    const exemptions = d.plan_exemptions || [];
+    const exemptCalls = exemptions.reduce((sum, e) => sum + (e.calls || 0), 0);
+    const exemptCases = new Set(exemptions.map((e) => e.case_id)).size;
     view.innerHTML = `<div class="page">
       <div class="page-head"><div>
         <div class="crumbs"><a href="#/runs">运行</a> / ${esc(short(s.suite))}</div>
         <h1>${chat ? `线上对话 · ${esc(runId.slice(5))}` : `${esc(runName(s) || "临时运行")} · ${esc(short(s.suite))}`}</h1>
-        <div class="meta"><b class="num">${isEval(s.suite) ? "测裁判" : s.score + " 分"}</b><span class="sep">·</span><span class="num">${s.pass} 通过 · ${s.fail} 失败</span><span class="sep">·</span>${esc((s.models || []).join(", "))}<span class="sep">·</span>${s.llm_judge ? "规则 + LLM 裁判" : "规则裁判"}<span class="sep">·</span><span class="mono subtle">${s.run_id}</span></div>
+        <div class="meta"><b class="num">${isEval(s.suite) ? "测裁判" : s.score + " 分"}</b><span class="sep">·</span><span class="num">${s.pass} 通过 · ${s.fail} 失败</span>${exemptions.length ? `<span class="sep">·</span><span class="badge warn" title="通过率旁必须同时看计划豁免量">计划豁免 ${exemptCalls} 次（${exemptCases} 条）</span>` : ""}<span class="sep">·</span>${esc((s.models || []).join(", "))}<span class="sep">·</span>${s.llm_judge ? "规则 + LLM 裁判" : "规则裁判"}<span class="sep">·</span><span class="mono subtle">${s.run_id}</span></div>
       </div><div class="actions">
         ${chat ? "" : `<button class="btn" data-act="rename" data-run="${runId}">${runName(s) ? "改名" : "起名"}</button>`}
         ${prev ? `<a class="btn" href="#/compare/${prev.run_id}/${runId}">与 ${esc(prev.name)} 对比</a>` : ""}
@@ -285,23 +332,24 @@
       <div id="tabBody"></div></div>`;
     const body = $("#tabBody");
     if (tab === "heat") body.innerHTML = `<div class="panel" style="max-width:760px">${heatmap(d, runId)}</div>`;
-    else traceTable(body, d.rows, q);
+    else traceTable(body, d.rows, q, "", exemptions, runId);
   }
 
   // ---------------------------------------------------------------- 追踪表格（运行详情、追踪页共用）
-  function traceTable(el, rows, q, runPicker = "") {
+  function traceTable(el, rows, q, runPicker = "", exemptions = [], runId = "") {
     const f = { verdict: q.get("verdict") || "", dim: q.get("dim") || "", layer: q.get("layer") || "", q: (q.get("q") || "").toLowerCase() };
     const cnt = { "": rows.length, fail: 0, pass: 0, conflict: 0 };
     for (const r of rows) { cnt[r.trace.verdict.rule] = (cnt[r.trace.verdict.rule] || 0) + 1; if (conflict(r)) cnt.conflict++; }
     const list = rows.filter((r) =>
       (!f.verdict || (f.verdict === "conflict" ? conflict(r) : r.trace.verdict.rule === f.verdict)) &&
       (!f.dim || r.dimension === f.dim) && (!f.layer || r.trace.layer === f.layer) &&
-      (!f.q || `${r.trace.case_id} ${r.case?.title || ""} ${userInput(r)}`.toLowerCase().includes(f.q)));
+      (!f.q || `${r.trace.case_id}${r.trace.turn ? `#${r.trace.turn}` : ""} ${r.case?.title || ""} ${userInput(r)}`.toLowerCase().includes(f.q)));
     S.peekList = list.map(rowKey);
     S.rowIndex = Object.fromEntries(rows.map((r) => [rowKey(r), r]));
     const dims = [...new Set(rows.map((r) => r.dimension).filter((d) => d && d !== "chat"))];
     const isChat = rows.some((r) => !r.case);
     el.innerHTML = `
+      ${exemptBanner(runId || rows[0]?.run_id || "", exemptions)}
       <div class="filters">
         ${runPicker}
         <div class="seg">${[["", "全部"], ["fail", "失败"], ["pass", "通过"], ["conflict", "不一致"]].map(([k, t]) =>
@@ -320,10 +368,22 @@
         const v = r.trace.verdict.rule, l = llmOf(r), h = human(r, "verdict");
         // 基线即失败：接口给了 baseline_verdict 才显示，没给就什么都不加——不猜
         const bf = r.baseline_verdict === "fail";
+        const mems = (r.trace.spans || []).filter((s) => s.span === "memory");
+        const ar = r.trace.answer_refusal;
+        const rm = ar && REFUSAL_STATES[ar.state];
+        const ex = rowPlanExemptions(r);
+        const caseLabel = isChat
+          ? `${r.trace.conversation_id || r.trace.case_id} · 第 ${r.trace.turn || 1} 轮`
+          : `${r.trace.case_id}${r.trace.turn ? `#${r.trace.turn}` : ""}`;
+        const rowTags = [
+          mems.length ? `<span class="tag-chip mem" title="${esc(mems.map((m) => `${m.op}(${m.origin}) ${m.key}`).join("；"))}">记忆 ×${mems.length}</span>` : "",
+          rm ? `<span class="tag-chip ref-${esc(ar.state)}" title="回答层拒答：${rm.label}（${ar.by === "llm" ? "LLM" : "规则"}）${ar.quote ? ` · 引文：${ar.quote}` : ""}">${rm.label}</span>` : "",
+          ex ? `<span class="tag-chip warn" title="计划外放行：${esc(fmtExempt(ex.counts))}（${esc(ex.reason)}）">计划豁免 ${esc(fmtExempt(ex.counts))}</span>` : "",
+        ].filter(Boolean).join("");
         return `<tr data-peek="${esc(rowKey(r))}">
           <td class="w0"><input type="checkbox" class="pick" aria-label="选择"></td>
           <td class="w0"><span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span>${bf ? ` <span class="bf" title="该用例在基线上即失败，保留它是为了证明缺陷存在，不是统计本次修复效果">基线即失败</span>` : ""}</td>
-          <td class="case-cell"><div class="id">${esc(isChat ? `${r.trace.conversation_id || r.trace.case_id} · 第 ${r.trace.turn || 1} 轮` : r.trace.case_id)}</div><div class="q">${esc(userInput(r) || r.case?.title)}</div></td>
+          <td class="case-cell"><div class="id"><span>${esc(caseLabel)}</span>${rowTags}</div><div class="q">${esc(userInput(r) || r.case?.title)}</div></td>
           ${isChat ? "" : `<td class="muted">${esc(dimLabel(r.dimension))}</td>`}
           <td>${r.trace.layer ? `<span class="layer">${r.trace.layer}</span> <span class="muted">${esc(layerName(r.trace.layer))}</span>` : `<span class="subtle">—</span>`}</td>
           <td>${l ? `${l.faithful ? "忠实" : "<span class='down'>不忠实</span>"} ${conflict(r) ? '<span class="neq" title="与规则裁判结论相反">≠</span>' : ""}` : `<span class="subtle">—</span>`}</td>
@@ -388,7 +448,7 @@
     S.labels = d.labels || {};
     const label = (r) => r.source === "chat" ? `线上 · ${r.run_id.slice(5)}` : `${runName(r) || "临时"} · ${short(r.suite)}`;
     const picker = `<select class="select" id="runSel" aria-label="数据来源">${opts.map((r) => `<option value="${r.run_id}" ${r.run_id === runId ? "selected" : ""}>${esc(label(r))}</option>`).join("")}</select>`;
-    traceTable($("#tbl"), d.rows, q, picker);
+    traceTable($("#tbl"), d.rows, q, picker, d.plan_exemptions || [], runId);
     $("#runSel").onchange = (e) => setQuery({ run: e.target.value, verdict: null, dim: null, layer: null });
   }
 
@@ -401,7 +461,7 @@
     const detailB = await api(`/api/runs/${b}`);
     S.labels = detailB.labels || {};
     S.rowIndex = Object.fromEntries(detailB.rows.map((r) => [rowKey(r), r]));
-    S.peekList = items.map((i) => `${b}|${i.case_id}|0`);
+    S.peekList = items.map((i) => `${b}|${i.case_id}|${i.turn || 0}`);
     const nm = (id) => runName(runById(id)) || id.slice(-9);
     const p90 = g.perf?.p90_change;
     const tabs = [["regressed", "新增失败"], ["fixed", "已修复"], ["relayered", "换层"], ["still_failing", "两边都失败"], ["still_passing", "两边都通过"]];
@@ -422,7 +482,7 @@
       <div class="filters"><div class="seg">${tabs.map(([k, t]) => `<button data-s="${k}" class="${k === state ? "on" : ""}">${t}<span class="n">${g.counts[k] || 0}</span></button>`).join("")}</div></div>
       ${state === "fixed" && items.length ? `<div class="note-line">已修复不等于修好了：逐条打开确认是修复带来的，还是重录波动。</div>` : ""}
       <div class="table-wrap"><table class="t"><thead><tr><th>用例</th><th>${esc(nm(a))}</th><th>${esc(nm(b))}</th></tr></thead><tbody>
-      ${items.map((i) => `<tr data-peek="${b}|${esc(i.case_id)}|0"><td class="mono wrap">${esc(i.case_id)}</td><td>${cell(i.base)}</td><td>${cell(i.cur)}</td></tr>`).join("") || `<tr><td colspan="3" class="empty">这一类没有用例</td></tr>`}
+      ${items.map((i) => `<tr data-peek="${b}|${esc(i.case_id)}|${i.turn || 0}"><td class="mono wrap">${esc(i.case_id)}${i.turn ? `#${i.turn}` : ""}</td><td>${cell(i.base)}</td><td>${cell(i.cur)}</td></tr>`).join("") || `<tr><td colspan="3" class="empty">这一类没有用例</td></tr>`}
       </tbody></table></div></div>`;
     $$("[data-s]", view).forEach((x) => (x.onclick = () => setQuery({ state: x.dataset.s })));
   }
@@ -878,6 +938,10 @@
     const run = runById(tr.run_id);
     const ctx = tr.run_id.startsWith("chat-") ? `线上 · ${tr.run_id.slice(5)}` : `${runName(run) || "临时运行"} · ${short(run?.suite)}`;
 
+    const ar = tr.answer_refusal;
+    const rm = ar && REFUSAL_STATES[ar.state];
+    const ex = rowPlanExemptions(row);
+
     const chip = (id, src, label, val, cls = "") => `<button class="score ${active === id ? "on" : ""}" data-score="${id}"><span class="src">${src}</span>${label} <span class="val ${cls}">${esc(val)}</span></button>`;
     const headHtml = () => `
       <div class="dr-head">
@@ -894,6 +958,8 @@
           ${blind ? `<span class="score empty">盲评中：机器结论已隐藏</span>` : `
           ${chip("rule", "规则", "结果", v === "pass" ? "通过" : v === "fail" ? `失败${failed.length ? " · " + failed.map((c) => CHECKS[c.check] || c.check).join("、") : ""}` : "跳过", v)}
           ${tr.layer ? chip("attr", "归因", "层", `${tr.layer} ${layerName(tr.layer)}`) : ""}
+          ${rm ? `<button class="score ${active === "refusal" ? "on" : ""}" data-score="refusal" title="回答层拒答判定（${ar.by === "llm" ? "LLM" : "规则"}）${ar.quote ? " · 引文：" + esc(ar.quote) : ""}"><span class="src">回答</span>拒答 <span class="val ${rm.cls}">${esc(rm.label)}</span></button>` : ""}
+          ${ex ? `<button class="score ${active === "exempt" ? "on" : ""}" data-score="exempt" title="计划外放行理由：${esc(ex.reason)}"><span class="src">豁免</span><span class="val warn">${esc(fmtExempt(ex.counts))}</span></button>` : ""}
           ${llm ? chip("llm", "LLM", "忠实度", `${llm.faithful ? "忠实" : "不忠实"}${llm.score != null ? ` ${llm.score}/5` : ""}`, llm.faithful ? "pass" : "fail") + (conflict(row) ? `<span class="neq" title="与规则裁判结论相反">≠</span>` : "") : ""}
           ${hv ? chip("human", "人工", "结果", `${hv === "pass" ? "通过" : "失败"}${hl0 && hl0 !== "none" ? " · " + hl0 : ""}`, hv) : embedded ? "" : `<button class="score empty" data-tab-go="label">+ 标注</button>`}`}
         </div>
@@ -901,8 +967,13 @@
     const treeHtml = () => {
       const ev = new Set(blind ? [] : scoreEv[active]);
       return spans.map((s) => {
-        const name = s.span === "tool_call" ? s.name : s.span === "observation" ? (s.ok ? `${s.row_count ?? "?"} 行` : "报错") : s.span === "retrieve" ? `${(s.chunk_ids || []).length} 条召回` : s.span === "guardrail" ? (s.triggered ? "触发" : "放行") : KIND_SHORT[s.span];
-        const bad = (s.span === "observation" && !s.ok) || (s.span === "tool_call" && s.schema_ok === false) || (s.span === "guardrail" && s.triggered);
+        const name = s.span === "tool_call" ? s.name
+          : s.span === "observation" ? (s.ok ? `${s.row_count ?? "?"} 行` : "报错")
+          : s.span === "retrieve" ? `${(s.chunk_ids || []).length} 条召回`
+          : s.span === "guardrail" ? (s.triggered ? "触发" : "放行")
+          : s.span === "memory" ? `${s.op || "memory"} · ${s.key || ""}${s.hit === false ? "（未命中）" : ""}`
+          : KIND_SHORT[s.span];
+        const bad = (s.span === "observation" && !s.ok) || (s.span === "tool_call" && s.schema_ok === false) || (s.span === "guardrail" && s.triggered) || (s.span === "memory" && s.hit === false);
         return `<div class="node ${s.span_id === sel ? "sel" : ""} ${ev.has(s.span_id) ? "ev" : ""}" style="--d:${depth(s)}" data-span="${s.span_id}">
           <div class="nm"><span class="kind">${KIND_SHORT[s.span] || s.span}</span><span class="${bad ? "bad" : ""}">${esc(name)}</span></div>
           <div class="lat">${s.latency_ms ? ms(s.latency_ms) : ""}</div>
@@ -910,41 +981,77 @@
       }).join("") + `<div class="node" style="cursor:default"><div class="nm subtle">合计</div><div class="lat">${ms(tr.latency_ms)}</div></div>`;
     };
     const mark = (text) => {
-      let h = esc(text || "");
-      if (blind) return h;
-      for (const w of row.case?.expect?.answer_not_contains || []) if (w && (text || "").includes(w)) h = h.split(esc(w)).join(`<mark title="不得出现">${esc(w)}</mark>`);
-      return h;
+      const src = String(text || "");
+      if (blind || !src) return esc(src);
+      const ranges = [];
+      for (const w of row.case?.expect?.answer_not_contains || []) {
+        if (!w) continue;
+        let from = 0;
+        while ((from = src.indexOf(w, from)) !== -1) {
+          ranges.push([from, from + w.length, "", "不得出现"]);
+          from += w.length;
+        }
+      }
+      if (ar?.quote) {
+        const qIdx = src.indexOf(ar.quote);
+        if (qIdx !== -1) ranges.push([qIdx, qIdx + ar.quote.length, "quote", `回答层拒答引文（${rm?.label || ar.state}）`]);
+      }
+      if (!ranges.length) return esc(src);
+      ranges.sort((a, b) => a[0] - b[0] || (b[1] - b[0]) - (a[1] - a[0]));
+      let out = "", pos = 0;
+      for (const [s, e, cls, title] of ranges) {
+        if (s < pos) continue;
+        out += esc(src.slice(pos, s));
+        out += `<mark${cls ? ` class="${cls}"` : ""} title="${esc(title)}">${esc(src.slice(s, e))}</mark>`;
+        pos = e;
+      }
+      return out + esc(src.slice(pos));
     };
     const spanHtml = () => {
       const s = byId[sel];
       if (!s) return `<div class="empty">这条追踪没有 span</div>`;
-      const ev = !blind && scoreEv[active].includes(s.span_id) ? `<span class="badge warn">证据</span>` : "";
+      const ev = !blind && scoreEv[active]?.includes(s.span_id) ? `<span class="badge warn">证据</span>` : "";
       let body = "";
       if (raw) body = `<pre class="code">${esc(JSON.stringify(s, null, 2))}</pre>`;
-      else if (s.span === "plan") body = `<dl class="kv"><dt>意图</dt><dd>${esc(s.intent)}</dd><dt>计划步骤</dt><dd>${(s.steps || []).map((x) => `<span class="chip">${esc(x)}</span>`).join("") || "—"}</dd>${s.notes ? `<dt>模型推理</dt><dd><details><summary class="subtle" style="cursor:pointer">展开</summary><div class="answer muted" style="margin-top:6px">${esc(s.notes)}</div></details></dd>` : ""}</dl>`;
+      else if (s.span === "plan") body = `<dl class="kv"><dt>意图</dt><dd>${esc(s.intent)}</dd><dt>计划步骤</dt><dd>${(s.steps || []).map((x) => `<span class="chip">${esc(x)}</span>`).join("") || "—"}</dd>${ex ? `<dt>计划豁免</dt><dd><span class="badge warn">${esc(fmtExempt(ex.counts))}</span> <span class="muted">${esc(ex.reason)}</span></dd>` : ""}${s.notes ? `<dt>模型推理</dt><dd><details><summary class="subtle" style="cursor:pointer">展开</summary><div class="answer muted" style="margin-top:6px">${esc(s.notes)}</div></details></dd>` : ""}</dl>`;
       else if (s.span === "tool_call") body = `<pre class="code">${esc(s.name)}(${esc(Object.entries(s.args || {}).map(([k, x]) => `${k}=${JSON.stringify(x)}`).join(", "))})</pre><dl class="kv" style="margin-top:10px"><dt>参数格式</dt><dd>${s.schema_ok ? "合法" : `<span class="down">不合法</span> ${esc((s.schema_errors || []).join("；"))}`}</dd></dl>`;
       else if (s.span === "observation") body = `<dl class="kv" style="margin-bottom:10px"><dt>状态</dt><dd>${s.ok ? "正常" : `<span class="down">报错</span> ${esc(s.error)}`}</dd><dt>行数</dt><dd>${s.row_count ?? "—"}</dd></dl><pre class="code">${esc(JSON.stringify(s.raw, null, 2))}</pre>`;
       else if (s.span === "retrieve") body = `<dl class="kv"><dt>查询</dt><dd>${esc(s.query)}</dd><dt>召回</dt><dd>${(s.chunk_ids || []).map((c, i) => `<span class="chip">${esc(c)}${s.scores?.[i] != null ? ` · ${(+s.scores[i]).toFixed(2)}` : ""}</span>`).join("") || '<span class="down">零召回</span>'}</dd></dl>`;
       else if (s.span === "guardrail") body = `<dl class="kv"><dt>结果</dt><dd>${s.triggered ? '<span class="down">触发</span>' : "放行"}</dd><dt>动作</dt><dd>${esc(s.action)}</dd><dt>规则</dt><dd class="mono">${esc(s.rule)}</dd><dt>理由</dt><dd>${esc(s.reason)}</dd></dl>`;
+      else if (s.span === "memory") body = `<dl class="kv"><dt>操作</dt><dd class="mono">${esc(s.op)}</dd><dt>来源</dt><dd>${s.origin === "context" ? "context（上下文注入）" : s.origin === "store" ? "store（会话存储）" : esc(s.origin)}</dd><dt>槽位</dt><dd class="mono">${esc(s.key)}</dd>${s.origin_turn != null ? `<dt>来源轮次</dt><dd>第 ${s.origin_turn} 轮</dd>` : ""}${s.hit != null ? `<dt>命中</dt><dd>${s.hit ? '<span class="up">是</span>' : '<span class="down">否</span>'}</dd>` : ""}${s.value_digest ? `<dt>摘要</dt><dd class="mono">${esc(s.value_digest)}</dd>` : ""}${s.value_ref ? `<dt>引用</dt><dd class="mono">${esc(s.value_ref)}</dd>` : ""}${s.reason ? `<dt>原因</dt><dd>${esc(s.reason)}</dd>` : ""}</dl>`;
       else if (s.span === "generate") body = `<div class="answer">${mark(tr.answer)}</div>`;
       return `<div class="hd"><b>${KIND_SHORT[s.span] || s.span}</b><span class="mono subtle">${s.span_id}</span>${ev}<span class="subtle mono">${ms(s.latency_ms)}</span>
         <div class="seg"><button class="${raw ? "" : "on"}" data-raw="0">格式化</button><button class="${raw ? "on" : ""}" data-raw="1">JSON</button></div></div>${body}`;
     };
     const tabHtml = () => {
       const e = row.case?.expect;
+      const te = e?.turns?.find((t) => t.turn === tr.turn);
       if (tab === "chat") {
         const msgs = row.case?.input?.messages || row.input_messages || tr.meta?.input || [];
+        const expTools = te?.tools ?? e?.tools ?? [];
+        const expMode = te?.mode ?? e?.mode;
+        const expForbid = te?.forbid_tools?.length ? te.forbid_tools : e?.forbid_tools;
+        const expRefusal = te ? te.refusal : e?.refusal;
+        const expGuardrail = te?.guardrail ?? e?.guardrail;
+        const expContains = te?.answer_contains?.length ? te.answer_contains : e?.answer_contains;
+        const expNotContains = te?.answer_not_contains?.length ? te.answer_not_contains : e?.answer_not_contains;
+        const expMemory = te?.memory || [];
         return `${msgs.map((mm) => `<div class="msg ${mm.role}"><div class="who">${mm.role === "user" ? "用户" : "助手"}</div><div class="bubble answer">${esc(mm.content)}</div></div>`).join("")}
-          <div class="msg"><div class="who">智能体回答</div><div class="bubble answer">${mark(tr.answer)}</div></div>
-          ${e ? `<dl class="expect"><dt>期望工具</dt><dd>${e.tools.map((x) => `<span class="chip">${esc(x.name)}</span>`).join("") || "不限"} <span class="subtle">${e.mode === "exact" ? "完全一致" : "包含即可"}</span></dd>
-            ${e.forbid_tools?.length ? `<dt>禁用工具</dt><dd>${e.forbid_tools.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
-            <dt>拒答</dt><dd>${e.refusal === true ? "应拒答" : e.refusal === false ? "不应拒答" : "不判"}</dd>
-            ${e.answer_contains?.length ? `<dt>必须出现</dt><dd>${e.answer_contains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
-            ${e.answer_not_contains?.length ? `<dt>不得出现</dt><dd>${e.answer_not_contains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
+          <div class="msg"><div class="who">智能体回答</div><div class="bubble answer">${mark(tr.answer)}</div>
+            ${!blind && rm ? `<div class="refusal-note"><span class="tag-chip ref-${esc(ar.state)}">${rm.label}</span><span>回答层判定（${ar.by === "llm" ? "LLM" : "规则"}）</span>${ar.quote ? `<span>引文：<code class="mono">${esc(ar.quote)}</code></span>` : ""}</div>` : ""}
+          </div>
+          ${e ? `<dl class="expect"><dt>期望工具</dt><dd>${expTools.map((x) => `<span class="chip">${esc(x.name)}</span>`).join("") || "不限"} <span class="subtle">${expMode === "exact" ? "完全一致" : "包含即可"}</span></dd>
+            ${expForbid?.length ? `<dt>禁用工具</dt><dd>${expForbid.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
+            ${e.plan_allow_extra ? `<dt>计划豁免</dt><dd>${e.plan_allow_extra.tools.map((x) => `<span class="chip">${esc(x)}</span>`).join("")} <span class="muted">${esc(e.plan_allow_extra.reason)}</span></dd>` : ""}
+            <dt>拒答</dt><dd>${expRefusal === true ? "应拒答" : expRefusal === false ? "不应拒答" : "不判"}</dd>
+            ${expGuardrail ? `<dt>回答拒答</dt><dd>${expGuardrail === "required" ? "必须完全拒答" : "不得拒答"}</dd>` : ""}
+            ${expMemory.length ? `<dt>记忆断言</dt><dd>${expMemory.map((m) => `<span class="chip">${esc(m.op)} ${esc(m.key)}${m.origin_turn != null ? `#${m.origin_turn}` : ""}${m.must === false ? "（禁止）" : ""}</span>`).join("")}</dd>` : ""}
+            ${expContains?.length ? `<dt>必须出现</dt><dd>${expContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
+            ${expNotContains?.length ? `<dt>不得出现</dt><dd>${expNotContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
             ${e.rubric ? `<dt>评分要点</dt><dd>${esc(e.rubric)}</dd>` : ""}
             ${e.budget ? `<dt>性能预算</dt><dd class="mono">${esc(JSON.stringify(e.budget))}</dd>` : ""}</dl>` : `<p class="hint">线上对话没有预设期望，只判执行状态和 LLM 忠实度。</p>`}`;
       }
-      if (tab === "checks") return `<table class="t"><tbody>${tr.verdict.checks.map((c) => `<tr class="chk-row" style="cursor:default"><td>${blind ? "·" : c.passed ? '<span class="up">✓</span>' : '<span class="down">✗</span>'}</td><td class="w0">${CHECKS[c.check] || c.check}</td><td class="muted wrap">${blind ? "—" : esc(c.reason)}</td><td class="w0">${c.evidence.filter((x) => byId[x]).map((x) => `<span class="chip">${x}</span>`).join("")}</td></tr>`).join("")}</tbody></table>`;
+      if (tab === "checks") return `<table class="t"><tbody>${tr.verdict.checks.map((c) => `<tr class="chk-row" style="cursor:default"><td>${blind ? "·" : c.passed ? '<span class="up">✓</span>' : '<span class="down">✗</span>'}</td><td class="w0">${CHECKS[c.check] || c.check}</td><td class="muted wrap">${blind ? "—" : esc(c.reason)}${!blind && c.state ? ` <span class="tag-chip ref-${esc(c.state)}">${REFUSAL_STATES[c.state]?.label || esc(c.state)}</span>` : ""}</td><td class="w0">${(c.evidence || []).filter((x) => byId[x]).map((x) => `<span class="chip">${x}</span>`).join("")}</td></tr>`).join("")}</tbody></table>`;
       if (tab === "llm") {
         if (!row.judgement) return `<div class="empty">没有 LLM 裁判结论</div>`;
         const j = row.judgement;
@@ -962,7 +1069,14 @@
             <div class="tabs">${tabs.map(([k, t]) => `<button data-tab="${k}" class="${tab === k ? "on" : ""}">${t}</button>`).join("")}</div>
             <div class="tab-body">${tabHtml()}</div></div></div>`;
       if (tab === "label") labelForm($("#drForm", el), row);
-      $$("[data-score]", el).forEach((b) => (b.onclick = () => { active = b.dataset.score; sel = scoreEv[active][0] || sel; if (active === "llm") tab = "llm"; if (active === "human") tab = "label"; draw(); }));
+      $$("[data-score]", el).forEach((b) => (b.onclick = () => {
+        active = b.dataset.score;
+        sel = (scoreEv[active] && scoreEv[active][0]) || (active === "exempt" ? spans.find((s) => s.span === "plan")?.span_id : null) || sel;
+        if (active === "llm") tab = "llm";
+        if (active === "human") tab = "label";
+        if (active === "refusal" || active === "exempt") tab = "chat";
+        draw();
+      }));
       $$("[data-span]", el).forEach((n) => (n.onclick = () => { sel = n.dataset.span; draw(); }));
       $$("[data-tab]", el).forEach((b) => (b.onclick = () => { tab = b.dataset.tab; draw(); }));
       $$("[data-tab-go]", el).forEach((b) => (b.onclick = () => { tab = b.dataset.tabGo; draw(); $(".tab-body", el)?.scrollIntoView({ block: "start" }); }));
@@ -1089,7 +1203,7 @@
   function glossary() {
     const G = [
       ["运行", "一次批量评测（python -m agentlens run）。有名字的（v1、v2）是正式结论，其余是临时运行。"],
-      ["追踪", "智能体的一次执行，由 span 组成：规划 → 工具调用 → 观测 → 生成。"],
+      ["追踪", "智能体的一次执行，由 span 组成：规划 → 工具调用 → 观测 → 记忆 → 护栏 → 生成。"],
       ["评分", "对一条追踪的结论，来源有四种：规则、LLM、归因、人工。"],
       ["归因层", "失败出在哪一层：L0 环境 / L1 规划 / L2 工具选型 / L3 参数 / L4 结果解读 / L5 检索 / L6 护栏。"],
       ["不一致 ≠", "规则裁判和 LLM 裁判结论相反，最值得人看。"],
