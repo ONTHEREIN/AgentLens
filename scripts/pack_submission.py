@@ -30,7 +30,7 @@ from agentlens.freeze import DIAGNOSTIC_FILENAME, FROZEN_FILENAME, FrozenError, 
 from scripts import red_proof  # noqa: E402
 
 DIST = ROOT / "dist"
-NAME = "AgentLens-提交包"
+NAME = "AI智能体测试挑战赛-AgentLens"
 # 红证证据与名单：名单是权威，证据按 <kind>/<case_id>__turnN/ 组织
 EVIDENCE_DIR = ROOT / "notes" / "evidence"
 RED_PROOF_LIST = ROOT / "scripts" / "red-proof-expected.json"

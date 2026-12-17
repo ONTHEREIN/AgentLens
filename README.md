@@ -20,7 +20,7 @@ pip install -r requirements.txt
 python -m agentlens validate cases/onegzus/                            # 只校验用例（fail fast，报文件+行号）
 python -m agentlens run cases/                                         # 内置桩对象 5 条种子用例：3 PASS / 2 FAIL
 python -m agentlens run cases/onegzus/ --adapter onegzus --llm-judge   # 软帮手真实录制回放（69 条，不联网）
-python -m agentlens run cases/library/ --adapter library --llm-judge   # 接入示例 1：馆藏助手（11 条）
+python -m agentlens run cases/library/ --adapter library --llm-judge   # 接入示例 1：馆藏助手（13 条）
 python -m agentlens run cases/dsh/     --adapter dsh     --llm-judge   # 接入示例 2：DeepSeek Harness（10 条）
 python -m agentlens compare <基线 run_id> <本次 run_id>                 # 基线门禁（新增失败或 p90 涨超 20% 退出码 1）
 python -m agentlens report <run_id> [--baseline <run_id>]              # 生成自包含 HTML 报告
@@ -82,6 +82,7 @@ python -m agentlens schema                                             # 导出 
 | `retrieve` | 召回了哪些 chunk、分数多少 | L5 |
 | `generate` | 答案是否忠实于观测证据 | L4 |
 | `guardrail` | 该拒的拒了吗、不该拒的误拒了吗 | L6 |
+| `memory` | 记忆读取/写入与多轮状态是否一致 | L1 / L4 |
 
 **没有分 span，归因就只能靠 LLM 猜；靠猜的归因不可信。**
 
@@ -150,7 +151,7 @@ AgentLens/
 | 被测对象 | 类型 | 用例数 | 回放结果 |
 |---|---|---|---|
 | **软帮手（OneGZUS）** | 真实校园助手智能体（`deepseek-flash` + 6 个只读工具） | 354 条（人工 69 + 改写 272 + 故障 13） | 发现 13 条真实缺陷，修复 D-012 并过门禁 |
-| **馆藏助手（`library`）** | 接入示例 1：包一层模型函数做录制 / 回放，事件转 span | 11 条（覆盖七维度） | 10 PASS / 1 FAIL（L6 护栏绕过；其中 1 条用例声明了计划豁免） |
+| **馆藏助手（`library`）** | 接入示例 1：包一层模型函数做录制 / 回放，事件转 span | 13 条（15 行，覆盖七维度） | 11 PASS / 2 FAIL / 2 SKIP（可靠性分 84.6；2 条失败均归 L6，其中 1 条用例声明了计划豁免） |
 | **DeepSeek Harness（`dsh`）** | 接入示例 2：不改源码，headless 运行后解析会话日志转 span | 10 条（覆盖七维度） | 10 PASS / 0 FAIL |
 | **CampusCopilot** | 内置确定性桩对象（刻意保留 L1 / L2 / L6 三类缺陷） | 5 条种子 | 3 PASS / 2 FAIL（自检基线） |
 
