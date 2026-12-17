@@ -42,6 +42,7 @@ SUITES: dict[str, tuple[str, str, bool]] = {
     "faults": ("cases/faults", "onegzus", True),
     "calibration": ("cases/calibration", "onegzus", True),
     "library": ("cases/library", "library", True),
+    "multiturn": ("cases/multiturn", "library", True),
     "dsh": ("cases/dsh", "dsh", True),
 }
 ONEGZUS_SUITES = {"onegzus", "generated", "faults", "calibration"}
@@ -143,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--suites", action="append", default=None,
                     help=f"指定套件（逗号分隔，默认全部）：{', '.join(SUITES)}")
     ap.add_argument("--skip-onegzus", action="store_true",
-                    help="跳过依赖 GZUS-PRO-agent 的套件，仅跑 seed / library / dsh")
+                    help="跳过依赖 GZUS-PRO-agent 的套件，仅跑 seed / library / multiturn / dsh")
     ap.add_argument("--onegzus-dir", type=Path, default=None,
                     help="显式指定 GZUS-PRO-agent 根目录或其 services/api 目录")
     ap.add_argument("--out", type=Path, default=None,
