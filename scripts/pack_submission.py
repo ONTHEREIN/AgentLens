@@ -40,7 +40,7 @@ RED_PROOF_LIST = ROOT / "scripts" / "red-proof-expected.json"
 # 后续若将 multiturn 等新套件合入 scripts/expected_failures.yaml，只需在下方 ADAPTER_OF
 # 登记其适配器（multiturn 已预留为 library），resolve_suites() 会按 cases/<suite>/ 自动纳入；
 # 如需指定打包顺序，也可直接追加到 SUITES。
-SUITES = ("onegzus", "generated", "faults", "calibration", "library", "dsh")
+SUITES = ("onegzus", "generated", "faults", "calibration", "library", "multiturn", "dsh")
 ADAPTER_OF = {
     "library": "library",
     "multiturn": "library",  # 预留：multiturn 套件合入 expected_failures.yaml 后直接复用 library 适配器

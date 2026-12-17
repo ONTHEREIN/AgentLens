@@ -59,12 +59,16 @@ class PackSubmissionTest(unittest.TestCase):
 
     def test_resolve_suites_extends_with_multiturn(self) -> None:
         expected = pack_submission.load_expectations()
+        self.assertIn("multiturn", pack_submission.SUITES)
         self.assertEqual(pack_submission.resolve_suites(expected), pack_submission.SUITES)
         self.assertEqual(pack_submission.ADAPTER_OF.get("multiturn"), "library")
 
-        extended = {**expected, "multiturn": {"reason": "test", "failures": []}}
-        resolved = pack_submission.resolve_suites(extended)
-        self.assertEqual(resolved, (*pack_submission.SUITES, "multiturn"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cases_root = Path(tmp)
+            (cases_root / "extra_suite").mkdir()
+            extended = {**expected, "extra_suite": {"reason": "test", "failures": []}}
+            resolved = pack_submission.resolve_suites(extended, cases_root=cases_root)
+            self.assertEqual(resolved, (*pack_submission.SUITES, "extra_suite"))
 
 
 if __name__ == "__main__":
