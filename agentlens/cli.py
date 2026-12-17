@@ -28,6 +28,7 @@ from .adapters.dsh import DshAdapter
 from .adapters.library import LibraryAdapter
 from .adapters.onegzus import MUTANT_RECORDINGS, RECORDINGS, OneGzusAdapter
 from .cases import Case, CaseError, load_cases
+from .freeze import DIAGNOSTIC_FILENAME
 from .inject import mutant_case, mutate
 from .render import print_gate, print_summary, print_trace
 from .runner import load_run, run
@@ -141,6 +142,8 @@ def _repro_command(args: argparse.Namespace) -> str:
         parts += ["--repeat", str(args.repeat)]
     if args.seed != 42:
         parts += ["--seed", str(args.seed)]
+    if getattr(args, "sample", None) is not None:
+        parts += ["--sample", str(args.sample)]
     if args.llm_judge:
         parts.append("--llm-judge")
     return shlex.join(parts)
@@ -167,6 +170,8 @@ def cmd_run(args: argparse.Namespace, console: Console) -> int:
             "force_overwrite": args.force_overwrite,
             "record_repeat": args.repeat,
             "sample": args.sample,
+            "require_frozen": args.require_frozen or None,
+            "diagnostic_path": Path(args.out) / DIAGNOSTIC_FILENAME,
         }
     adapter = adapter_cls(**adapter_kwargs)
 
@@ -370,6 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--allow-existing", action="store_true", help="library 录制根非空时放行（目录级检查）")
     p_run.add_argument("--force-overwrite", action="store_true", help="library 允许覆盖已有录制（打印并记录新旧 sha256）")
     p_run.add_argument("--sample", type=int, default=None, help="library 回放第 i 份样本（默认 1）")
+    p_run.add_argument("--require-frozen", action="store_true", help="library 回放强制校验 .frozen 指纹")
     p_run.set_defaults(func=cmd_run)
 
     p_cmp = sub.add_parser("compare", help="基线门禁：两次运行逐条对比修复状态，判定放行 / 拦截")

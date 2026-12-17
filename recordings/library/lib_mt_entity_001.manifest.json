@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_mt_entity_001",
+ "samples": [
+  {
+   "file": "lib_mt_entity_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "1185773c21ff91f5",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T02:24:00+08:00",
+   "sample": 1,
+   "sha256": "1cecce35c2ec2318616e05e5d529586d404301dafce74a6661d2ccac7091aa9b"
+  }
+ ]
+}

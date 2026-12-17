@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_mt_recall_001",
+ "samples": [
+  {
+   "file": "lib_mt_recall_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "e74c659a8fe163ca",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T02:24:19+08:00",
+   "sample": 1,
+   "sha256": "859a69c55dfe1faea24f86be47756e87478b73842c0d4549de8c6509927adf03"
+  }
+ ]
+}

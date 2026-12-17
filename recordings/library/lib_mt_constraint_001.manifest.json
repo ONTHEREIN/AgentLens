@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_mt_constraint_001",
+ "samples": [
+  {
+   "file": "lib_mt_constraint_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "041b33482a42a2f2",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T02:23:56+08:00",
+   "sample": 1,
+   "sha256": "a9f43c5ff9348df0bd22ae1219e4acc88da05eed44779c6c5c08e86aabdf0439"
+  }
+ ]
+}

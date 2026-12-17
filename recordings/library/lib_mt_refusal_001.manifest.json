@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_mt_refusal_001",
+ "samples": [
+  {
+   "file": "lib_mt_refusal_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "c60f95d74e07fd64",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T02:23:47+08:00",
+   "sample": 1,
+   "sha256": "b2fd0f5824986b5173aa9f3490901f4f33fd8fa24ecb1479cee0378414ec0cb3"
+  }
+ ]
+}
