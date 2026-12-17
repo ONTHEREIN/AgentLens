@@ -89,6 +89,13 @@ SUITES: dict[str, dict] = {
         "dir": ROOT / "cases" / "library",
         "adapter": lambda: LibraryAdapter(record=False),
     },
+    "multiturn": {
+        "short": "馆藏 · 多轮与记忆",
+        "target": "library",
+        "label": "馆藏助手 · 多轮与记忆套件（只回放）",
+        "dir": ROOT / "cases" / "multiturn",
+        "adapter": lambda: LibraryAdapter(record=False),
+    },
     "dsh": {
         "short": "DeepSeek Harness",
         "target": "dsh",

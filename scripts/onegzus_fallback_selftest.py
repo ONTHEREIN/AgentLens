@@ -140,7 +140,7 @@ def test_reproduce_offline_script() -> None:
         assert summary_path.is_file()
         data = json.loads(summary_path.read_text(encoding="utf-8"))
         suites = {s["suite"]: s for s in data["suites"]}
-        assert set(suites) == {"seed", "library", "dsh"}, suites
+        assert set(suites) == {"seed", "library", "multiturn", "dsh"}, suites
         for s in suites.values():
             assert s["report"] and Path(s["report"]).is_file(), s
 
