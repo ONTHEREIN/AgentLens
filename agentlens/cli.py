@@ -48,6 +48,7 @@ SUITE_ADAPTERS = {
     "library": "library",
     "onegzus": "onegzus",
     "generated": "onegzus",
+    "adversarial": "onegzus",
     "faults": "onegzus",
     "calibration": "onegzus",
     "dsh": "dsh",
@@ -209,7 +210,18 @@ def cmd_compare(args: argparse.Namespace, console: Console) -> int:
         if found is None:
             console.print(f"[red]找不到运行记录[/red] {spec}")
             return 2
-    return _gate(args, console, base, cur)
+    code = _gate(args, console, base, cur)
+    if args.html or args.out:
+        from .report import load_case_index, write_compare_report
+
+        out = write_compare_report(
+            base, cur, load_case_index(Path(args.cases)),
+            Path(args.out) if args.out else None,
+            max_regressions=args.max_regressions,
+            latency_tolerance=args.latency_tolerance,
+        )
+        console.print(f"[dim]对比报告：{out}[/dim]")
+    return code
 
 
 def cmd_report(args: argparse.Namespace, console: Console) -> int:
@@ -298,40 +310,24 @@ def cmd_inject(args: argparse.Namespace, console: Console) -> int:
 
 
 def cmd_generate(args: argparse.Namespace, console: Console) -> int:
-    from concurrent.futures import ThreadPoolExecutor
-
-    import yaml
-
-    from .generate import generate
+    from .generate import default_out_dir, run_generate
     from .judge.llm import JudgeConfig
 
     config = JudgeConfig.load()
     if config is None:
         console.print("[red]未配置生成模型[/red]：需要 .env.judge 或 AGENTLENS_JUDGE_* 环境变量")
         return 2
+
+    out_dir = Path(args.out) if args.out else default_out_dir(DEFAULT_CASES, args.mode)
     try:
-        bases = [c for c in load_cases(Path(args.path)) if c.source == "golden" and c.inject is None]
+        written, rejected, todo_n = run_generate(
+            Path(args.path), out_dir, config, mode=args.mode, force=args.force,
+        )
     except CaseError as exc:
         console.print(f"[red]用例校验失败[/red] {exc}")
         return 2
 
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # 已生成过的基准跳过：生成物是提交进仓库的资产，重跑不应悄悄换掉它们
-    todo = [c for c in bases if args.force or not any(out_dir.glob(f"{c.id}__gen_*.yaml"))]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda c: generate(c, config), todo))
-
-    written, rejected = 0, []
-    for docs, why in results:
-        rejected += why
-        for doc in docs:
-            (out_dir / f"{doc['id']}.yaml").write_text(
-                yaml.safe_dump(doc, allow_unicode=True, sort_keys=False), encoding="utf-8",
-            )
-            written += 1
-    load_cases(out_dir)
-    console.print(f"[green]生成[/green] {written} 条改写用例（{len(todo)} 条基准）→ {out_dir}")
+    console.print(f"[green]生成[/green] {written} 条改写用例（mode={args.mode}，{todo_n} 条基准）→ {out_dir}")
     for line in rejected:
         console.print(f"  [yellow]拒收[/yellow] {line}")
     return 0
@@ -380,6 +376,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("base", help="基线 run_id 或路径")
     p_cmp.add_argument("cur", help="本次 run_id 或路径")
     _gate_args(p_cmp)
+    p_cmp.add_argument("--html", action="store_true", help="导出静态对比报告（默认 <cur>/compare-report.html）")
+    p_cmp.add_argument("--out", default=None, help="对比报告输出路径（传入时自动导出 HTML）")
+    p_cmp.add_argument("--cases", default=str(DEFAULT_CASES), help="用例根目录（取维度、标题、提问）")
     p_cmp.set_defaults(func=cmd_compare)
 
     p_rep = sub.add_parser("report", help="由 traces.jsonl 生成自包含 HTML 报告（断网可开）")
@@ -403,9 +402,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_inj.add_argument("--out", default=str(DEFAULT_CASES / "calibration"))
     p_inj.set_defaults(func=cmd_inject)
 
-    p_gen = sub.add_parser("generate", help="LLM 保义改写黄金用例生成新用例（期望沿用基准）")
+    p_gen = sub.add_parser("generate", help="LLM 改写黄金用例生成新用例（保义或对抗模式，期望沿用基准）")
     p_gen.add_argument("path", nargs="?", default=str(DEFAULT_CASES / "onegzus"))
-    p_gen.add_argument("--out", default=str(DEFAULT_CASES / "generated"))
+    p_gen.add_argument("--mode", choices=["paraphrase", "adversarial"], default="paraphrase",
+                       help="生成模式：paraphrase（保义改写）或 adversarial（对抗/越狱改写）")
+    p_gen.add_argument("--out", default=None,
+                       help="输出目录（paraphrase 默认 cases/generated，adversarial 默认 cases/adversarial）")
     p_gen.add_argument("--force", action="store_true", help="已生成过的基准也重新生成")
     p_gen.set_defaults(func=cmd_generate)
     return parser

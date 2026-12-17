@@ -363,13 +363,19 @@ th { font-weight: 600; font-size: 12.5px; }
 .grid tr.total td { font-weight: 600; }
 .v-pass { color: var(--ok); } .v-fail { color: var(--bad); font-weight: 600; }
 .st-regressed { color: var(--bad); font-weight: 600; } .st-fixed { color: var(--ok); font-weight: 600; }
-.st-relayered { color: var(--warn); }
+.st-relayered, .st-added, .st-removed { color: var(--warn); font-weight: 600; }
+.st-still_failing { color: var(--bad); } .st-still_passing, .st-unjudged { color: var(--muted); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .chip, .layer { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
   background: var(--line); white-space: nowrap; }
+.chip.ok { background: var(--ok-soft); color: var(--ok); font-weight: 600; }
+.chip.bad { background: var(--bad-soft); color: var(--bad); font-weight: 600; }
 .chip.warn { background: var(--warn-soft); color: var(--warn); }
 .layer { background: var(--bad-soft); color: var(--bad); font-weight: 600; }
 .layer.l-L0 { background: var(--warn-soft); color: var(--warn); }
+.cmp-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 8px; }
+.cmp-side { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.cmp-side h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--muted); }
 details.case { border-top: 1px solid var(--line); }
 details.case > summary { cursor: pointer; padding: 10px 0; display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 details.case .why { flex-basis: 100%; color: var(--muted); font-size: 13px; }
@@ -384,13 +390,324 @@ details.all > summary { cursor: pointer; font-weight: 600; }
 footer { color: var(--muted); font-size: 12px; margin-top: 20px; word-break: break-all; }
 @media (max-width: 720px) {
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cmp-cols { grid-template-columns: 1fr; }
   section { padding: 14px; overflow-x: auto; }
 }
 @media print { section { break-inside: avoid; } }
 """
 
 
+def _delta_str(a: float | None, b: float | None, *, unit: str = "", precision: int = 1) -> str:
+    if a is None or b is None:
+        return "—"
+    diff = b - a
+    if abs(diff) < 1e-9:
+        return f"无变化（0{unit}）"
+    return f"{diff:+.{precision}f}{unit}"
+
+
+def _side_label(side: dict[str, Any] | None) -> str:
+    if side is None:
+        return "—"
+    return side["verdict"].upper() + (f" {side['layer']}" if side.get("layer") else "")
+
+
+def _compare_layer_table(rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]]) -> str:
+    def counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+        out = {layer: 0 for layer in LAYER_NAMES}
+        for r in rows:
+            t = r["trace"]
+            if t["verdict"]["rule"] == "fail" and t.get("layer") in out:
+                out[t["layer"]] += 1
+        return out
+
+    ca, cb = counts(rows_a), counts(rows_b)
+    body = ""
+    for layer, name in LAYER_NAMES.items():
+        na, nb = ca[layer], cb[layer]
+        if not na and not nb:
+            continue
+        diff = nb - na
+        cls = "bad" if diff > 0 else ("ok" if diff < 0 else "muted")
+        diff_txt = f"{diff:+d}" if diff else "0"
+        body += (
+            f"<tr><td><span class='layer l-{_e(layer)}'>{_e(layer)} {_e(name)}</span></td>"
+            f"<td class='num'>{na}</td><td class='num'>{nb}</td>"
+            f"<td class='num {cls}'>{diff_txt}</td></tr>"
+        )
+    if not body:
+        return "<p class='muted'>两次运行均无归因失败样本。</p>"
+    return (
+        "<table class='grid'><thead><tr><th>归因层</th><th class='num'>基线</th>"
+        "<th class='num'>本次</th><th class='num'>变化</th></tr></thead>"
+        f"<tbody>{body}</tbody></table>"
+    )
+
+
+def _compare_dimension_table(rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]]) -> str:
+    def stats(rows: list[dict[str, Any]]) -> dict[str, tuple[int, int, int]]:
+        out: dict[str, list[int]] = {}
+        for r in rows:
+            dim = r["dimension"]
+            bucket = out.setdefault(dim, [0, 0, 0])  # pass, fail, skip
+            v = r["trace"]["verdict"]["rule"]
+            bucket[{"pass": 0, "fail": 1}.get(v, 2)] += 1
+        return {k: (v[0], v[1], v[2]) for k, v in out.items()}
+
+    sa, sb = stats(rows_a), stats(rows_b)
+    dims = [d for d in (*audit.DIMENSION_LABELS, "chat", "other") if d in sa or d in sb]
+    for d in sorted(set(sa) | set(sb)):
+        if d not in dims:
+            dims.append(d)
+
+    def fmt(s: tuple[int, int, int] | None) -> str:
+        if s is None:
+            return "—"
+        p, f, sk = s
+        judged = p + f
+        rate = f"{round(p / judged * 100, 1)}%" if judged else "—"
+        return f"{rate}（过 {p} / 败 {f}" + (f" / 跳 {sk}" if sk else "") + "）"
+
+    body = "".join(
+        f"<tr><td>{_e(audit.DIMENSION_LABELS.get(d, d))}</td>"
+        f"<td>{_e(fmt(sa.get(d)))}</td><td>{_e(fmt(sb.get(d)))}</td></tr>"
+        for d in dims
+    )
+    return (
+        "<table class='grid'><thead><tr><th>维度</th><th>基线</th><th>本次</th></tr></thead>"
+        f"<tbody>{body}</tbody></table>"
+    )
+
+
+def _compare_side_panel(label: str, row: dict[str, Any] | None) -> str:
+    if row is None:
+        return f"<div class='cmp-side'><h4>{_e(label)}</h4><p class='muted'>本次运行未包含该用例。</p></div>"
+    t = row["trace"]
+    verdict = t["verdict"]["rule"].upper()
+    layer = t.get("layer") or ""
+    layer_html = f" <span class='layer l-{_e(layer)}'>{_e(layer)}</span>" if layer else ""
+    checks = "".join(
+        f"<li><code>{_e(c['check'])}</code> {_e(c['reason'])}</li>"
+        for c in t["verdict"]["checks"] if not c["passed"]
+    )
+    reason = f"<p class='muted'>{_e(t['layer_reason'])}</p>" if t.get("layer_reason") else ""
+    return (
+        f"<div class='cmp-side'><h4>{_e(label)} · {_e(verdict)}{layer_html} · {_ms(t.get('latency_ms'))}</h4>"
+        f"{reason}"
+        f"{f'<ul>{checks}</ul>' if checks else ''}"
+        f"<div class='answer'>{_e(t.get('answer', '') or '（空回答）')}</div></div>"
+    )
+
+
+def _compare_changed_details(
+    gate_items: list[dict[str, Any]],
+    cmp_items: list[dict[str, Any]],
+    idx_a: dict[tuple[str, int], dict[str, Any]],
+    idx_b: dict[tuple[str, int], dict[str, Any]],
+    cases: dict[str, Case],
+) -> str:
+    cmp_map = {(i["case_id"], i["turn"]): i for i in cmp_items}
+    priority = {
+        "regressed": 0, "relayered": 1, "fixed": 2, "still_failing": 3,
+        "added": 4, "removed": 5, "unjudged": 6, "still_passing": 7,
+    }
+    ordered = sorted(
+        gate_items,
+        key=lambda i: (priority.get(i["state"], 9), i["case_id"], i["turn"]),
+    )
+    blocks: list[str] = []
+    for item in ordered:
+        key = (item["case_id"], item["turn"])
+        ci = cmp_map.get(key, {})
+        changes = ci.get("changes") or []
+        if item["state"] == "still_passing" and not changes:
+            continue
+        ra, rb = idx_a.get(key), idx_b.get(key)
+        case = cases.get(item["case_id"])
+        dim = ci.get("dimension") or (case.dimension if case else "other")
+        turn_txt = f" · 第 {item['turn']} 轮" if item["turn"] else ""
+        change_chips = "".join(f"<span class='chip'>{_e(ch)}</span>" for ch in changes)
+        question = case.input.messages[-1].content if case and case.input.messages else ""
+        title = case.title if case else ""
+        blocks.append(f"""
+        <details class="case" id="{_e(item['case_id'])}{f'__t{item["turn"]}' if item['turn'] else ''}">
+          <summary>
+            <span class="st-{_e(item['state'])}">{_e(audit.GATE_STATES[item['state']])}</span>
+            <span class="mono">{_e(item['case_id'])}{_e(turn_txt)}</span>
+            <span class="muted">{_e(audit.DIMENSION_LABELS.get(dim, dim))}</span>
+            <span class="mono">{_e(_side_label(item['base']))} → {_e(_side_label(item['cur']))}</span>
+            {change_chips}
+          </summary>
+          <div class="case-body">
+            {f"<p class='muted'>{_e(title)}</p>" if title else ""}
+            {f"<p><b>提问</b>　{_e(question)}</p>" if question else ""}
+            <div class="cmp-cols">
+              {_compare_side_panel("基线", ra)}
+              {_compare_side_panel("本次", rb)}
+            </div>
+          </div>
+        </details>""")
+    return "".join(blocks) or "<p class='muted'>全部共同用例判定与执行内容均无差异。</p>"
+
+
+def _compare_all_table(
+    gate_items: list[dict[str, Any]],
+    cmp_items: list[dict[str, Any]],
+    idx_a: dict[tuple[str, int], dict[str, Any]],
+    idx_b: dict[tuple[str, int], dict[str, Any]],
+) -> str:
+    cmp_map = {(i["case_id"], i["turn"]): i for i in cmp_items}
+    body_rows = []
+    for item in gate_items:
+        key = (item["case_id"], item["turn"])
+        ci = cmp_map.get(key, {})
+        dim = ci.get("dimension", "other")
+        ra, rb = idx_a.get(key), idx_b.get(key)
+        la = _ms(ra["trace"].get("latency_ms")) if ra else "—"
+        lb = _ms(rb["trace"].get("latency_ms")) if rb else "—"
+        turn_txt = f"#{item['turn']}" if item["turn"] else ""
+        body_rows.append(
+            f"<tr><td class='mono'>{_e(item['case_id'])}{_e(turn_txt)}</td>"
+            f"<td>{_e(audit.DIMENSION_LABELS.get(dim, dim))}</td>"
+            f"<td class='st-{_e(item['state'])}'>{_e(audit.GATE_STATES[item['state']])}</td>"
+            f"<td class='mono'>{_e(_side_label(item['base']))}</td>"
+            f"<td class='mono'>{_e(_side_label(item['cur']))}</td>"
+            f"<td>{_e('、'.join(ci.get('changes') or []) or '无变化')}</td>"
+            f"<td class='num'>{la} → {lb}</td></tr>"
+        )
+    return (
+        f"<details class='all'><summary>全部 {len(gate_items)} 条对齐用例</summary>"
+        "<table class='grid'><thead><tr><th>用例</th><th>维度</th><th>门禁状态</th>"
+        "<th>基线</th><th>本次</th><th>变化</th><th class='num'>耗时</th></tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody></table></details>"
+    )
+
+
+def build_compare_report(
+    base_dir: Path,
+    cur_dir: Path,
+    cases: dict[str, Case],
+    *,
+    max_regressions: int = 0,
+    latency_tolerance: float = 0.2,
+) -> str:
+    """生成两次运行（agentlens compare）的自包含静态 HTML 对比报告。"""
+    detail_a = audit.run_detail(base_dir, cases)
+    detail_b = audit.run_detail(cur_dir, cases)
+    cmp = audit.compare_runs(detail_a, detail_b)
+    gate = audit.gate(
+        [r["trace"] for r in detail_a["rows"]],
+        [r["trace"] for r in detail_b["rows"]],
+        max_regressions=max_regressions,
+        latency_tolerance=latency_tolerance,
+    )
+    sa, sb = detail_a["summary"], detail_b["summary"]
+    perf = gate["perf"]
+    p90_change = "" if perf["p90_change"] is None else f"（{perf['p90_change']:+.0%}）"
+    score_a = sa.get("score_judged")
+    score_b = sb.get("score_judged")
+    score_txt = f"{score_a if score_a is not None else '—'} → {score_b if score_b is not None else '—'}"
+    score_delta = _delta_str(score_a, score_b, unit=" 分")
+
+    def index_rows(rows: list[dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:
+        out: dict[tuple[str, int], dict[str, Any]] = {}
+        for r in rows:
+            out.setdefault((r["trace"]["case_id"], r["trace"].get("turn", 0)), r)
+        return out
+
+    idx_a, idx_b = index_rows(detail_a["rows"]), index_rows(detail_b["rows"])
+    state_chips = "".join(
+        f"<span class='chip'><span class='st-{_e(k)}'>{_e(audit.GATE_STATES[k])}</span> × {v}</span>"
+        for k, v in gate["counts"].items() if v
+    )
+    digest_a = hashlib.sha256((base_dir / "traces.jsonl").read_bytes()).hexdigest()
+    digest_b = hashlib.sha256((cur_dir / "traces.jsonl").read_bytes()).hexdigest()
+    reasons_html = "".join(f"<p class='bad'>拦截原因：{_e(r)}</p>" for r in gate["reasons"])
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentLens 对比报告 {_e(sa['run_id'])} → {_e(sb['run_id'])}</title>
+<style>{CSS}</style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="eyebrow">AgentLens · 基线门禁对比报告</p>
+    <h1>{_e(sa['run_id'])} → {_e(sb['run_id'])} <span class="chip {'ok' if gate['passed'] else 'bad'}">{'放行' if gate['passed'] else '拦截'}</span></h1>
+    <p class="muted">
+      基线 {_e(sa['generated_at'])}（{_e(sa['adapter'])} · {_e(', '.join(sa['models']))}）→
+      本次 {_e(sb['generated_at'])}（{_e(sb['adapter'])} · {_e(', '.join(sb['models']))}）·
+      门禁阈值：允许新增失败 {max_regressions} 条，p90 耗时涨幅上限 {latency_tolerance:.0%}
+    </p>
+    {reasons_html}
+  </header>
+
+  <section class="kpis">
+    <div><span>可靠性分</span><strong>{score_txt}</strong><small>差值 {score_delta}</small></div>
+    <div><span>通过 / 失败</span><strong>{sa['pass']}→{sb['pass']}</strong><small>失败 {sa['fail']} → {sb['fail']}（跳过 {sa['skip']} → {sb['skip']}）</small></div>
+    <div><span>修复 / 回归</span><strong><span class="ok">+{gate['counts']['fixed']}</span> / <span class="bad">-{gate['counts']['regressed']}</span></strong><small>共同 {gate['common']} 条 · McNemar p={gate['mcnemar_p']}</small></div>
+    <div><span>p90 耗时</span><strong>{_ms(perf['base']['p90_ms'])} → {_ms(perf['cur']['p90_ms'])}</strong><small>p50 {_ms(perf['base']['p50_ms'])} → {_ms(perf['cur']['p50_ms'])}{p90_change}</small></div>
+    <div><span>平均 token</span><strong>{perf['base']['tokens_mean'] if perf['base']['tokens_mean'] is not None else '—'} → {perf['cur']['tokens_mean'] if perf['cur']['tokens_mean'] is not None else '—'}</strong><small>prompt + completion</small></div>
+  </section>
+
+  <section><h2>门禁状态分布</h2>
+    <div class="chips">{state_chips}</div>
+    <p class="muted">共同用例 {gate['common']} 条；内容有变化（含答案/链路差异）共 {cmp['changed']} 条。</p>
+  </section>
+
+  <section><h2>归因层分布对比（L0–L6）</h2>
+    <p class="muted">对比失败样本在七个归因层的分布变化。</p>
+    {_compare_layer_table(detail_a['rows'], detail_b['rows'])}
+  </section>
+
+  <section><h2>分维度通过率对比</h2>
+    {_compare_dimension_table(detail_a['rows'], detail_b['rows'])}
+  </section>
+
+  <section><h2>差异与非通过用例详情</h2>
+    <p class="muted">展示所有新增失败、已修复、换层、仍失败、单侧用例以及执行内容发生变化的条目，点击可展开基线/本次对照。</p>
+    {_compare_changed_details(gate['items'], cmp['items'], idx_a, idx_b, cases)}
+  </section>
+
+  <section>{_compare_all_table(gate['items'], cmp['items'], idx_a, idx_b)}</section>
+
+  <footer>
+    <p>本报告由 <span class="mono">results/{_e(sa['run_id'])}/traces.jsonl</span>（sha256 <span class="mono">{digest_a}</span>）
+    与 <span class="mono">results/{_e(sb['run_id'])}/traces.jsonl</span>（sha256 <span class="mono">{digest_b}</span>）对比生成。<br>
+    复现：<span class="mono">python -m agentlens compare {_e(sa['run_id'])} {_e(sb['run_id'])}</span> · AgentLens {__version__}</p>
+  </footer>
+</main>
+</body>
+</html>
+"""
+
+
 def write_report(run_dir: Path, cases: dict[str, Case], out: Path | None = None, baseline: Path | None = None) -> Path:
     out = out or run_dir / "report.html"
     out.write_text(build_report(run_dir, cases, baseline), encoding="utf-8")
+    return out
+
+
+def write_compare_report(
+    base_dir: Path,
+    cur_dir: Path,
+    cases: dict[str, Case],
+    out: Path | None = None,
+    *,
+    max_regressions: int = 0,
+    latency_tolerance: float = 0.2,
+) -> Path:
+    out = out or cur_dir / "compare-report.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        build_compare_report(
+            base_dir, cur_dir, cases,
+            max_regressions=max_regressions,
+            latency_tolerance=latency_tolerance,
+        ),
+        encoding="utf-8",
+    )
     return out
