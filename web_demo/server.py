@@ -19,9 +19,10 @@ import os
 import re
 import sys
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -42,12 +43,23 @@ WEB_DIR = Path(__file__).resolve().parent / "static"
 RESULTS_DIR = ROOT / "results"
 LABELS_FILE = ROOT / "reviews" / "labels.jsonl"
 QUEUES_FILE = ROOT / "reviews" / "queues.json"
+LOOPS_DIR = ROOT / "reviews" / "loops"
 DEFECTS_FILE = ROOT / "docs" / "缺陷清单.md"
 # 软帮手线上对话日志（聊天页每轮一行），审计台按天读成 chat-<日期> 运行
 CHAT_DIR = Path(os.environ.get(
     "ONEGZUS_TRACE_DIR", ROOT.parent / "GZUS-PRO-agent" / "services" / "api" / "data" / "traces",
 ))
 RUN_ID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+DEFECT_ID = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]{0,63}$")
+VERDICT_ALIASES = {
+    "fixed": "fixed",
+    "fluctuation": "fluctuation",
+    "fluctuated": "fluctuation",
+    "regression": "regression",
+    "regressed": "regression",
+    "inconclusive": "inconclusive",
+    "insufficient": "inconclusive",
+}
 
 # 用例集：目录 + 被测对象。onegzus 在页面上只回放，绝不重新录制（录制会调用真实模型）
 SUITES: dict[str, dict] = {
@@ -129,6 +141,7 @@ SYSTEM_QUEUE_NAMES = {
 }
 
 RUN_LOCK = threading.Lock()
+LOOPS_LOCK = threading.Lock()
 
 
 def defect_catalog() -> list[dict]:
@@ -137,6 +150,147 @@ def defect_catalog() -> list[dict]:
         return []
     rows = re.findall(r"^\| (D-\d{3}) \| (L\d) \| (\S+) \| ([^|]+?) \|", DEFECTS_FILE.read_text(encoding="utf-8"), re.M)
     return [{"id": d, "layer": layer, "severity": sev, "title": title} for d, layer, sev, title in rows]
+
+
+def _normalize_verdict(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    key = value.strip().lower()
+    if not key:
+        return None
+    return VERDICT_ALIASES.get(key, value.strip())
+
+
+def _normalize_defect(raw: dict, fallback_id: str, catalog_entry: dict | None = None) -> dict:
+    """将单条闭环记录与 catalog 元信息合并，并归一化裁决枚举；未发生的阶段保持缺席/None。"""
+    rec = dict(raw)
+    defect_id = str(raw.get("id") or fallback_id)
+    cat = catalog_entry or {}
+
+    attribution = rec.get("attribution") if isinstance(rec.get("attribution"), dict) else None
+    verification = dict(rec["verification"]) if isinstance(rec.get("verification"), dict) else None
+
+    if verification is not None and "verdict" in verification:
+        verification["verdict"] = _normalize_verdict(verification.get("verdict"))
+        rec["verification"] = verification
+
+    verdict = _normalize_verdict(raw.get("verdict"))
+    if verdict is None and verification is not None:
+        verdict = _normalize_verdict(verification.get("verdict"))
+    if verification is not None and verification.get("verdict") is None and verdict is not None:
+        verification["verdict"] = verdict
+        rec["verification"] = verification
+
+    rec["id"] = defect_id
+    rec["title"] = raw.get("title") or cat.get("title")
+    rec["object"] = raw.get("object") or ("软帮手" if cat else None)
+    rec["layer"] = raw.get("layer") or (attribution.get("layer") if attribution else None) or cat.get("layer")
+    rec["severity"] = raw.get("severity") or cat.get("severity")
+    rec["round"] = raw.get("round")
+    rec["verdict"] = verdict
+    rec["discovered_at"] = raw.get("discovered_at")
+    rec["updated_at"] = raw.get("updated_at")
+    return rec
+
+
+def list_defects(loops_dir: Path | None = None) -> list[dict]:
+    """合并 reviews/loops/*.json 与 defect_catalog()，返回前端 /api/defects 所需列表。"""
+    base_dir = LOOPS_DIR if loops_dir is None else loops_dir
+    catalog_list = defect_catalog()
+    catalog_map = {d["id"]: d for d in catalog_list}
+
+    loop_records: dict[str, dict] = {}
+    if base_dir.is_dir():
+        for path in sorted(base_dir.glob("*.json")):
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            defect_id = str(raw.get("id") or path.stem)
+            loop_records[defect_id] = _normalize_defect(raw, defect_id, catalog_map.get(defect_id))
+
+    result: list[dict] = []
+    seen: set[str] = set()
+    for d in catalog_list:
+        did = d["id"]
+        seen.add(did)
+        if did in loop_records:
+            result.append(loop_records[did])
+        else:
+            result.append({
+                "id": did,
+                "title": d["title"],
+                "object": "软帮手",
+                "layer": d["layer"],
+                "severity": d["severity"],
+                "round": None,
+                "verdict": None,
+                "discovered_at": None,
+                "updated_at": None,
+            })
+
+    for did in sorted(k for k in loop_records if k not in seen):
+        result.append(loop_records[did])
+    return result
+
+
+def approve_defect(defect_id: str, payload: dict, loops_dir: Path | None = None) -> dict:
+    """校验并落盘缺陷审批记录，返回更新后的归一化缺陷对象。"""
+    if not DEFECT_ID.fullmatch(defect_id):
+        raise ValueError("缺陷 ID 非法")
+    by = str(payload.get("by") or "").strip()
+    decision = str(payload.get("decision") or "").strip()
+    note = str(payload.get("note") or "").strip()
+    if not by or not decision:
+        raise ValueError("审批人（by）与结论（decision）不能为空")
+
+    base_dir = (LOOPS_DIR if loops_dir is None else loops_dir).resolve()
+    target = (base_dir / f"{defect_id}.json").resolve()
+    if target.parent != base_dir:
+        raise ValueError("缺陷 ID 非法")
+
+    catalog_map = {d["id"]: d for d in defect_catalog()}
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    with LOOPS_LOCK:
+        if target.is_file():
+            try:
+                raw = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"闭环文件损坏：{exc}") from exc
+            if not isinstance(raw, dict):
+                raise ValueError("闭环文件格式必须是 JSON 对象")
+        elif defect_id in catalog_map:
+            cat = catalog_map[defect_id]
+            raw = {
+                "id": defect_id,
+                "title": cat["title"],
+                "object": "软帮手",
+                "layer": cat["layer"],
+                "severity": cat["severity"],
+            }
+        else:
+            raise FileNotFoundError(f"缺陷不存在：{defect_id}")
+
+        raw["id"] = defect_id
+        raw["approval"] = {
+            "by": by,
+            "at": now_iso,
+            "decision": decision,
+            "note": note,
+        }
+        raw["updated_at"] = now_iso
+
+        base_dir.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(target)
+
+    return _normalize_defect(raw, defect_id, catalog_map.get(defect_id))
 
 
 def catalog_payload(suites: dict[str, list[Case]]) -> dict:
@@ -180,9 +334,10 @@ def execute_run(
 class AgentLensHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], suites: dict[str, list[Case]]) -> None:
+    def __init__(self, address: tuple[str, int], suites: dict[str, list[Case]], loops_dir: Path | None = None) -> None:
         super().__init__(address, AgentLensHandler)
         self.suites = suites
+        self.loops_dir = loops_dir
         self.case_index = {c.id: c for cases in suites.values() for c in cases}
         self.suite_of = {c.id: sid for sid, cases in suites.items() for c in cases}
 
@@ -383,6 +538,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_json(audit.compare_runs(*details))
         elif path == "/api/reviews":
             self._send_json(audit.agreement(audit.load_labels(LABELS_FILE)))
+        elif path == "/api/defects":
+            self._send_json({"defects": list_defects(self.server.loops_dir)})
         else:
             self._serve_static(path)
 
@@ -390,11 +547,25 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         name_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/name", path)
         queue_route = path == "/api/queues" or re.fullmatch(r"/api/queues/[0-9A-Za-z_-]{1,64}/items", path)
-        if path not in ("/api/run", "/api/reviews") and not name_route and not queue_route:
+        approve_route = path.startswith("/api/defects/") and path.endswith("/approve")
+        if path not in ("/api/run", "/api/reviews") and not name_route and not queue_route and not approve_route:
             self._send_error_json("接口不存在", 404)
             return
         payload = self._read_json_body()
         if payload is None:
+            return
+
+        if approve_route:
+            raw_id = unquote(path.removeprefix("/api/defects/").removesuffix("/approve"))
+            try:
+                defect = approve_defect(raw_id, payload, self.server.loops_dir)
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            except FileNotFoundError as exc:
+                self._send_error_json(str(exc), 404)
+                return
+            self._send_json(defect)
             return
 
         if name_route:
@@ -455,14 +626,15 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    global LABELS_FILE, QUEUES_FILE
+    global LABELS_FILE, QUEUES_FILE, LOOPS_DIR
     parser = argparse.ArgumentParser(description="AgentLens 审计台")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--labels", type=Path, default=LABELS_FILE, help="人工标注文件（试用复核流程时可指向临时文件）")
     parser.add_argument("--queues", type=Path, default=QUEUES_FILE, help="标注队列文件（试用时可指向临时文件）")
+    parser.add_argument("--loops", type=Path, default=LOOPS_DIR, help="缺陷闭环目录（试用/测试时可指向临时目录）")
     args = parser.parse_args()
-    LABELS_FILE, QUEUES_FILE = args.labels, args.queues
+    LABELS_FILE, QUEUES_FILE, LOOPS_DIR = args.labels, args.queues, args.loops
 
     try:
         suites = {sid: load_cases(spec["dir"]) for sid, spec in SUITES.items()}
