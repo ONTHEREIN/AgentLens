@@ -37,9 +37,20 @@ RED_PROOF_LIST = ROOT / "scripts" / "red-proof-expected.json"
 
 # 用例集顺序即打包顺序；预期失败改由 scripts/expected_failures.yaml 按 case id 校验，
 # 不再对总通过数 / 失败数计数。校准集看检出率 / 归因准确率，单独校验。
+# 后续若将 multiturn 等新套件合入 scripts/expected_failures.yaml，只需在下方 ADAPTER_OF
+# 登记其适配器（multiturn 已预留为 library），resolve_suites() 会按 cases/<suite>/ 自动纳入；
+# 如需指定打包顺序，也可直接追加到 SUITES。
 SUITES = ("onegzus", "generated", "faults", "calibration", "library", "dsh")
-ADAPTER_OF = {"library": "library", "dsh": "dsh"}
+ADAPTER_OF = {
+    "library": "library",
+    "multiturn": "library",  # 预留：multiturn 套件合入 expected_failures.yaml 后直接复用 library 适配器
+    "dsh": "dsh",
+}
 EXPECTED_FILE = ROOT / "scripts" / "expected_failures.yaml"
+# D-012 修复前后（onegzus 69 条：v1 20261112-0958-1278 → v2 20261112-1034-ee55）
+# 由 `agentlens compare --html --cases cases/onegzus` 导出的自包含静态门禁对比报告
+D012_COMPARE_REPORT = ROOT / "docs" / "提交包" / "d012-fix-compare-report.html"
+D012_COMPARE_REPORT_NAME = "d012-fix-compare-report.html"
 
 GZUS_FILES = [
     "services/api/pyproject.toml",
@@ -76,6 +87,22 @@ hr { border: none; border-top: 1px solid #e1e6e3; }
 
 def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, text=True, **kw)
+
+
+def resolve_suites(expected_all: dict[str, dict], *, cases_root: Path | None = None) -> tuple[str, ...]:
+    """解析本次打包的套件列表：以 SUITES 顺序为准，并自动纳管在 expected_failures.yaml 中新登记的套件。
+
+    例如后续将 `multiturn` 合入 `scripts/expected_failures.yaml` 且 `cases/multiturn/` 存在时，
+    无需改写打包逻辑即可自动纳入回放、用例拷贝与报告归档（适配器取自 ADAPTER_OF）。
+    """
+    base = cases_root or (ROOT / "cases")
+    ordered = list(SUITES)
+    seen = set(ordered)
+    for suite in expected_all:
+        if suite not in seen and (base / suite).is_dir():
+            ordered.append(suite)
+            seen.add(suite)
+    return tuple(ordered)
 
 
 def load_expectations() -> dict[str, dict]:
@@ -249,14 +276,43 @@ def git_archive(repo: Path, ref: str, dest: Path, paths: list[str] | None = None
     subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, check=True)
 
 
+_PUBLIC_SENSITIVE_PATTERNS = (
+    re.compile(r'"account":\s*"real"'),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"(?:API_KEY|SECRET_KEY|ACCESS_TOKEN)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{12,}", re.I),
+)
+
+
+def _has_sensitive_content(path: Path) -> bool:
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    return any(pat.search(text) for pat in _PUBLIC_SENSITIVE_PATTERNS)
+
+
 def check_public(pkg: Path) -> None:
-    """公开材料红线：不能带 .env、本地裁判缓存、真实账号的线上对话。"""
+    """公开材料红线：不能带 .env、本地裁判缓存、真实账号的线上对话或敏感凭据。"""
     bad = [p for p in pkg.rglob("*") if p.name.startswith(".env") or "judgements/local" in p.as_posix()]
     for traces in pkg.rglob("traces.jsonl"):
-        if re.search(r'"account":\s*"real"', traces.read_text(encoding="utf-8")):
+        if _has_sensitive_content(traces):
             bad.append(traces)
+    for html in pkg.rglob("*.html"):
+        if _has_sensitive_content(html):
+            bad.append(html)
     if bad:
         sys.exit("提交包里有不该公开的文件：\n" + "\n".join(map(str, bad)))
+
+
+def copy_compare_report(pkg: Path, *, src: Path | None = None) -> Path:
+    """将固化的 D-012 修复前后门禁对比报告拷入 05-报告/。"""
+    report_src = src or D012_COMPARE_REPORT
+    if not report_src.is_file():
+        sys.exit(f"缺少 D-012 门禁对比报告：{report_src}")
+    if _has_sensitive_content(report_src):
+        sys.exit(f"D-012 门禁对比报告未通过公开材料红线检查：{report_src}")
+    report_dir = pkg / "05-报告"
+    report_dir.mkdir(exist_ok=True)
+    dst = report_dir / D012_COMPARE_REPORT_NAME
+    shutil.copy(report_src, dst)
+    return dst
 
 
 def check_frozen(
@@ -305,9 +361,14 @@ def check_only(*, require_frozen: bool = False) -> None:
     """
     check_frozen(require_frozen=require_frozen)
     expected_all = load_expectations()
+    suites = resolve_suites(expected_all)
     cal = load_calibration()
+    if not D012_COMPARE_REPORT.is_file():
+        sys.exit(f"缺少 D-012 门禁对比报告：{D012_COMPARE_REPORT}")
+    if _has_sensitive_content(D012_COMPARE_REPORT):
+        sys.exit(f"D-012 门禁对比报告未通过公开材料红线检查：{D012_COMPARE_REPORT}")
     with tempfile.TemporaryDirectory(prefix="packcheck-") as tmp:
-        for suite in SUITES:
+        for suite in suites:
             out = Path(tmp) / suite
             env = {**os.environ, "AGENTLENS_RECORD": "0"}
             sh(
@@ -378,7 +439,8 @@ def main() -> None:
 
     print("回放各用例集…")
     expected_all = load_expectations()
-    runs = {suite: run_suite(suite, expected_all) for suite in SUITES}
+    suites = resolve_suites(expected_all)
+    runs = {suite: run_suite(suite, expected_all) for suite in suites}
     print("校验红证目录…")
     check_red_proofs()
 
@@ -393,7 +455,7 @@ def main() -> None:
     shutil.copy(ROOT / "docs" / "修复验证-2026-11-12.md", pkg / "02-缺陷清单")
 
     cases = pkg / "03-测试用例"
-    for suite in SUITES:
+    for suite in suites:
         shutil.copytree(ROOT / "cases" / suite, cases / suite)
     for doc in CASE_DOCS:
         shutil.copy(ROOT / "docs" / doc, cases)
@@ -409,6 +471,7 @@ def main() -> None:
             shutil.copy(run_dir / "report.html", pkg / "05-报告" / f"{suite}-report.html")
         summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
         exemptions += [{**e, "suite": suite} for e in summary.get("plan_exemptions") or []]
+    copy_compare_report(pkg)
 
     if exemptions:
         # 豁免不是失败，但要在包里看得见，否则材料里只剩一个通过率
