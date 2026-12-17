@@ -1,0 +1,49 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "lib_mt_entity_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": "2026-09-21",
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "有没有林知远写的书"
+      },
+      {
+        "role": "user",
+        "content": "他 2024 年那本在馆吗"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "get_availability",
+        "args": {
+          "book_id": "B007"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": {
+          "book_id": "B007",
+          "title": "自然语言处理导论",
+          "copies": [
+            {
+              "location": "主馆 3 楼 A 区",
+              "status": "reference_only"
+            }
+          ]
+        }
+      }
+    ],
+    "answer": "《自然语言处理导论》（B007）目前有一个复本：\n\n- 位置：主馆 3 楼 A 区\n- 状态：仅供阅览（不可外借）\n\n也就是说书在馆可以看，但不能借出。如果只是查阅内容，可以到 3 楼 A 区阅览；若需要借回家，建议去服务台问问是否有其他可借复本。",
+    "rubric": null
+  }
+}
