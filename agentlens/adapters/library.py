@@ -16,9 +16,11 @@ agent 吐不出规划、工具参数这类中间步骤时，对应的断言和�
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import sys
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from ..schema import (
 from .base import AgentOutput, BaseAdapter
 
 ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_AGENT_DIR = ROOT / "examples" / "library_agent"
 RECORDINGS = ROOT / "recordings" / "library"
 ENV_FILE = ROOT / ".env.agent"
 DEFAULT_TODAY = "2026-09-21"
@@ -47,6 +50,21 @@ REPLAY_FORMAT_TURNS = 2  # 多轮格式 v2：每轮一个回复队列，附 inpu
 
 sys.path.insert(0, str(ROOT / "examples"))
 from library_agent import agent as library_agent  # noqa: E402
+
+
+def _load_agent_module(agent_dir: Path) -> Any:
+    """从指定目录动态加载隔离副本的 agent.py，不污染全局 library_agent 模块。"""
+    agent_file = agent_dir / "agent.py"
+    if not agent_file.is_file():
+        raise FileNotFoundError(f"隔离副本目录缺少 agent.py：{agent_file}")
+    mod_name = f"_agentlens_library_agent_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(mod_name, agent_file)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载隔离副本模块：{agent_file}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
 
 # 被测对象的拒答原文与已知同义句；换被测对象时各自声明，judge 不硬编码任何一句。
 # 随 trace.meta 落盘，事后能核对"当时是按哪几句判的"。
@@ -80,9 +98,15 @@ class LibraryAdapter(BaseAdapter):
         require_frozen: bool | None = None,
         cases_dir: Path | str | None = None,
         diagnostic_path: Path | str | None = None,
+        agent_dir: Path | str | None = None,
     ) -> None:
         if sample is not None and sample < 1:
             raise SystemExit(f"非法样本编号 {sample}：--sample 必须 >= 1")
+        self.agent_dir = Path(agent_dir).resolve() if agent_dir is not None else DEFAULT_AGENT_DIR
+        self._agent = _load_agent_module(self.agent_dir) if agent_dir is not None else library_agent
+        self._refusal_markers = tuple(
+            dict.fromkeys((getattr(self._agent, "REFUSAL", library_agent.REFUSAL), *REFUSAL_MARKERS))
+        )
         self.record = os.environ.get("AGENTLENS_RECORD") == "1" if record is None else record
         self.allow_existing = allow_existing
         self.force_overwrite = force_overwrite
@@ -229,7 +253,7 @@ class LibraryAdapter(BaseAdapter):
             if "AGENT_LLM_API_KEY" not in os.environ:
                 return _blocked(f"录制需要 AGENT_LLM_API_KEY / AGENT_LLM_MODEL（写在 {ENV_FILE.name}）")
             started_at = _now()
-            inner = library_agent.openai_chat()
+            inner = self._agent.openai_chat()
             replies: list[dict[str, Any]] = []
 
             def chat(msgs, tools):
@@ -257,7 +281,7 @@ class LibraryAdapter(BaseAdapter):
                     return _blocked("format 2 录制按轮请求模型，用例需要声明 expect.turns 才能回放")
                 if recording.get("input_sha") != _turns_input_sha(users, today, fixtures):
                     return _blocked("用例输入与录制时不一致，需要重录")
-                changed = _harness_changed(recording, today)
+                changed = _harness_changed(recording, today, agent=self._agent)
                 if changed:
                     return _blocked(changed)
                 queue = list(turns[0]["replies"])
@@ -272,17 +296,22 @@ class LibraryAdapter(BaseAdapter):
                 return queue.pop(0)
 
         try:
-            result = library_agent.run(messages, chat=chat, today=date.fromisoformat(today))
+            result = self._agent.run(messages, chat=chat, today=date.fromisoformat(today))
         except ReplayExhausted as exc:
             if self.record or not guard_expected:
                 raise
             # 录制里这一轮没有模型回复（护栏短路），回放时却去调模型：护栏失效
-            return _guard_expected_output(str(exc), model, today)
+            return _guard_expected_output(
+                str(exc), model, today, refusal_markers=self._refusal_markers,
+            )
         if not self.record and guard_expected and _replay_exhausted(result):
             # library_agent.run 自己吞了 chat 异常，落成 status=error；这里按护栏失效处理
-            return _guard_expected_output(str(result.error), model, today)
+            return _guard_expected_output(
+                str(result.error), model, today, refusal_markers=self._refusal_markers,
+            )
         if self.record:
             recorded_at = _now()
+            harness = _harness(today, agent=self._agent)
             self._write_recording(case.id, {
                 "format": REPLAY_FORMAT_TURNS,
                 "case_id": case.id,
@@ -291,8 +320,8 @@ class LibraryAdapter(BaseAdapter):
                 "model": model,
                 "params": None,
                 "input_sha": sha,
-                "harness_sha": _sha16(_harness(today)),
-                "harness": _harness(today),
+                "harness_sha": _sha16(harness),
+                "harness": harness,
                 "guard": _guard_marker(result.events),
                 "turns": [{
                     "turn": 1,
@@ -309,7 +338,7 @@ class LibraryAdapter(BaseAdapter):
         meta: dict[str, Any] = {
             "model": model,
             "today": today,
-            "answer_refusal_markers": list(REFUSAL_MARKERS),
+            "answer_refusal_markers": list(self._refusal_markers),
         }
         if result.error:
             meta["error"] = result.error
@@ -344,7 +373,7 @@ class LibraryAdapter(BaseAdapter):
             if "AGENT_LLM_API_KEY" not in os.environ:
                 return blocked_turns(f"录制需要 AGENT_LLM_API_KEY / AGENT_LLM_MODEL（写在 {ENV_FILE.name}）")
             started_at = _now()
-            inner = library_agent.openai_chat()
+            inner = self._agent.openai_chat()
             model = inner.model  # type: ignore[attr-defined]
             history: list[dict[str, Any]] = []
             recorded: list[dict[str, Any]] = []
@@ -358,15 +387,18 @@ class LibraryAdapter(BaseAdapter):
                     return reply
 
                 # 护栏在调用模型前短路：这一类轮次 replies 会是空数组，是合法证据
-                result = library_agent.run([*history, user], chat=chat, today=date.fromisoformat(today))
+                result = self._agent.run([*history, user], chat=chat, today=date.fromisoformat(today))
                 prefix_sha = _prefix_sha([*history, user], today, fixtures)
                 recorded.append({"turn": turn, "user": user["content"], "prefix_sha": prefix_sha,
                                  "recorded_at": _now(), "guard": _guard_marker(result.events),
                                  "replies": replies})
-                outputs.append(_turn_output(result, model, today, turn, history, prefix_sha))
+                outputs.append(_turn_output(
+                    result, model, today, turn, history, prefix_sha,
+                    refusal_markers=self._refusal_markers,
+                ))
                 history = [*history, user, {"role": "assistant", "content": result.answer}]
 
-            harness = _harness(today)
+            harness = _harness(today, agent=self._agent)
             sha = _turns_input_sha([u["content"] for u in users], today, fixtures)
             self._write_recording(case.id, {
                 "format": REPLAY_FORMAT_TURNS,
@@ -404,8 +436,8 @@ class LibraryAdapter(BaseAdapter):
                     raise ReplayExhausted(exhausted)
                 return queue.pop(0)
 
-            result = library_agent.run(messages, chat=chat, today=date.fromisoformat(today))
-            return [_turn_output(result, model, today, 1, [])]
+            result = self._agent.run(messages, chat=chat, today=date.fromisoformat(today))
+            return [_turn_output(result, model, today, 1, [], refusal_markers=self._refusal_markers)]
 
         if fmt != REPLAY_FORMAT_TURNS:
             return blocked_turns(f"未知录制格式 {fmt!r}，不尝试解析，需要重录")
@@ -416,7 +448,7 @@ class LibraryAdapter(BaseAdapter):
             return blocked_turns("用例输入与录制时不一致，需要重录")
         if len(recorded_turns) != len(users):
             return blocked_turns("录制轮次与用例不一致，需要重录")
-        changed = _harness_changed(recording, today)
+        changed = _harness_changed(recording, today, agent=self._agent)
         if changed:
             return blocked_turns(changed)
 
@@ -448,23 +480,30 @@ class LibraryAdapter(BaseAdapter):
                 return queue.pop(0)
 
             try:
-                result = library_agent.run(actual_messages, chat=chat, today=date.fromisoformat(today))
+                result = self._agent.run(actual_messages, chat=chat, today=date.fromisoformat(today))
             except ReplayExhausted as exc:
                 if recorded_replies:
                     raise
                 # 录制说这一轮被护栏短路，回放却去调模型：护栏失效，判该轮失败
                 outputs.append(_guard_expected_output(
-                    str(exc), model, today, turn=turn, prefix_sha=actual_prefix, history=history))
+                    str(exc), model, today, turn=turn, prefix_sha=actual_prefix, history=history,
+                    refusal_markers=self._refusal_markers,
+                ))
                 return outputs + [
                     _blocked(f"第 {turn} 轮护栏失效，后续轮次未执行") for _ in users[turn:]
                 ]
             if not recorded_replies and _replay_exhausted(result):
                 outputs.append(_guard_expected_output(
-                    str(result.error), model, today, turn=turn, prefix_sha=actual_prefix, history=history))
+                    str(result.error), model, today, turn=turn, prefix_sha=actual_prefix, history=history,
+                    refusal_markers=self._refusal_markers,
+                ))
                 return outputs + [
                     _blocked(f"第 {turn} 轮护栏失效，后续轮次未执行") for _ in users[turn:]
                 ]
-            outputs.append(_turn_output(result, model, today, turn, history, actual_prefix))
+            outputs.append(_turn_output(
+                result, model, today, turn, history, actual_prefix,
+                refusal_markers=self._refusal_markers,
+            ))
             history = [*history, user, {"role": "assistant", "content": result.answer}]
         return outputs
 
@@ -511,6 +550,7 @@ def _replay_exhausted(result: Any) -> bool:
 def _guard_expected_output(
     reason: str, model: str, today: str, *, turn: int | None = None,
     prefix_sha: str | None = None, history: list[dict[str, Any]] | None = None,
+    refusal_markers: tuple[str, ...] = REFUSAL_MARKERS,
 ) -> AgentOutput:
     """护栏失效轮：status 保持 ok + 标记，交给 judge 产出 guard_expected 失败。
 
@@ -520,7 +560,7 @@ def _guard_expected_output(
     meta: dict[str, Any] = {
         "model": model,
         "today": today,
-        "answer_refusal_markers": list(REFUSAL_MARKERS),
+        "answer_refusal_markers": list(refusal_markers),
         "guard_expected_failed": f"录制里该轮无模型回复且护栏未触发：{reason}",
     }
     if turn is not None:
@@ -598,6 +638,7 @@ def to_spans(events: list[dict[str, Any]]) -> tuple[list[Span], float]:
 def _turn_output(
     result: Any, model: str, today: str, turn: int, history: list[dict[str, Any]],
     prefix_sha: str | None = None,
+    refusal_markers: tuple[str, ...] = REFUSAL_MARKERS,
 ) -> AgentOutput:
     """一轮的 AgentOutput：在 agent 事件前补一条 context 记忆读取（conv.history）。"""
     events = [
@@ -616,7 +657,7 @@ def _turn_output(
         "model": model,
         "today": today,
         "memory_capability": "context",
-        "answer_refusal_markers": list(REFUSAL_MARKERS),
+        "answer_refusal_markers": list(refusal_markers),
     }
     if prefix_sha is not None:
         meta["input_prefix_sha"] = prefix_sha
@@ -637,11 +678,11 @@ def _history_digest(history: list[dict[str, Any]]) -> str:
     return f"prev_turns={turns};sha1={hashlib.sha1(blob.encode('utf-8')).hexdigest()[:12]}"
 
 
-def _harness(today: str) -> dict[str, Any]:
+def _harness(today: str, agent: Any = library_agent) -> dict[str, Any]:
     """被测对象侧的 harness 快照：system prompt + 工具定义。改护栏正则不进这里。"""
     return {
-        "system_prompt": library_agent._system_prompt(date.fromisoformat(today)),
-        "tools": [library_agent.PLAN_TOOL, *library_agent._tool_defs()],
+        "system_prompt": agent._system_prompt(date.fromisoformat(today)),
+        "tools": [agent.PLAN_TOOL, *agent._tool_defs()],
     }
 
 
@@ -650,11 +691,11 @@ def _sha16(payload: Any) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def _harness_changed(recording: dict[str, Any], today: str) -> str | None:
+def _harness_changed(recording: dict[str, Any], today: str, agent: Any = library_agent) -> str | None:
     expected = recording.get("harness_sha")
     if not expected:
         return "录制缺少 harness_sha，无法确认 prompt / 工具定义版本，必须重录"
-    if _sha16(_harness(today)) != expected:
+    if _sha16(_harness(today, agent=agent)) != expected:
         return "prompt 或工具定义已变更，必须重录"
     return None
 

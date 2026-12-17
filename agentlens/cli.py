@@ -338,6 +338,77 @@ def cmd_generate(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+def cmd_loop_run(args: argparse.Namespace, console: Console) -> int:
+    from .loop import BudgetExceededError, LoopError, run_loop
+
+    try:
+        record = run_loop(
+            defect_id=args.defect,
+            case_id=args.case,
+            suite_path=Path(args.suite),
+            loops_dir=Path(args.loops_dir),
+            results_dir=Path(args.results_dir),
+            recordings_dir=Path(args.record_dir) if args.record_dir else None,
+            patch_file=Path(args.patch_file) if args.patch_file else None,
+            propose_patch=args.propose_patch,
+            title=args.title,
+            object_name=args.object,
+            severity=args.severity,
+            reproduce_attempts=args.reproduce_attempts,
+            threshold=args.threshold,
+            max_rounds=args.max_rounds,
+            max_calls=args.max_calls,
+            offline_stub=args.offline_stub,
+            seed=args.seed,
+        )
+    except BudgetExceededError as exc:
+        console.print(f"[yellow]预算熔断[/yellow] {exc}")
+        return 3
+    except (LoopError, FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]闭环执行失败[/red] {exc}")
+        return 2
+
+    verdict = record.get("verdict") or "未裁决"
+    out_file = Path(args.loops_dir) / f"{record['id']}.json"
+    console.print(
+        f"[green]闭环已落盘[/green] {record['id']} · 第 {record['round']} 轮 · 裁决={verdict} → {out_file}"
+    )
+    return 0
+
+
+def cmd_loop_show(args: argparse.Namespace, console: Console) -> int:
+    from .loop import load_loop
+
+    try:
+        record = load_loop(Path(args.loops_dir), args.defect_id)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    console.print_json(json.dumps(record, ensure_ascii=False))
+    return 0
+
+
+def cmd_loop_approve(args: argparse.Namespace, console: Console) -> int:
+    from .loop import approve_loop
+
+    try:
+        record = approve_loop(
+            Path(args.loops_dir),
+            args.defect_id,
+            by=args.by,
+            decision=args.decision,
+            note=args.note,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    ap = record["approval"]
+    console.print(
+        f"[green]审批已落盘[/green] {record['id']} · {ap['decision']}（审批人 {ap['by']} · {ap['at']}）"
+    )
+    return 0
+
+
 def _gate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-regressions", type=int, default=0, help="允许的新增失败条数（默认 0）")
     p.add_argument("--latency-tolerance", type=float, default=0.2, help="允许的 p90 耗时涨幅（默认 0.2 = 20%%）")
@@ -416,6 +487,44 @@ def build_parser() -> argparse.ArgumentParser:
                        help="输出目录（paraphrase 默认 cases/generated，adversarial 默认 cases/adversarial）")
     p_gen.add_argument("--force", action="store_true", help="已生成过的基准也重新生成")
     p_gen.set_defaults(func=cmd_generate)
+
+    p_loop = sub.add_parser("loop", help="人在环内六步闭环（发现 → 归因 → 隔离补丁 → 三方对照 → 裁决 → 审批）")
+    loop_sub = p_loop.add_subparsers(dest="loop_command", required=True)
+    default_loops_dir = str(ROOT / "reviews" / "loops")
+
+    p_lrun = loop_sub.add_parser("run", help="执行单轮闭环并断点落盘到 reviews/loops/<defect_id>.json")
+    p_lrun.add_argument("--defect", required=True, help="缺陷编号（如 LIB-001）")
+    p_lrun.add_argument("--case", required=True, help="目标复现用例 ID")
+    p_lrun.add_argument("--suite", default=str(DEFAULT_CASES / "library"), help="验证套件目录或文件")
+    patch_group = p_lrun.add_mutually_exclusive_group()
+    patch_group.add_argument("--patch-file", default=None, help="预设 unified diff 补丁文件（仅作用于隔离副本）")
+    patch_group.add_argument("--propose-patch", action="store_true", help="调用 .env.judge 模型生成候选补丁")
+    p_lrun.add_argument("--loops-dir", default=default_loops_dir, help="闭环记录目录（默认 reviews/loops）")
+    p_lrun.add_argument("--results-dir", default=str(DEFAULT_OUT), help="三臂运行落盘目录（默认 results）")
+    p_lrun.add_argument("--record-dir", default=None, help="library 录制回放目录覆盖")
+    p_lrun.add_argument("--reproduce-attempts", type=int, default=1, help="发现阶段复现尝试次数（默认 1）")
+    p_lrun.add_argument("--threshold", type=int, default=None, help="裁决样本量门槛（默认等于套件用例数）")
+    p_lrun.add_argument("--max-rounds", type=int, default=3, help="最大闭环轮数预算（默认 3）")
+    p_lrun.add_argument("--max-calls", type=int, default=30, help="单轮最大调用次数预算（默认 30）")
+    p_lrun.add_argument("--offline-stub", action="store_true", help="离线回放/桩模式（不发起任何网络请求）")
+    p_lrun.add_argument("--title", default=None, help="缺陷标题覆盖")
+    p_lrun.add_argument("--object", default="馆藏助手", help="被测对象名称（默认 馆藏助手）")
+    p_lrun.add_argument("--severity", default=None, help="严重度覆盖（high / medium / low）")
+    p_lrun.add_argument("--seed", type=int, default=42)
+    p_lrun.set_defaults(func=cmd_loop_run)
+
+    p_lshow = loop_sub.add_parser("show", help="查看某条缺陷的闭环 JSON 记录")
+    p_lshow.add_argument("defect_id", help="缺陷编号")
+    p_lshow.add_argument("--loops-dir", default=default_loops_dir, help="闭环记录目录（默认 reviews/loops）")
+    p_lshow.set_defaults(func=cmd_loop_show)
+
+    p_lapp = loop_sub.add_parser("approve", help="第 ⑥ 步：记录人工审批结论")
+    p_lapp.add_argument("defect_id", help="缺陷编号")
+    p_lapp.add_argument("--by", required=True, help="审批人")
+    p_lapp.add_argument("--decision", required=True, help="审批结论（如 合入 / 驳回 / 待观察）")
+    p_lapp.add_argument("--note", default="", help="审批备注")
+    p_lapp.add_argument("--loops-dir", default=default_loops_dir, help="闭环记录目录（默认 reviews/loops）")
+    p_lapp.set_defaults(func=cmd_loop_approve)
     return parser
 
 
