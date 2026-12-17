@@ -18,6 +18,7 @@ SELFCHECK_MODULES = (
     "scripts.compare_report_selftest",
     "scripts.generate_adversarial_selftest",
     "scripts.library_seeded_guard_selftest",
+    "scripts.loop_selftest",
     "scripts.multiturn_guard_selftest",
     "scripts.multiturn_red_selftest",
     "scripts.multiturn_rubric_selftest",
