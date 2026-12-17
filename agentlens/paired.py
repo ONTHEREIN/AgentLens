@@ -24,6 +24,99 @@ from .audit import compare_runs
 
 VERDICTS = ("fixed", "fluctuated", "regressed", "insufficient")
 
+# 前端 #/defects 契约（web_demo/static/app.js VERDICTS）键名映射
+FRONTEND_VERDICT_MAP: dict[str, str] = {
+    "fixed": "fixed",
+    "fluctuated": "fluctuation",
+    "regressed": "regression",
+    "insufficient": "inconclusive",
+}
+
+
+def map_verdict(verdict: str) -> str:
+    """将 adjudicate() 的四类裁决映射为前端 #/defects 契约键名。"""
+    if verdict not in FRONTEND_VERDICT_MAP:
+        raise ValueError(f"未知裁决值：{verdict!r}")
+    return FRONTEND_VERDICT_MAP[verdict]
+
+
+def _rule_to_bool(rule: str | None) -> bool | None:
+    if rule == "pass":
+        return True
+    if rule == "fail":
+        return False
+    return None
+
+
+def _case_label(item: dict[str, Any]) -> str:
+    case_id = str(item["case_id"])
+    turn = int(item.get("turn") or 0)
+    return f"{case_id}#turn{turn}" if turn else case_id
+
+
+def to_defect_verification(
+    paired_result: dict[str, Any],
+    *,
+    baseline_run: str | None,
+    candidate_run: str | None,
+    control_run: str | None,
+    threshold: int | None = None,
+) -> dict[str, Any]:
+    """将 adjudicate() 结果转为前端 #/defects 的 verification 对象。
+
+    字段严格对齐 `web_demo/static/app.js` 第 779–814 行：
+    `baseline_run / candidate_run / control_run / per_case / regressions / n / threshold / verdict`。
+    """
+    verdicts = list(paired_result.get("verdicts") or [])
+    missing_arms = list(paired_result.get("missing_arms") or [])
+
+    per_case: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    mapped_verdicts: list[str] = []
+    complete_n = 0
+
+    for item in verdicts:
+        label = _case_label(item)
+        b_ok = _rule_to_bool(item.get("baseline"))
+        c_ok = _rule_to_bool(item.get("candidate"))
+        t_ok = _rule_to_bool(item.get("control"))
+        per_case.append({
+            "case_id": label,
+            "baseline": b_ok,
+            "candidate": c_ok,
+            "control": t_ok,
+        })
+        if isinstance(b_ok, bool) and isinstance(c_ok, bool) and isinstance(t_ok, bool):
+            complete_n += 1
+        mapped = map_verdict(str(item.get("verdict", "insufficient")))
+        mapped_verdicts.append(mapped)
+        if mapped == "regression":
+            regressions.append(label)
+
+    # 聚合裁决：缺臂 / 无有效样本 / 未达样本门槛 → 必判 inconclusive；
+    # 否则优先级：regression > fixed > fluctuation > inconclusive。
+    if missing_arms or complete_n == 0 or (threshold is not None and complete_n < threshold):
+        overall = "inconclusive"
+    elif "regression" in mapped_verdicts:
+        overall = "regression"
+    elif "fixed" in mapped_verdicts:
+        overall = "fixed"
+    elif "fluctuation" in mapped_verdicts:
+        overall = "fluctuation"
+    else:
+        overall = "inconclusive"
+
+    return {
+        "baseline_run": baseline_run,
+        "candidate_run": candidate_run,
+        "control_run": control_run,
+        "per_case": per_case,
+        "regressions": regressions,
+        "n": complete_n,
+        "threshold": threshold,
+        "verdict": overall,
+    }
+
 
 def _rows(arm: dict[str, Any] | None) -> list[dict[str, Any]]:
     return list((arm or {}).get("rows") or [])
