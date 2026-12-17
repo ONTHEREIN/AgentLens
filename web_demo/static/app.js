@@ -814,6 +814,20 @@
     }
     if (key === "approval") {
       const a = f.approval;
+      if (!a) {
+        return `<form data-approve-form>
+          <dl class="kv">
+            <dt>审批人</dt><dd><input class="search" name="by" placeholder="输入审批人" required style="width:100%;max-width:260px"></dd>
+            <dt>结论</dt><dd><select class="select" name="decision" required>
+              <option value="通过">通过</option>
+              <option value="退回修改">退回修改</option>
+              <option value="暂缓">暂缓</option>
+            </select></dd>
+            <dt>备注</dt><dd><textarea name="note" rows="2" placeholder="可选备注"></textarea></dd>
+            <dt></dt><dd><button type="submit" class="btn primary sm">提交审批</button></dd>
+          </dl>
+        </form>`;
+      }
       return `<dl class="kv"><dt>审批人</dt><dd>${fieldOr(a.by)}</dd><dt>时间</dt><dd class="num">${fieldOr(a.at)}</dd>
         <dt>结论</dt><dd>${fieldOr(a.decision)}</dd><dt>备注</dt><dd>${fieldOr(a.note)}</dd></dl>`;
     }
@@ -870,7 +884,7 @@
           <div class="tl-row">
             <span class="tl-no">${i + 1}</span><span class="tl-name">${s.name}</span>
             <span class="tl-sum">${esc(summaryOf(s.key))}</span>
-            <button class="btn ghost sm tl-toggle" data-toggle="${s.key}" ${state(s.key) === "none" ? "disabled" : ""}>展开</button>
+            <button class="btn ghost sm tl-toggle" data-toggle="${s.key}" ${state(s.key) === "none" && !(s.key === "approval" && res.ok) ? "disabled" : ""}>${s.key === "approval" && !f.approval && res.ok ? "审批" : "展开"}</button>
           </div>
           <div class="tl-body" data-body="${s.key}" hidden></div>
         </div>`).join("")}
@@ -878,10 +892,35 @@
       <div class="t-foot" style="border:0;background:none;padding:8px 0 0">${doneCount} / ${STEPS.length} 步已完成${f.run_id ? ` · 运行 <span class="mono">${esc(f.run_id)}</span>` : ""}</div>
     </div>`;
     $$("[data-toggle]", view).forEach((b) => (b.onclick = () => {
-      const body = $(`[data-body="${b.dataset.toggle}"]`, view);
-      if (!body.innerHTML) body.innerHTML = stepBody(f, b.dataset.toggle);
+      const key = b.dataset.toggle;
+      const body = $(`[data-body="${key}"]`, view);
+      if (!body.innerHTML) {
+        body.innerHTML = stepBody(f, key);
+        const form = $("[data-approve-form]", body);
+        if (form) {
+          form.onsubmit = async (ev) => {
+            ev.preventDefault();
+            const fd = new FormData(form);
+            const by = String(fd.get("by") || "").trim();
+            const decision = String(fd.get("decision") || "").trim();
+            const note = String(fd.get("note") || "").trim();
+            if (!by || !decision) { toast("请填写审批人与结论"); return; }
+            const btn = $("button[type=submit]", form);
+            btn.disabled = true;
+            try {
+              await post(`/api/defects/${encodeURIComponent(f.id)}/approve`, { by, decision, note });
+              toast("已保存审批");
+              await pDefectDetail(view, id, q);
+            } catch (e) {
+              toast(e.message || "提交失败");
+              btn.disabled = false;
+            }
+          };
+        }
+      }
       body.hidden = !body.hidden;
-      b.textContent = body.hidden ? "展开" : "收起";
+      const closedLabel = key === "approval" && !f.approval && res.ok ? "审批" : "展开";
+      b.textContent = body.hidden ? closedLabel : "收起";
     }));
   }
 
