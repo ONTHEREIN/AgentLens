@@ -263,6 +263,7 @@
         if (runTarget && runTarget !== next) patch.run = null;
         if (Object.keys(patch).length) setQuery(patch);
         else rerender();
+        tourNotify("target:changed", { target: next });
       } else {
         rerender();
       }
@@ -482,11 +483,28 @@
       </div>`;
     }
 
+    const showTourBanner = !safeGet("al.tourDone") && !safeGet("al.tourBannerDismissed");
+    const tourBanner = showTourBanner ? `<div class="tour-banner" role="region" aria-label="新手引导">
+      <div class="tour-banner-body">
+        <div class="tour-banner-eyebrow">新手实操引导</div>
+        <div class="tour-banner-title">第一次使用 AgentLens？花 2 分钟实操走一遍完整体检闭环</div>
+        <div class="tour-banner-desc">${isAdmin()
+          ? "可亲手切换在线/离线与设置、跑一次 3 秒离线体检，并演练热力图下钻、链路排障与人工复核。"
+          : "带你演练概览热力图下钻、版本对比、追踪抽屉执行链路与人工复核盲评。"}</div>
+      </div>
+      <div class="tour-banner-acts">
+        <button type="button" class="btn primary sm" data-act="tourFull">开始实操引导</button>
+        <button type="button" class="btn sm" data-act="tour">选择主题</button>
+        <button type="button" class="btn ghost sm" data-act="dismissTourBanner">暂不需要</button>
+      </div>
+    </div>` : "";
+
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>体检概览</h1><div class="meta"><span>当前对象：${esc(targetName)}</span></div></div>
         <div class="actions">
           ${isAdmin() ? `<button class="btn sm" data-act="agents">管理对象</button><button class="btn primary" data-act="newrun">发起体检</button>` : ""}
         </div></div>
+      ${tourBanner}
       ${nextBanner}
       ${main ? `
       <div class="kpis">
@@ -1722,6 +1740,7 @@
       modalPrevFocus.focus({ preventScroll: true });
     }
     modalPrevFocus = null;
+    tourNotify("modal:close", { confirmed });
   }
 
   function confirmModal({ title, body, confirmText = "确认", onConfirm, onCancel }) {
@@ -1856,10 +1875,13 @@
           const runHref = j.fail > 0 ? `#/runs/${encodeURIComponent(j.run_id)}?verdict=fail` : `#/runs/${encodeURIComponent(j.run_id)}`;
           const runCta = j.fail > 0 ? `查看 ${j.fail} 条失败 →` : "查看通过报告 →";
           toastAction(`<span>运行完成：${esc(label)}（${j.pass} 通过 / ${j.fail} 失败）</span><a href="${runHref}">${runCta}</a><button type="button" class="toast-close" data-toast-close aria-label="关闭通知">✕</button>`, 8000);
+          tourNotify("job:finished", { job: j });
         } else if (j.status === "failed") {
           toast(`运行失败：${label}${j.error ? ` · ${j.error}` : ""}`);
+          tourNotify("job:ended", { job: j });
         } else if (j.status === "cancelled") {
           toast(`已取消运行：${label}`);
+          tourNotify("job:ended", { job: j });
         }
       }
       const { parts } = parseHash();
@@ -1915,6 +1937,7 @@
       </details>
       </div>
       <div class="modal-foot"><button class="btn ghost" id="nrSet" style="margin-right:auto">运行模式与 API 设置</button><button class="btn" data-close>取消</button><button class="btn primary" id="nrGo">开始体检</button></div>`);
+    tourNotify("modal:newrun:open");
     const syncHint = () => {
       const sid = $("#nrSuite").value;
       const meta = S.suiteMeta[sid];
@@ -1990,6 +2013,7 @@
           renderJobDock();
           renderRunsActive();
           toast(`已开始后台运行（${res.suite_label || short(res.suite)} · ${res.total || S.suiteMeta[res.suite]?.cases || 0} 条）`);
+          tourNotify("job:started", { job: res });
           pollJobs();
         } else {
           await reloadRuns();
@@ -2249,10 +2273,10 @@
       };
 
       $$("#setMainTab button", modalEl).forEach((b) => {
-        b.onclick = () => { captureDraft(); mainTab = b.dataset.maintab; render(); };
+        b.onclick = () => { captureDraft(); mainTab = b.dataset.maintab; render(); tourNotify("modal:settings:tab", { tab: mainTab }); };
       });
       $$("#setModeSeg button", modalEl).forEach((b) => {
-        b.onclick = () => { captureDraft(); mode = b.dataset.mode; render(); };
+        b.onclick = () => { captureDraft(); mode = b.dataset.mode; render(); tourNotify("modal:settings:mode", { mode }); };
       });
       $$("#setApiSeg button", modalEl).forEach((b) => {
         b.onclick = () => { captureDraft(); apiTab = b.dataset.apitab; render(); };
@@ -2293,8 +2317,9 @@
           });
           S.catalog = await api("/api/catalog");
           syncModeUI(updated.mode);
-          closeModal();
+          closeModal({ confirmed: true });
           toast(updated.mode === "live" ? "已保存设置 · 在线 API 模式" : "已保存设置 · 离线回放模式");
+          tourNotify("modal:settings:saved", { mode: updated.mode });
         } catch (err) {
           toast(err.message);
           btn.disabled = false;
@@ -2304,6 +2329,7 @@
     }
 
     render();
+    tourNotify("modal:settings:open", { tab: mainTab });
   }
 
   function agentFormModal(existing, onBack) {
@@ -2603,6 +2629,7 @@
     }
 
     render();
+    tourNotify("modal:settings:open", { tab: mainTab });
   }
 
   function agentDeleteModal(agent, onBack) {
@@ -2780,143 +2807,546 @@
       <div class="modal-foot"><span class="hint" style="margin-right:auto">Esc 关闭 · ⌘K 搜索</span><button class="btn" data-close>关闭</button></div>`);
   }
 
-  // ---------------------------------------------------------------- 引导：跨页高亮 + 气泡，按真实页面走一遍主流程
-  const T = { i: -1, els: null, steps: [], glossOpen: false };
+  // ---------------------------------------------------------------- 可交互新手引导（主题选择 + 实操监听 + 非阻塞高亮）
+  const T = {
+    i: -1,
+    mode: "full",
+    els: null,
+    steps: [],
+    glossOpen: false,
+    target: null,
+    place: null,
+    dock: null,
+    noDim: false,
+    createdRunId: null,
+    activeJobId: null,
+    closingModal: false,
+    autoTimer: null,
+    stepGen: 0,
+  };
 
-  async function buildTour() {
-    const base = latestOf("onegzus") || S.runs.find((r) => r.source !== "chat" && !isEval(r.suite));
-    let peek = null;
-    if (base) {
-      const d = await api(`/api/runs/${base.run_id}`);
-      const pick = d.rows.find((r) => r.trace.layer && conflict(r)) || d.rows.find((r) => r.trace.layer);
-      if (pick) peek = encodeURIComponent(rowKey(pick));
+  function tourContext() {
+    const target = S.target || validTargets()[0] || "";
+    const targetName = S.catalog?.targets?.[target] || target || "当前对象";
+    const suites = targetSuites(target, false);
+    const primarySuite = suites[0] || primarySuiteOf(target);
+    const targetRuns = S.runs.filter((r) => r.source !== "chat" && (!suites.length || suites.includes(r.suite)));
+    const created = T.createdRunId ? runById(T.createdRunId) : null;
+    const latestRun = created || latestOf(primarySuite) || targetRuns[0] || S.runs.find((r) => r.source !== "chat" && !isEval(r.suite)) || null;
+    let comparePair = null;
+    const suitePool = latestRun
+      ? S.runs.filter((r) => r.source !== "chat" && r.suite === latestRun.suite)
+      : targetRuns;
+    if (suitePool.length >= 2) {
+      comparePair = [suitePool[1].run_id, suitePool[0].run_id];
+    } else {
+      const bySuite = new Map();
+      for (const r of S.runs) {
+        if (r.source === "chat" || isEval(r.suite)) continue;
+        const arr = bySuite.get(r.suite) || [];
+        arr.push(r);
+        bySuite.set(r.suite, arr);
+        if (arr.length >= 2) { comparePair = [arr[1].run_id, arr[0].run_id]; break; }
+      }
     }
-    const run = base ? `#/runs/${base.run_id}?verdict=fail` : null;
-    const withPeek = run && peek ? `${run}&peek=${peek}` : null;
-    return [
-      { route: "#/overview", sel: ".kpis", title: "核心指标",
-        body: "展示<b>可靠性分</b>、失败数、高频归因层与待标注数，点击可下钻。" },
-      { route: "#/overview", sel: ".heat", title: "维度 × 归因层",
-        body: "行为测试维度，列为归因层 L0–L6，色深代表失败数，<b>点击格子</b>查看明细。" },
-      { route: "#/runs", sel: ".table-wrap", title: "运行列表",
-        body: "命名运行为正式结论，临时运行默认收起。<b>勾选两行</b>可对比回归。" },
-      { route: run, sel: "#tabBody .filters", title: "追踪筛选",
-        body: "按结果、维度、归因层筛选。「不一致」为规则与 LLM 结论相反样本；<b>点击行</b>打开抽屉。" },
-      { route: withPeek, sel: ".drawer.on .dr-summary", place: "bottom", title: "诊断摘要",
-        body: "抽屉默认先给结论：<b>归因层、失败检查项、对话回答</b>一屏读完；顶部评分条里 ≠ 表示规则与 LLM 冲突。" },
-      { route: withPeek, drMode: "trace", sel: ".drawer.on .tree", place: "right", title: "执行链路",
-        body: "需要深挖时切到「执行链路」：按步骤展示执行过程，<b>琥珀色竖条</b>为当前评分的证据 span。" },
-      { route: withPeek, drMode: "trace", drTab: "chat", sel: ".drawer.on .tab-body", place: "left", title: "对话与期望",
-        body: "对照输入、回答与期望，<b>违规词标红</b>；J / K 切换上下条，可在「人工标注」直接复核。" },
-      { route: "#/annotate", sel: ".table-wrap", title: "标注队列",
-        body: "分歧或抽样样本进入队列复核。<b>盲评队列</b>隐藏机器结论，仅其结果计入 κ。" },
-      { route: "#/annotate", sel: ".nav", place: "right", title: "快捷入口",
-        body: "顶部 <b>⌘K</b> 搜索页面与运行，气泡里的<b>术语</b>可随时展开，<b>引导</b>可从左下角重开。" },
-    ].filter((s) => s.route);
+    const defects = S.defects || S.catalog?.defects || [];
+    const defect = defects.find((d) => d.object === targetName) || defects[0] || null;
+    return { target, targetName, primarySuite, latestRun, comparePair, defect };
   }
 
-  function tourWelcome() {
+  async function resolveTourPeek(runId) {
+    if (!runId) return null;
+    try {
+      const d = await api(`/api/runs/${runId}`);
+      const pick = d.rows.find((r) => r.trace.layer && conflict(r)) || d.rows.find((r) => r.trace.layer) || d.rows[0];
+      return pick ? encodeURIComponent(rowKey(pick)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function resolveTourQueue(target, targetName) {
+    try {
+      const queues = (await api("/api/queues")).queues || [];
+      const matches = (x) => (x.items || []).some((it) => targetOfRun(it.run_id) === target) || Boolean(targetName && String(x.name || "").includes(targetName));
+      const picked = queues.find((x) => x.blind && x.items?.length && matches(x))
+        || queues.find((x) => x.items?.length && matches(x))
+        || queues.find((x) => x.blind && x.items?.length)
+        || queues.find((x) => x.items?.length);
+      return picked ? picked.id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildTourSteps(mode = "full") {
+    const admin = isAdmin();
+    const steps = [];
+
+    const addEnvSteps = () => {
+      steps.push({
+        id: "target",
+        phase: "环境与对象",
+        route: "#/overview",
+        sel: () => (innerWidth <= 900 ? "#mobileTargetSel" : "#navTargetWrap"),
+        place: "right",
+        title: "切换被测对象",
+        body: "左上角选择当前要体检的智能体，全站概览、评测记录、缺陷定位与人工复核都会<b>随对象自动联动</b>。",
+        tryText: "可直接切换下拉框体验数据联动，或点「下一步」继续。",
+      });
+      if (admin) {
+        steps.push({
+          id: "mode_entry",
+          phase: "环境与对象",
+          route: "#/overview",
+          sel: () => (innerWidth <= 900 ? "#mobileMode" : "#modeBtn"),
+          spotSels: () => (innerWidth <= 900 ? ["#mobileMode"] : ["#settingsBtn", "#modeBtn"]),
+          place: "right",
+          title: "运行模式与系统设置",
+          body: () => `当前处于<b>${S.catalog?.mode === "live" ? "在线 API" : "离线回放"}</b>模式。点击左下角「设置」或模式按钮，可随时切换在线/离线、配置 API 密钥与管理被测智能体。`,
+          tryText: "动手试一试：直接点击高亮的「设置」或模式按钮打开设置弹窗。",
+          cta: { label: "打开设置弹窗", run: () => settingsModal("general") },
+        });
+        steps.push({
+          id: "settings_modal",
+          phase: "环境与对象",
+          sel: "#modal .modal",
+          dock: "bl",
+          noDim: true,
+          onEnter: () => { if (!$("#modal").classList.contains("on")) settingsModal("general"); },
+          title: "切换在线/离线与 API 配置",
+          body: "你可以直接在弹窗里操作：<br>1. 切换<b>离线回放 / 在线 API</b>（离线零费用，在线可联网调裁判与实时录制）<br>2. 在<b>接入 API</b>填写 Base URL / Key 并点「测试连接」<br>3. 切到顶部<b>被测智能体</b> Tab 新增或测试自定义智能体。",
+          tryText: "试着切换模式或查看 Tab；点击「保存设置」或「取消」关闭弹窗后自动继续。",
+        });
+      }
+    };
+
+    const addRunSteps = () => {
+      if (!admin) return;
+      steps.push({
+        id: "run_entry",
+        phase: "实操体检",
+        route: "#/overview",
+        sel: '.page-head [data-act="newrun"]',
+        place: "bottom",
+        title: "亲手发起一次离线体检",
+        body: "接下来实际跑一次体检，看完整的提交、进度与结果回写。点击右上角<b>「发起体检」</b>打开配置窗口。",
+        tryText: "动手试一试：点击右上角「发起体检」按钮。",
+        cta: { label: "打开体检弹窗", run: () => newRunModal() },
+      });
+      steps.push({
+        id: "run_submit",
+        phase: "实操体检",
+        sel: "#modal .modal",
+        dock: "bl",
+        noDim: true,
+        onEnter: () => { if (!$("#modal").classList.contains("on")) newRunModal(); },
+        title: "运行 3 秒快速离线体检",
+        body: "默认已选<b>快速离线体检</b>：回放本地录制，约 3 秒完成、零网络与费用开销，作为临时运行也不会覆盖正式命名结论。<br>若需真实联网复测，切到在线 API 后可选「深度在线复测」。",
+        tryText: "点击弹窗右下角「开始体检」看真实运行过程，或点「下一步」用已有记录演示。",
+      });
+      steps.push({
+        id: "run_progress",
+        phase: "实操体检",
+        shouldSkip: () => !T.activeJobId && !S.jobs.some(isJobActive),
+        sel: "#jobDock",
+        dock: "bl",
+        noDim: true,
+        title: "异步运行进度与结果回写",
+        body: "任务在后台异步执行，不会锁死页面。右下角<b>任务胶囊</b>实时展示进度与当前用例（随时可取消）；完成后新结果会自动刷新到概览与评测记录。",
+        tryText: "正在运行中…等待 2–3 秒跑完后将自动更新结果。",
+      });
+    };
+
+    const addAnalyzeSteps = () => {
+      steps.push({
+        id: "overview_heat",
+        phase: "下钻定位",
+        route: "#/overview",
+        sel: [".heat", ".kpis"],
+        spotWrap: (el) => el.closest(".panel") || el,
+        place: "right",
+        title: "体检概览与热力图下钻",
+        body: "上方是可靠性分、失败数与高频归因层；<b>维度 × 归因层</b>热力图按 L0–L6 聚合失败，色越深问题越集中。",
+        tryText: "动手试一试：点击热力图任意带数字的格子直接下钻，或点「下一步」。",
+      });
+      steps.push({
+        id: "runs_compare",
+        phase: "下钻定位",
+        route: "#/runs",
+        sel: ".table-wrap",
+        place: "bottom",
+        title: "评测记录与版本对比",
+        body: "这里汇总全部历史评测（勾选「显示临时运行」可查看刚才跑的体验记录）。<b>勾选同用例集的两条运行</b>，点击右上角「对比所选」即可做回归与门禁检查。",
+        tryText: "可勾选两行点击「对比所选」，或点「下一步」直接查看对比结果示例。",
+      });
+      steps.push({
+        id: "compare_result",
+        phase: "下钻定位",
+        resolveRoute: () => {
+          const { comparePair } = tourContext();
+          return comparePair ? `#/compare/${comparePair[0]}/${comparePair[1]}` : null;
+        },
+        sel: ".kpis",
+        spotSels: [".page-head", ".kpis"],
+        place: "bottom",
+        title: "回归对比与门禁结论",
+        body: "右上角直接给出<b>门禁放行 / 拦截</b>结论；下方对比分数、失败数、p90 耗时波动与显著性，并按「新增失败 / 已修复 / 换层」分类核对。",
+      });
+      steps.push({
+        id: "trace_summary",
+        phase: "下钻定位",
+        resolveRoute: async () => {
+          const { latestRun } = tourContext();
+          if (!latestRun) return null;
+          const peek = await resolveTourPeek(latestRun.run_id);
+          return peek ? `#/runs/${latestRun.run_id}?verdict=fail&peek=${peek}` : `#/runs/${latestRun.run_id}?verdict=fail`;
+        },
+        sel: [".drawer.on .dr-summary", "#tabBody .filters"],
+        spotSels: [".drawer.on .dr-head", ".drawer.on .dr-mode-tabs", ".drawer.on .dr-summary"],
+        place: "left",
+        title: "追踪抽屉：诊断摘要",
+        body: "点击任意记录会滑出诊断抽屉，默认先给结论：<b>归因层、失败检查项、智能体回答</b>一屏读完，顶部 ≠ 表示规则与 LLM 裁判分歧。",
+        tryText: "动手试一试：点击抽屉顶部「执行链路」查看完整调用步骤，或点「下一步」。",
+      });
+      steps.push({
+        id: "trace_chain",
+        phase: "下钻定位",
+        resolveRoute: async () => {
+          const { latestRun } = tourContext();
+          if (!latestRun) return null;
+          const peek = await resolveTourPeek(latestRun.run_id);
+          return peek ? `#/runs/${latestRun.run_id}?verdict=fail&peek=${peek}` : null;
+        },
+        drMode: "trace",
+        sel: ".drawer.on .tree",
+        place: "right",
+        title: "执行链路与证据定位",
+        body: "按步骤还原规划、工具调用、观测、生成等 span；左侧<b>琥珀色竖条</b>标出判定依据的证据 span，右侧对照回答与标红违规词（支持 J / K 切换上下条）。",
+      });
+      steps.push({
+        id: "defects_loop",
+        phase: "下钻定位",
+        resolveRoute: () => {
+          const { defect } = tourContext();
+          return defect ? `#/defects/${encodeURIComponent(defect.id)}` : "#/defects";
+        },
+        sel: [".tl", ".table-wrap"],
+        place: "top",
+        title: "缺陷定位：6 步修复闭环",
+        body: "主线第 3 步将高频失败沉淀为缺陷工单，串联<b>复现 → 归因 → 补丁 → 验证 → 裁决 → 审批</b> 6 个阶段，并附三组对照验证补丁真实有效。",
+        tryText: "可点击任意阶段的「展开」查看原始证据，或点「下一步」。",
+      });
+      steps.push({
+        id: "annotate_focus",
+        phase: "人工复核",
+        resolveRoute: async () => {
+          const { target, targetName } = tourContext();
+          const qid = await resolveTourQueue(target, targetName);
+          return qid ? `#/annotate/${encodeURIComponent(qid)}` : "#/annotate";
+        },
+        sel: [".focus", ".table-wrap"],
+        dock: "br",
+        title: "人工复核与盲评校准",
+        body: "主线第 4 步用于复核分歧与校准裁判。<b>盲评队列</b>先隐藏机器结论，人工提交后揭晓并计入人机一致性 κ。<br><span class=\"subtle\">提示：此处仅作界面演示，可试选体验交互，无需提交以免影响真实 κ 统计。</span>",
+        tryText: "小技巧：随时按 ⌘K 全局搜索、? 打开术语表，或从左下角「引导」分主题重开。",
+      });
+    };
+
+    if (mode === "settings") {
+      addEnvSteps();
+    } else if (mode === "analyze") {
+      addAnalyzeSteps();
+    } else {
+      addEnvSteps();
+      addRunSteps();
+      addAnalyzeSteps();
+    }
+    return steps;
+  }
+
+  function tourMenu() {
     tourEnd(false);
+    closeModal();
+    const admin = isAdmin();
     const root = document.createElement("div");
-    root.innerHTML = `<div class="tour-block dim"></div>
-      <div class="tour-welcome" role="dialog" aria-label="引导">
-        <h3>AgentLens 审计台</h3>
-        <p>判定智能体执行结果，并定位<b>失败所在层</b>。</p>
-        <ol><li>概览：查看可靠性分与高频失败层</li><li>追踪：按链路定位失败证据</li><li>标注：人工复核分歧与盲评样本</li></ol>
-        <div class="foot"><button class="btn ghost" data-t="skip">跳过</button><button class="btn primary" data-t="go">开始引导</button></div>
+    root.innerHTML = `<div class="tour-menu-scrim" data-t="close"></div>
+      <div class="tour-welcome" role="dialog" aria-modal="true" aria-label="选择新手引导主题">
+        <h3>AgentLens 实操引导</h3>
+        <p>引导期间不锁死页面，你可以直接点击控件、切换在线/离线、发起体检并查看真实结果。</p>
+        <div class="tour-topics">
+          <button type="button" class="tour-topic" data-topic="full">
+            <div class="tour-topic-head"><span>完整实操闭环</span><span class="badge pass">推荐</span></div>
+            <div class="tour-topic-desc">${admin
+              ? "切换对象 → 在线/离线与 API 设置 → 亲手跑一次 3 秒离线体检 → 热力图下钻、版本对比、执行链路、缺陷闭环与人工复核。"
+              : "切换对象 → 热力图下钻 → 版本对比与门禁 → 追踪抽屉执行链路 → 缺陷闭环与人工复核。"}</div>
+          </button>
+          ${admin ? `<button type="button" class="tour-topic" data-topic="settings">
+            <div class="tour-topic-head"><span>在线/离线切换与 API / 智能体设置</span><span class="badge">约 1 分钟</span></div>
+            <div class="tour-topic-desc">直接进入设置弹窗，演示离线回放与在线 API 切换、LLM 裁判 / 被测智能体接口测试，以及自定义智能体接入。</div>
+          </button>` : ""}
+          <button type="button" class="tour-topic" data-topic="analyze">
+            <div class="tour-topic-head"><span>定位失败、对比回归与人工复核</span><span class="badge">约 1 分钟</span></div>
+            <div class="tour-topic-desc">跳过环境配置与运行，直接演练热力图下钻、门禁对比、追踪抽屉执行链路、缺陷 6 步闭环与盲评复核。</div>
+          </button>
+        </div>
+        <div class="foot">
+          <span class="hint">快捷键：⌘K 搜索 · ? 术语表</span>
+          <button type="button" class="btn ghost sm" data-t="close">暂不需要</button>
+        </div>
       </div>`;
     document.body.appendChild(root);
-    T.els = { root };
+    T.els = { root, menu: true };
     root.onclick = (e) => {
-      const a = e.target.closest("[data-t]")?.dataset.t;
-      if (a === "go") { root.remove(); T.els = null; tourStart(); }
-      else if (a === "skip") tourEnd(true);
+      const topic = e.target.closest("[data-topic]")?.dataset.topic;
+      if (topic) { root.remove(); T.els = null; tourStart(topic); return; }
+      if (e.target.closest("[data-t='close']")) tourEnd(false);
     };
   }
 
-  async function tourStart() {
+  async function tourStart(mode = "full") {
     tourEnd(false);
     closeModal();
-    T.steps = await buildTour();
+    T.mode = mode;
+    T.createdRunId = null;
+    T.activeJobId = null;
+    T.steps = buildTourSteps(mode);
+    if (!T.steps.length) return toast("当前没有可演示的引导步骤");
     const root = document.createElement("div");
-    root.innerHTML = `<div class="tour-block"></div><div class="tour-spot"></div><div class="tour-pop" role="dialog"></div>`;
+    root.innerHTML = `<div class="tour-spot"></div><div class="tour-pop" role="dialog" aria-label="新手引导"></div>`;
     document.body.appendChild(root);
     T.els = { root, spot: $(".tour-spot", root), pop: $(".tour-pop", root) };
-    // 「术语」默认折叠；展开状态跨步骤保留，展开后气泡变高要重新定位
     root.addEventListener("toggle", (e) => { T.glossOpen = e.target.open; tourLayout(); }, true);
     root.addEventListener("click", (e) => {
       const a = e.target.closest("[data-t]")?.dataset.t;
-      if (a === "next") tourGo(T.i + 1);
-      else if (a === "prev") tourGo(T.i - 1);
+      if (a === "next") tourAdvance(1);
+      else if (a === "prev") tourAdvance(-1);
       else if (a === "skip") tourEnd(true);
+      else if (a === "cta") {
+        const step = T.steps[T.i];
+        step?.cta?.run?.();
+      }
     });
     tourGo(0);
   }
 
+  function tourAdvance(delta) {
+    clearTimeout(T.autoTimer);
+    T.autoTimer = null;
+    const cur = T.steps[T.i];
+    if ((cur?.id === "settings_modal" || cur?.id === "run_submit") && $("#modal").classList.contains("on")) {
+      T.closingModal = true;
+      closeModal();
+      T.closingModal = false;
+    }
+    tourGo(T.i + delta);
+  }
+
+  function tourNotify(event, payload = {}) {
+    if (!T.els?.pop || T.i < 0) return;
+    const step = T.steps[T.i];
+    if (!step) return;
+
+    if (event === "modal:settings:open" && step.id === "mode_entry") {
+      tourGo(T.i + 1);
+      return;
+    }
+    if ((event === "modal:settings:mode" || event === "modal:settings:tab") && step.id === "settings_modal") {
+      const tryEl = $(".tour-try", T.els.pop);
+      if (tryEl) {
+        tryEl.classList.add("done");
+        const txt = $(".tour-try-text", tryEl);
+        if (txt) txt.textContent = event === "modal:settings:mode"
+          ? `已切换为「${payload.mode === "live" ? "在线 API" : "离线回放"}」预览！点击「保存设置」生效或「取消」不保存，关闭弹窗后自动继续。`
+          : `已切换到「${payload.tab === "agents" ? "被测智能体" : "运行与 API"}」标签！关闭弹窗后自动继续。`;
+      }
+      setTimeout(() => tourLayout(), 60);
+      return;
+    }
+    if (event === "modal:close" && step.id === "settings_modal" && !T.closingModal) {
+      tourGo(T.i + 1);
+      return;
+    }
+    if (event === "modal:newrun:open" && step.id === "run_entry") {
+      tourGo(T.i + 1);
+      return;
+    }
+    if (event === "job:started" && step.id === "run_submit") {
+      T.activeJobId = payload.job?.job_id || null;
+      tourGo(T.i + 1);
+      return;
+    }
+    if (event === "job:finished") {
+      if (payload.job?.run_id) T.createdRunId = payload.job.run_id;
+      if (step.id === "run_progress") {
+        const tryEl = $(".tour-try", T.els.pop);
+        if (tryEl) {
+          tryEl.classList.add("done");
+          const txt = $(".tour-try-text", tryEl);
+          if (txt) txt.textContent = `体检已完成（${payload.job?.pass ?? 0} 通过 / ${payload.job?.fail ?? 0} 失败）！正在带你查看最新结果…`;
+        }
+        clearTimeout(T.autoTimer);
+        T.autoTimer = setTimeout(() => {
+          if (T.els?.pop && T.steps[T.i]?.id === "run_progress") tourGo(T.i + 1);
+        }, 1200);
+      }
+      return;
+    }
+    if (event === "job:ended" && step.id === "run_progress") {
+      const tryEl = $(".tour-try", T.els.pop);
+      if (tryEl) {
+        const txt = $(".tour-try-text", tryEl);
+        if (txt) txt.textContent = "任务已结束，点击「下一步」使用已有记录继续演示。";
+      }
+      return;
+    }
+    if (event === "target:changed" && step.id === "target") {
+      const tryEl = $(".tour-try", T.els.pop);
+      if (tryEl) {
+        tryEl.classList.add("done");
+        const txt = $(".tour-try-text", tryEl);
+        if (txt) txt.textContent = `已切换为「${S.catalog?.targets?.[payload.target] || payload.target}」，后续步骤将跟随此对象。`;
+      }
+      setTimeout(() => tourLayout(), 80);
+    }
+  }
+
   async function tourGo(i) {
+    clearTimeout(T.autoTimer);
+    T.autoTimer = null;
     if (i >= T.steps.length) return tourEnd(true, true);
-    if (i < 0 || !T.els) return;
+    if (i < 0 || !T.els?.pop) return;
+    const gen = ++T.stepGen;
     T.i = i;
     const step = T.steps[i];
-    const { pop } = T.els;
-    if (location.hash !== step.route) {
-      location.hash = step.route;
-      await new Promise((r) => setTimeout(r, 60));   // 等 hashchange 换掉旧页面，免得量到上一页的元素
-    }
+    if (typeof step.shouldSkip === "function" && step.shouldSkip()) return tourGo(i + 1);
+
+    const { pop, spot } = T.els;
     pop.style.opacity = "0";
+
+    const targetRoute = typeof step.resolveRoute === "function" ? await step.resolveRoute() : step.route;
+    if (gen !== T.stepGen || !T.els?.pop) return;
+    if (typeof step.resolveRoute === "function" && !targetRoute) return tourGo(i + 1);
+
+    if (targetRoute && location.hash !== targetRoute) {
+      location.hash = targetRoute;
+      await new Promise((r) => setTimeout(r, 80));
+      if (gen !== T.stepGen || !T.els?.pop) return;
+    }
+
+    if (typeof step.onEnter === "function") {
+      step.onEnter();
+      await new Promise((r) => setTimeout(r, 80));
+      if (gen !== T.stepGen || !T.els?.pop) return;
+    }
+
     if (step.drMode || step.drTab) {
-      // 抽屉默认停在「诊断摘要」，链路相关的步骤要先等抽屉渲染完再切到「执行链路」
       if (!(await waitFor(".drawer.on .dr-mode-tabs"))) return tourGo(i + 1);
-      if (T.i !== i || !T.els) return;
+      if (gen !== T.stepGen || !T.els?.pop) return;
       if (step.drMode) $(`.drawer.on .dr-mode-tabs [data-dr-mode="${step.drMode}"]`)?.click();
       if (step.drTab) $(`.drawer.on .detail .tabs [data-tab="${step.drTab}"]`)?.click();
     }
-    const el = await waitFor(step.sel);
-    if (T.i !== i || !T.els) return;
-    if (!el) return tourGo(i + 1);   // 页面上没有这个元素（如没有数据）就跳过这一步
-    el.scrollIntoView({ block: "nearest" });
+
+    const sel = typeof step.sel === "function" ? step.sel() : step.sel;
+    const el = sel ? await waitFor(sel, step.id === "run_progress" ? 2500 : 5000) : null;
+    if (gen !== T.stepGen || !T.els?.pop) return;
+    if (sel && !el) return tourGo(i + 1);
+
+    if (el && !step.dock) el.scrollIntoView({ block: "nearest" });
+    const bodyHtml = typeof step.body === "function" ? step.body() : step.body;
+    const tryHtml = step.tryText
+      ? `<div class="tour-try"><span class="tour-try-dot"></span><div><div class="tour-try-text">${step.tryText}</div>${step.cta ? `<div class="tour-try-acts"><button type="button" class="btn sm" data-t="cta">${esc(step.cta.label)}</button></div>` : ""}</div></div>`
+      : "";
     pop.innerHTML = `
-      <div class="step"><span>${i + 1} / ${T.steps.length}</span><button data-t="skip" title="Esc">跳过引导 ✕</button></div>
-      <h3>${step.title}</h3><p>${step.body}</p>
-      <details class="tour-gloss" ${T.glossOpen ? "open" : ""}><summary>术语</summary><dl class="gloss">${GLOSSARY.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl></details>
+      <div class="step">
+        <span class="step-meta">${step.phase ? `<span class="phase-tag">${esc(step.phase)}</span>` : ""}<span>${i + 1} / ${T.steps.length}</span></span>
+        <button type="button" data-t="skip" title="Esc">退出引导 ✕</button>
+      </div>
+      <h3>${step.title}</h3>
+      <p>${bodyHtml}</p>
+      ${tryHtml}
+      <details class="tour-gloss" ${T.glossOpen ? "open" : ""}><summary>术语速查</summary><dl class="gloss">${GLOSSARY.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl></details>
       <div class="dots">${T.steps.map((_, k) => `<i class="${k === i ? "on" : ""}"></i>`).join("")}</div>
-      <div class="foot"><span class="hint">← → 翻页</span>
-        ${i ? `<button class="btn sm" data-t="prev">上一步</button>` : ""}
-        <button class="btn sm primary" data-t="next">${i === T.steps.length - 1 ? "完成" : "下一步"}</button></div>`;
-    T.target = el;
-    T.place = step.place;
+      <div class="foot"><span class="hint">可直接操作页面</span>
+        ${i ? `<button type="button" class="btn sm" data-t="prev">上一步</button>` : ""}
+        <button type="button" class="btn sm primary" data-t="next">${i === T.steps.length - 1 ? "完成" : "下一步"}</button></div>`;
+    const primaryEl = el && typeof step.spotWrap === "function" ? step.spotWrap(el) : el;
+    const rawSpotSels = typeof step.spotSels === "function" ? step.spotSels() : step.spotSels;
+    const spotTargets = Array.isArray(rawSpotSels)
+      ? rawSpotSels.map((s) => $(s)).filter((x) => x && x.getBoundingClientRect().width)
+      : [];
+    T.target = primaryEl;
+    T.targets = spotTargets.length ? spotTargets : (primaryEl ? [primaryEl] : []);
+    T.place = step.place || null;
+    T.dock = step.dock || null;
+    T.noDim = Boolean(step.noDim);
+    spot.classList.toggle("nodim", T.noDim);
     tourLayout();
     pop.style.opacity = "1";
-    $("[data-t=next]", pop).focus({ preventScroll: true });
   }
 
   function tourLayout() {
-    if (!T.els?.pop || !T.target) return;
+    if (!T.els?.pop) return;
     const { spot, pop } = T.els;
-    const r = T.target.getBoundingClientRect();
-    const pad = 6, W = innerWidth, H = innerHeight;
-    const box = { l: Math.max(4, r.left - pad), t: Math.max(4, r.top - pad), r: Math.min(W - 4, r.right + pad), b: Math.min(H - 4, r.bottom + pad) };
-    Object.assign(spot.style, { left: `${box.l}px`, top: `${box.t}px`, width: `${box.r - box.l}px`, height: `${box.b - box.t}px` });
-    const pw = pop.offsetWidth, ph = pop.offsetHeight, gap = 12;
+    const W = innerWidth, H = innerHeight, pad = 6, gap = 12;
+    const pw = pop.offsetWidth, ph = pop.offsetHeight;
+    let box = null;
+    const rects = (T.targets || (T.target ? [T.target] : []))
+      .filter((el) => el && el.isConnected)
+      .map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height);
+    if (rects.length) {
+      const l = Math.min(...rects.map((r) => r.left));
+      const t = Math.min(...rects.map((r) => r.top));
+      const r = Math.max(...rects.map((r) => r.right));
+      const b = Math.max(...rects.map((r) => r.bottom));
+      box = { l: Math.max(4, l - pad), t: Math.max(4, t - pad), r: Math.min(W - 4, r + pad), b: Math.min(H - 4, b + pad) };
+      spot.style.opacity = "1";
+      Object.assign(spot.style, { left: `${box.l}px`, top: `${box.t}px`, width: `${box.r - box.l}px`, height: `${box.b - box.t}px` });
+    }
+    if (!box) spot.style.opacity = "0";
+
+    if (T.dock === "br") {
+      pop.style.left = `${Math.max(12, W - pw - 18)}px`;
+      pop.style.top = `${Math.max(12, H - ph - 18)}px`;
+      return;
+    }
+    if (T.dock === "bl") {
+      pop.style.left = `18px`;
+      pop.style.top = `${Math.max(12, H - ph - 18)}px`;
+      return;
+    }
+    if (!box) {
+      pop.style.left = `${Math.max(12, W - pw - 18)}px`;
+      pop.style.top = `${Math.max(12, H - ph - 18)}px`;
+      return;
+    }
     const fits = { bottom: H - box.b >= ph + gap, top: box.t >= ph + gap, right: W - box.r >= pw + gap, left: box.l >= pw + gap };
-    const side = [T.place, "bottom", "top", "right", "left"].filter(Boolean).find((s) => fits[s]) || "inside";
+    const side = [T.place, "bottom", "top", "right", "left"].filter(Boolean).find((s) => fits[s]) || "br";
     let x, y;
     if (side === "bottom") { x = box.l; y = box.b + gap; }
     else if (side === "top") { x = box.l; y = box.t - ph - gap; }
     else if (side === "right") { x = box.r + gap; y = box.t; }
     else if (side === "left") { x = box.l - pw - gap; y = box.t; }
-    else { x = box.r - pw - 16; y = box.b - ph - 16; }   // 目标太大：气泡放在高亮区域内的右下角
+    else { x = W - pw - 18; y = H - ph - 18; }
     pop.style.left = `${Math.max(12, Math.min(W - pw - 12, x))}px`;
     pop.style.top = `${Math.max(12, Math.min(H - ph - 12, y))}px`;
   }
 
-  function waitFor(sel, timeout = 6000) {
+  function waitFor(sel, timeout = 5000) {
+    const sels = Array.isArray(sel) ? sel : [sel];
+    const hasDrawer = sels.some((s) => s.includes("drawer"));
     return new Promise((resolve) => {
       const t0 = Date.now();
       (function poll() {
-        const el = $(sel);
-        // 抽屉有 180ms 的滑入动画，等它停稳再量位置
-        if (el && el.getBoundingClientRect().width && !$(".loading")) return setTimeout(() => resolve(el), sel.includes("drawer") ? 260 : 60);
+        if (!$(".loading")) {
+          for (const s of sels) {
+            const el = $(s);
+            if (el && el.getBoundingClientRect().width) {
+              return setTimeout(() => resolve(el), hasDrawer ? 240 : 60);
+            }
+          }
+        }
         if (Date.now() - t0 > timeout) return resolve(null);
         setTimeout(poll, 80);
       })();
@@ -2924,29 +3354,63 @@
   }
 
   function tourEnd(done, finished = false) {
+    clearTimeout(T.autoTimer);
+    T.autoTimer = null;
+    T.stepGen += 1;
     T.els?.root.remove();
     T.els = null;
     T.i = -1;
     T.target = null;
+    T.targets = [];
+    T.place = null;
+    T.dock = null;
+    T.noDim = false;
     T.glossOpen = false;
     if (done) {
       safeSet("al.tourDone", "1");
-      if (finished) { location.hash = "#/overview"; toast("引导完成，可从左下角重开"); }
+      if (finished) {
+        toast("引导完成，可随时从左下角「引导」分主题重开");
+        if (parseHash().parts[0] === "overview" || !parseHash().parts.length) rerender();
+      }
     }
   }
 
   addEventListener("resize", () => tourLayout());
   document.addEventListener("scroll", () => tourLayout(), true);
-  // 引导期间截住键盘，避免 J / K / Esc 同时驱动页面
+  // 监听实操动作，自动衔接下一步
+  addEventListener("hashchange", () => {
+    if (!T.els?.pop || T.i < 0) return;
+    const step = T.steps[T.i];
+    if (!step) return;
+    const { parts } = parseHash();
+    if (step.id === "overview_heat" && parts[0] === "runs" && parts[1]) {
+      tourGo(T.i + 1);
+    } else if (step.id === "runs_compare" && parts[0] === "compare") {
+      tourGo(T.i + 1);
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!T.els?.pop || T.i < 0) return;
+    const step = T.steps[T.i];
+    if (step?.id === "trace_summary" && e.target.closest('.drawer.on [data-dr-mode="trace"]')) {
+      setTimeout(() => { if (T.els?.pop && T.steps[T.i]?.id === "trace_summary") tourGo(T.i + 1); }, 120);
+    }
+  }, true);
+  // 引导期间仅在非输入/非弹窗状态响应快捷键，不阻挡正常交互
   document.addEventListener("keydown", (e) => {
     if (!T.els) return;
-    e.stopImmediatePropagation();
-    if (!T.els.pop) { if (e.key === "Escape") tourEnd(true); return; }
-    // 焦点在「术语」折叠标题上时，Enter / 空格交给浏览器展开收起，不当成翻页
-    if ((e.key === "Enter" || e.key === " ") && e.target instanceof Element && e.target.closest(".tour-gloss > summary")) return;
-    if (e.key === "ArrowRight" || e.key === "Enter") { e.preventDefault(); tourGo(T.i + 1); }
-    else if (e.key === "ArrowLeft") tourGo(T.i - 1);
-    else if (e.key === "Escape") tourEnd(true);
+    if (T.els.menu) {
+      if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); tourEnd(false); }
+      return;
+    }
+    if (!T.els.pop) return;
+    if ($("#modal")?.classList.contains("on")) return;
+    const tag = e.target instanceof Element ? e.target.tagName : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.target instanceof Element && e.target.closest(".tour-gloss > summary")) return;
+    if (e.key === "ArrowRight") { e.preventDefault(); tourAdvance(1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); tourAdvance(-1); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); tourEnd(true); }
   }, true);
 
   // ---------------------------------------------------------------- 账号、门禁与成员管理
@@ -3100,6 +3564,7 @@
       };
     };
     render();
+    tourNotify("modal:settings:open", { tab: mainTab });
   }
 
   async function logout() {
@@ -3339,8 +3804,7 @@
       toast("密码已被重置，请及时修改密码");
       changePasswordModal(true);
     } else if (parseHash().q.get("tour") === "1") {
-      // 仅在显式 ?tour=1 或用户点击左下角「引导」时开启引导，不再首次自动弹窗拦截
-      tourWelcome();
+      tourMenu();
     }
   }
 
@@ -3365,11 +3829,12 @@
       const a = act.dataset.act;
       if (a === "newrun") { if (isAdmin()) newRunModal(); }
       else if (a === "agents") { if (isAdmin()) settingsModal("agents"); }
-      else if (a === "tour") tourStart();
+      else if (a === "tour") tourMenu();
+      else if (a === "tourFull") tourStart("full");
+      else if (a === "dismissTourBanner") { safeSet("al.tourBannerDismissed", "1"); rerender(); }
       else if (a === "rename") { if (isAdmin()) renameModal(act.dataset.run); }
       else if (a === "report") reportModal(act.dataset.run);
       else if (a === "newqueue") { if (canReview()) sampleModal(); }
-      else if (a === "hideOnboard") { safeSet("al.hideOnboard", "1"); rerender(); }
       return;
     }
     if (e.target.closest(".nav nav a, .nav-foot a[data-nav]")) setMobileNav(false);
@@ -3390,7 +3855,7 @@
     setTimeout(() => $("#targetSel")?.focus(), 40);
   });
   $("#cmdkBtn").onclick = cmdk;
-  $("#tourBtn").onclick = () => tourStart();
+  $("#tourBtn").onclick = () => tourMenu();
   $("#settingsBtn").onclick = () => { if (isAdmin()) settingsModal(); };
   $("#modeBtn").onclick = () => { if (isAdmin()) settingsModal(); };
   $("#pwdBtn").onclick = () => changePasswordModal(false);
