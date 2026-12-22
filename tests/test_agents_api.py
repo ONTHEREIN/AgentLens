@@ -309,17 +309,8 @@ class AgentsApiTest(unittest.TestCase):
         self.assertNotIn("customer_bot", ov2["targets"])
         self.assertNotIn("customer_bot", [s["id"] for s in ov2["suites"]])
 
-    @unittest.expectedFailure
     def test_hot_reload_relabels_runs_without_restart(self) -> None:
-        """/api/runs 用热加载后的 suite_of 给历史运行标注用例集：新增 / 停用 / 启用 / 删除后立即变化。
-
-        已知缺陷（规格 §5 验证要点 4 未完全满足，2026-12-22 收尾时发现，修复点不在本会话可改文件内）：
-        `/api/runs` 走 SQLite 索引，`IndexStore.sync()` 只按 mtime/size 增量建档，suite_of 变化后不会重算
-        已有运行的 suite 标签；`reload_suites()` 又把 store._suite_of 更新成与查询入参相同，使
-        `IndexStore.list_runs()` 跳过查询期重算。结果是审计台「运行」页的历史运行归属要重启才刷新
-        （文件扫描回退路径 audit.list_runs(index=None) 是正确的）。在 server.py 的 reload_suites 或
-        index.py 里修好后，删除本装饰器即可。
-        """
+        """/api/runs 与 SQLite traces 索引在热加载后立即更新历史运行的用例集归属（新增 / 停用 / 启用 / 删除）。"""
         run_id = "20261222_120000"
         run_dir = self.tmp_root / "results" / run_id
         run_dir.mkdir(parents=True)
@@ -370,19 +361,23 @@ class AgentsApiTest(unittest.TestCase):
         })
         self.assertEqual(st, 201)
         self.assertEqual(suite_of_run(), "hot_bot")
+        self.assertEqual(len(self.httpd.index_store.filter_traces(suite="hot_bot")), 1)
 
         # 停用：用例集立即卸载，归属回到未知；启用后恢复
         st, _ = self._request("PATCH", "/api/agents/hot_bot", {"enabled": False})
         self.assertEqual(st, 200)
         self.assertIsNone(suite_of_run())
+        self.assertEqual(len(self.httpd.index_store.filter_traces(suite="hot_bot")), 0)
         st, _ = self._request("PATCH", "/api/agents/hot_bot", {"enabled": True})
         self.assertEqual(st, 200)
         self.assertEqual(suite_of_run(), "hot_bot")
+        self.assertEqual(len(self.httpd.index_store.filter_traces(suite="hot_bot")), 1)
 
         # 删除注册配置（默认不清磁盘）：归属随之失效
         st, _ = self._request("DELETE", "/api/agents/hot_bot", {})
         self.assertEqual(st, 200)
         self.assertIsNone(suite_of_run())
+        self.assertEqual(len(self.httpd.index_store.filter_traces(suite="hot_bot")), 0)
         self.assertTrue((self.tmp_root / "cases" / "hot_bot").is_dir())
 
     def _wait_job(self, job_id: str, timeout: float = 10.0) -> dict:

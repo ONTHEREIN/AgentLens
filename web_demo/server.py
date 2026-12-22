@@ -789,11 +789,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
 
         store = self.index_store
         if store is not None:
-            with store._lock:
-                store._suite_of = dict(new_suite_of)
-                store._case_dimensions = {cid: c.dimension for cid, c in new_case_index.items()}
-                store._injected_cases = {cid for cid, c in new_case_index.items() if c.inject is not None}
             try:
+                store.update_catalog(suite_of=new_suite_of, cases=new_case_index)
                 store.sync()
             except Exception:
                 pass

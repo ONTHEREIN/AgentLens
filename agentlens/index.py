@@ -295,6 +295,75 @@ class IndexStore:
                     sys.stderr.write(f"[agentlens.index] 重建索引失败，将回退到文件扫描：{second_err}\n")
                     raise
 
+    def update_catalog(
+        self,
+        *,
+        suite_of: dict[str, str],
+        cases: dict[str, Case] | None = None,
+        case_dimensions: dict[str, str] | None = None,
+    ) -> None:
+        """热加载用例目录映射并重算已建档 traces/runs 的用例集归属与校准标记。"""
+        new_suite_of = dict(suite_of)
+        new_dims = (
+            dict(case_dimensions)
+            if case_dimensions is not None
+            else _extract_case_dimensions(cases)
+        )
+        new_injected = _extract_injected_cases(cases)
+
+        with self._lock:
+            self._suite_of = new_suite_of
+            self._case_dimensions = new_dims
+            self._injected_cases = new_injected
+
+            def _relabel() -> None:
+                conn, _ = self._ensure_conn()
+                trace_updates: list[tuple[str | None, str | None, str]] = []
+                for row in conn.execute("SELECT DISTINCT case_id, suite, dimension FROM traces"):
+                    cid = row["case_id"]
+                    desired_suite = new_suite_of.get(cid)
+                    desired_dim = new_dims.get(cid, row["dimension"])
+                    if row["suite"] != desired_suite or row["dimension"] != desired_dim:
+                        trace_updates.append((desired_suite, desired_dim, cid))
+
+                resolved = self._resolve_suites_for_runs(conn, new_suite_of)
+                injected_runs: set[str] = set()
+                if new_injected:
+                    for row in conn.execute("SELECT DISTINCT run_id, case_id FROM traces"):
+                        if row["case_id"] in new_injected:
+                            injected_runs.add(row["run_id"])
+
+                run_updates: list[tuple[int, str, str]] = []
+                for row in conn.execute("SELECT run_id, is_calibration, summary_json FROM runs"):
+                    rid = row["run_id"]
+                    summary = json.loads(row["summary_json"])
+                    new_suite = resolved.get(rid)
+                    new_is_cal = 1 if (
+                        new_suite in ("faults", "calibration") or rid in injected_runs
+                    ) else 0
+                    if summary.get("suite") != new_suite or row["is_calibration"] != new_is_cal:
+                        summary["suite"] = new_suite
+                        run_updates.append((
+                            new_is_cal,
+                            json.dumps(summary, ensure_ascii=False),
+                            rid,
+                        ))
+
+                if trace_updates or run_updates:
+                    with conn:
+                        if trace_updates:
+                            conn.executemany(
+                                "UPDATE traces SET suite = ?, dimension = ? WHERE case_id = ?",
+                                trace_updates,
+                            )
+                        if run_updates:
+                            conn.executemany(
+                                "UPDATE runs SET is_calibration = ?, summary_json = ? WHERE run_id = ?",
+                                run_updates,
+                            )
+
+            self._run_with_healing(_relabel)
+
     # ---------------------------------------------------------------- sync
 
     def rebuild(self) -> SyncReport:
