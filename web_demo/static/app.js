@@ -20,44 +20,179 @@
   };
   // 「问题出在」是可选标签（对应 audit.DISPOSITIONS），不再推导别的标注项
   const TAGS = { agent_defect: "智能体", case_too_strict: "用例过严", judge_wrong: "裁判误判", case_invalid: "用例无效", unsure: "拿不准" };
+  const ROLE_RANK = { viewer: 1, reviewer: 2, admin: 3 };
+  const ROLE_LABEL = { viewer: "只读", reviewer: "标注员", admin: "管理员" };
+  const SEVERITY_LABEL = { high: "高", medium: "中", low: "低" };
 
   // ---------------------------------------------------------------- utils
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtCodeTitle = (v) => esc(v).replace(/`([^`]+)`/g, "<code>$1</code>");
+  const fmtSeverity = (v) => (v == null || v === "" ? null : (SEVERITY_LABEL[String(v).toLowerCase()] || v));
+  const fmtEvalVal = (v) => (v === "none" ? "无" : v);
+  const fmtKappa = (v) => (v == null || Number.isNaN(Number(v)) ? "—" : Number(v).toFixed(2));
+  const fmtElapsed = (startedAt, finishedAt) => {
+    if (!startedAt) return "";
+    const t0 = Date.parse(startedAt);
+    if (Number.isNaN(t0)) return "";
+    const t1 = finishedAt ? Date.parse(finishedAt) : Date.now();
+    const sec = Math.max(0, Math.floor((t1 - t0) / 1000));
+    return sec >= 60 ? `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s` : `${sec}s`;
+  };
   const ms = (v) => v == null ? "—" : v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${Math.round(v)}ms`;
   const time = (iso) => iso ? iso.slice(5, 16).replace("T", " ") : "—";
   const debounce = (fn, t) => { let h; return (...a) => { clearTimeout(h); h = setTimeout(() => fn(...a), t); }; };
   const safeGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
   const safeSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* 无痕模式等 */ } };
 
+  // 轻量零依赖 Markdown 渲染：所有文本经 esc / markFn 转义后再排版，防止 XSS 并保留 <mark> 高亮
+  function renderMd(text, markFn = esc) {
+    const src = String(text ?? "").replace(/\r\n?/g, "\n");
+    if (!src.trim()) return "";
+    const inline = (s) => {
+      const parts = String(s).split(/(`[^`\n]+`)/g);
+      return parts.map((p) => {
+        if (p.length >= 2 && p.startsWith("`") && p.endsWith("`")) return `<code>${esc(p.slice(1, -1))}</code>`;
+        return markFn(p).replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+      }).join("");
+    };
+    const renderBlocks = (chunk) => {
+      const lines = chunk.split("\n");
+      const out = [];
+      let i = 0;
+      const isSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
+      const splitRow = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) { i++; continue; }
+        // 表格
+        if (line.includes("|") && i + 1 < lines.length && isSep(lines[i + 1])) {
+          const head = splitRow(line);
+          i += 2;
+          const body = [];
+          while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+            body.push(splitRow(lines[i]));
+            i++;
+          }
+          out.push(`<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${body.map((r) => `<tr>${head.map((_, idx) => `<td>${inline(r[idx] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+          continue;
+        }
+        // 标题
+        const hm = line.match(/^(#{1,4})\s+(.+)$/);
+        if (hm) {
+          const tag = hm[1].length <= 2 ? "h4" : "h5";
+          out.push(`<${tag}>${inline(hm[2])}</${tag}>`);
+          i++;
+          continue;
+        }
+        // 无序列表
+        if (/^\s*[-*•]\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+            items.push(`<li>${inline(lines[i].replace(/^\s*[-*•]\s+/, ""))}</li>`);
+            i++;
+          }
+          out.push(`<ul>${items.join("")}</ul>`);
+          continue;
+        }
+        // 有序列表
+        if (/^\s*\d+[.)]\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+            items.push(`<li>${inline(lines[i].replace(/^\s*\d+[.)]\s+/, ""))}</li>`);
+            i++;
+          }
+          out.push(`<ol>${items.join("")}</ol>`);
+          continue;
+        }
+        // 普通段落
+        const para = [];
+        while (i < lines.length && lines[i].trim() && !/^(#{1,4})\s+/.test(lines[i]) && !/^\s*[-*•]\s+/.test(lines[i]) && !/^\s*\d+[.)]\s+/.test(lines[i]) && !(lines[i].includes("|") && i + 1 < lines.length && isSep(lines[i + 1]))) {
+          para.push(inline(lines[i]));
+          i++;
+        }
+        out.push(`<p>${para.join("<br>")}</p>`);
+      }
+      return out.join("");
+    };
+    const out = [];
+    const fenceRe = /```[^\n]*\n([\s\S]*?)```/g;
+    let last = 0, m;
+    while ((m = fenceRe.exec(src)) !== null) {
+      if (m.index > last) out.push(renderBlocks(src.slice(last, m.index)));
+      out.push(`<pre class="code"><code>${esc(m[1].replace(/\n$/, ""))}</code></pre>`);
+      last = fenceRe.lastIndex;
+    }
+    if (last < src.length) out.push(renderBlocks(src.slice(last)));
+    return out.join("");
+  }
+
+  // 读接口缓存 15 秒：页面内写操作会整体清空，但别的用户 / 别的会话改的数据（新注册、队列进度）也要能看到
+  const API_TTL_MS = 15000;
   const cache = new Map();
   async function api(path) {
-    if (cache.has(path)) return cache.get(path);
+    const hit = cache.get(path);
+    if (hit && Date.now() - hit.at < API_TTL_MS) return hit.p;
     const p = fetch(path).then(async (r) => {
-      const d = await r.json();
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 401 && !path.startsWith("/api/auth/")) {
+        handleUnauthorized();
+        throw new Error(d.error || "登录已失效");
+      }
       if (!r.ok) throw new Error(d.error || r.status);
       return d;
     });
-    cache.set(path, p);
+    cache.set(path, { at: Date.now(), p });
     p.catch(() => cache.delete(path));
     return p;
   }
-  async function post(path, body) {
-    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const d = await r.json();
+  async function requestJson(method, path, body) {
+    const opts = { method, headers: { "Content-Type": "application/json" } };
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    const r = await fetch(path, opts);
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 401 && !path.startsWith("/api/auth/")) {
+      handleUnauthorized();
+      throw new Error(d.error || "登录已失效");
+    }
     if (!r.ok) throw new Error(d.error || r.status);
     cache.clear();   // 写入后所有派生数字都要重算
     return d;
   }
+  const post = (path, body) => requestJson("POST", path, body);
+  const patch = (path, body) => requestJson("PATCH", path, body);
+  const del = (path, body) => requestJson("DELETE", path, body);
   async function reloadRuns() { S.runs = (await api("/api/runs")).runs; }
+  async function refreshCatalogAndUI() {
+    cache.clear();
+    const [cat] = await Promise.all([api("/api/catalog"), reloadRuns()]);
+    S.catalog = cat;
+    S.suiteMeta = Object.fromEntries(cat.suites.map((s) => [s.id, s]));
+    // 智能体新增 / 改名 / 停用 / 删除后，侧边栏的对象下拉要跟着变（它平时只在 setTarget 里重建）
+    syncTargetUI();
+    safeSet("al.target", S.target);
+    syncModeUI(cat.mode || "offline");
+    rerender();
+  }
 
   function toast(msg) {
     const t = $("#toast");
+    t.classList.remove("with-act");
     t.textContent = msg;
     t.classList.add("on");
     clearTimeout(toast.t);
     toast.t = setTimeout(() => t.classList.remove("on"), 2200);
+  }
+  function toastAction(html, duration = 8000) {
+    const t = $("#toast");
+    t.classList.add("with-act");
+    t.innerHTML = html;
+    t.classList.add("on");
+    clearTimeout(toast.t);
+    const hide = () => { clearTimeout(toast.t); t.classList.remove("on"); };
+    t.querySelectorAll("[data-toast-close], a").forEach((el) => el.addEventListener("click", hide));
+    toast.t = setTimeout(hide, duration);
   }
   function parseHash() {
     const raw = location.hash.replace(/^#\/?/, "");
@@ -73,7 +208,97 @@
   }
 
   // ---------------------------------------------------------------- 共享状态与取数口
-  const S = { catalog: null, runs: [], suiteMeta: {}, peekList: [], rowIndex: {}, labels: {} };
+  const S = { catalog: null, target: null, runs: [], defects: [], jobs: [], jobStates: {}, jobPollTimer: null, jobDockCollapsed: false, cancelling: new Set(), suiteMeta: {}, peekList: [], rowIndex: {}, labels: {}, user: null, needsSetup: false, pendingCount: 0 };
+  const isJobActive = (j) => j && (j.status === "queued" || j.status === "running");
+  const targetOfRun = (runId) => {
+    const r = runById(runId);
+    return r?.suite ? S.suiteMeta[r.suite]?.target || null : null;
+  };
+  const validTargets = () => {
+    if (!S.catalog) return [];
+    const list = Object.keys(S.catalog.targets || {}).filter((t) => (S.catalog.suites || []).some((s) => s.target === t && !s.injected));
+    return list.length ? list : Object.keys(S.catalog.targets || {});
+  };
+  const primarySuiteOf = (targetId) => {
+    const suites = S.catalog?.suites || [];
+    return (suites.find((s) => s.target === targetId && !s.injected) || suites.find((s) => s.target === targetId) || suites[0])?.id || "";
+  };
+  const targetSuites = (targetId, includeInjected = false) =>
+    (S.catalog?.suites || []).filter((s) => s.target === targetId && (includeInjected || !s.injected)).map((s) => s.id);
+  function syncTargetUI() {
+    if (!S.catalog) return;
+    const targets = validTargets();
+    if (!targets.length) return;
+    if (!targets.includes(S.target)) S.target = targets[0];
+    const opts = targets.map((k) => `<option value="${esc(k)}" ${k === S.target ? "selected" : ""}>${esc(S.catalog.targets[k] || k)}</option>`).join("");
+    for (const id of ["#targetSel", "#mobileTargetSel"]) {
+      const sel = $(id);
+      if (sel) {
+        if (sel.innerHTML !== opts) sel.innerHTML = opts;
+        sel.value = S.target;
+      }
+    }
+    const name = S.catalog.targets[S.target] || S.target;
+    const miniTxt = $("#targetMiniTxt");
+    if (miniTxt) miniTxt.textContent = name.slice(0, 1);
+    const miniBtn = $("#targetMiniBtn");
+    if (miniBtn) miniBtn.title = `被测对象：${name}（点击切换）`;
+  }
+  function setTarget(t, { rerenderPage = true, fromUser = false } = {}) {
+    const targets = validTargets();
+    if (!targets.length) return;
+    const next = targets.includes(t) ? t : targets[0];
+    S.target = next;
+    safeSet("al.target", next);
+    syncTargetUI();
+    if (rerenderPage) {
+      const { q } = parseHash();
+      if (fromUser) {
+        // URL 里旧对象留下的参数会让新对象的页面显示成空的，切换时一并清掉
+        const patch = {};
+        if (q.has("target")) patch.target = null;
+        if (q.has("object")) patch.object = null;
+        if (q.has("suite") && !targetSuites(next, true).includes(q.get("suite"))) patch.suite = null;
+        const runTarget = q.has("run") ? targetOfRun(q.get("run")) : null;
+        if (runTarget && runTarget !== next) patch.run = null;
+        if (Object.keys(patch).length) setQuery(patch);
+        else rerender();
+      } else {
+        rerender();
+      }
+    }
+  }
+  const recordsSubTabs = (active) => {
+    const chatRuns = S.runs.filter((r) => r.source === "chat");
+    return `<div class="seg">
+      <a class="${active === "runs" ? "on" : ""}" href="#/runs">批量运行</a>
+      <a class="${active === "traces" ? "on" : ""}" href="#/traces">追踪检索</a>
+      ${chatRuns.length ? `<a class="${active === "chat" ? "on" : ""}" href="#/traces?run=${encodeURIComponent(chatRuns[0].run_id)}">线上对话<span class="n">${chatRuns.length}</span></a>` : ""}
+    </div>`;
+  };
+  const reviewSubTabs = (active) => `<div class="seg">
+    <a class="${active === "annotate" ? "on" : ""}" href="#/annotate">标注队列</a>
+    <a class="${active === "evaluators" ? "on" : ""}" href="#/evaluators">裁判校准</a>
+  </div>`;
+  function syncAnnotateBadge(queues) {
+    const b = $("#navBadge");
+    if (!b || !Array.isArray(queues)) return;
+    const pending = queues.reduce((sum, x) => sum + Math.max(0, (x.total || 0) - (x.done || 0)), 0);
+    b.textContent = pending;
+    b.hidden = !pending;
+  }
+  function syncRunsBadge() {
+    const b = $("#runsBadge");
+    if (!b) return;
+    const n = S.jobs.filter(isJobActive).length;
+    b.textContent = n;
+    b.hidden = !n;
+    b.classList.toggle("running", n > 0);
+  }
+  const hasRole = (min) => (ROLE_RANK[S.user?.role] || 0) >= (ROLE_RANK[min] || 99);
+  const isAdmin = () => hasRole("admin");
+  const canReview = () => hasRole("reviewer");
+  const roleBadge = (role) => `<span class="badge role-${esc(role)}">${esc(ROLE_LABEL[role] || role)}</span>`;
   const isEval = (suite) => !!S.suiteMeta[suite]?.injected;   // 注入集测的是裁判，不算被测对象的分数
   const short = (suite) => suite === "chat" ? "线上" : S.suiteMeta[suite]?.short || suite || "—";
   const dimLabel = (id) => S.catalog.dimensions.find((d) => d.id === id)?.label || id || "—";
@@ -114,7 +339,7 @@
     return `<div class="exempt-box">
       <div class="exempt-head"><span class="badge warn">计划豁免</span><span>${casesN} 条用例启用 <code>plan_allow_extra</code>，放行 <b>${totalCalls}</b> 次</span><span class="subtle">须与通过率并看</span></div>
       <ul class="exempt-list">${exemptions.map((e) => `<li>
-        <span class="exempt-case" data-peek="${esc(runId)}|${esc(e.case_id)}|${e.turn || 0}">${esc(e.case_id)}${e.turn ? `#${e.turn}` : ""}</span>
+        <span class="exempt-case" tabindex="0" data-peek="${esc(runId)}|${esc(e.case_id)}|${e.turn || 0}">${esc(e.case_id)}${e.turn ? `#${e.turn}` : ""}</span>
         <span class="chip">${esc(fmtExempt(e.tools))}</span>
         ${e.samples > 1 ? `<span class="subtle">${e.samples} 个样本</span>` : ""}
         <span>${esc(e.reason)}</span>
@@ -146,9 +371,15 @@
 
   // ---------------------------------------------------------------- router
   async function onRoute() {
+    if (!S.user) return;
     const { parts, q } = parseHash();
     const page = parts[0] || "overview";
-    $$(".nav nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === page || (page === "compare" && a.dataset.nav === "runs")));
+    const qt = q.get("target");
+    if (qt && validTargets().includes(qt) && qt !== S.target) {
+      setTarget(qt, { rerenderPage: false });
+    }
+    const navKey = { overview: "overview", runs: "runs", compare: "runs", traces: "runs", defects: "defects", annotate: "annotate", evaluators: "annotate", users: "users" }[page] || "overview";
+    $$(".nav nav a, .nav-foot a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === navKey));
     $("#shell").classList.toggle("focus", page === "annotate" && !!parts[1]);
     const view = $("#view");
     const rest = new URLSearchParams(q);
@@ -161,9 +392,10 @@
       view.onchange = null;
       view.innerHTML = `<div class="loading">加载中…</div>`;
       try {
-        const render = { overview: pOverview, runs: pRuns, traces: pTraces, defects: pDefects, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators }[page] || pOverview;
+        const render = { overview: pOverview, runs: pRuns, traces: pTraces, defects: pDefects, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators, users: pUsers }[page] || pOverview;
         await render(view, parts.slice(1), q);
       } catch (e) {
+        if (!S.user) return;
         view.innerHTML = `<div class="page"><div class="empty">加载失败：${esc(e.message)}</div></div>`;
       }
     }
@@ -173,11 +405,13 @@
 
   // ---------------------------------------------------------------- 概览
   async function pOverview(view, _p, q) {
-    const targets = Object.keys(S.catalog.targets).filter((t) => S.catalog.suites.some((s) => s.target === t && !s.injected));
-    const target = targets.includes(q.get("target")) ? q.get("target") : targets[0];
-    const suites = S.catalog.suites.filter((s) => s.target === target && !s.injected).map((s) => s.id);
+    const targets = validTargets();
+    const target = targets.includes(q.get("target")) ? q.get("target") : (targets.includes(S.target) ? S.target : targets[0]);
+    if (target && target !== S.target) setTarget(target, { rerenderPage: false });
+    const suites = targetSuites(target, false);
     const ov = await api("/api/overview");
     const queues = (await api("/api/queues")).queues;
+    syncAnnotateBadge(queues);
     const main = latestOf(suites[0]);
     const detail = main ? await api(`/api/runs/${main.run_id}`) : null;
     const prev = prevNamed(main);
@@ -185,25 +419,75 @@
     const layerTotals = {};
     if (detail) for (const d of detail.heatmap.dimensions) for (const l of detail.heatmap.layers) layerTotals[l] = (layerTotals[l] || 0) + (detail.heatmap.cells[d]?.[l] || 0);
     const top = Object.entries(layerTotals).sort((a, b) => b[1] - a[1])[0];
-    const kappaQ = queues.find((x) => x.blind && x.done < x.total);
-    const seen = ov.agreement.verdict.n;
-    const steps = [
-      { done: S.runs.length > 0, text: "发起一次运行", href: "#/runs" },
-      { done: safeGet("al.openedFail") === "1", text: "查看一条失败追踪的归因层", href: main ? `#/runs/${main.run_id}?verdict=fail` : "#/runs" },
-      { done: seen >= 10, text: `标注 10 条（${Math.min(seen, 10)}/10）`, href: "#/annotate" },
-    ];
-    const nextIdx = steps.findIndex((s) => !s.done);
-    const showOnboard = nextIdx >= 0 && safeGet("al.hideOnboard") !== "1";
+    const targetName = S.catalog.targets[target] || target;
+    const queueMatchesTarget = (x) => {
+      if ((x.items || []).some((it) => targetOfRun(it.run_id) === target)) return true;
+      return Boolean(targetName && String(x.name || "").includes(targetName));
+    };
+    const kappaQ = queues.find((x) => x.blind && x.done < x.total && queueMatchesTarget(x));
+    const targetSysPendingKeys = new Set();
+    for (const x of queues) {
+      if (!x.system) continue;
+      for (const it of x.items || []) {
+        if (!it.done && targetOfRun(it.run_id) === target) targetSysPendingKeys.add(it.trace_key || `${it.run_id}|${it.case_id}`);
+      }
+    }
+    const pendingVal = kappaQ ? kappaQ.total - kappaQ.done : targetSysPendingKeys.size;
+    const pendingDesc = kappaQ
+      ? (String(kappaQ.name || "").includes("盲评") ? esc(kappaQ.name) : `${esc(kappaQ.name)} · 盲评`)
+      : `${esc(targetName)} · ${targetSysPendingKeys.size ? "系统建议复核" : "暂无待标注"}`;
+
+    // 动态下一步建议栏（严格按真实数据优先级只给 1 主行动 + 可选 1 次行动）
+    let nextBanner = "";
+    if (!main) {
+      const casesN = S.suiteMeta[suites[0]]?.cases || 0;
+      nextBanner = `<div class="next-action">
+        <div class="next-action-body"><div class="next-action-eyebrow">建议下一步</div>
+          <div class="next-action-title">先给 ${esc(targetName)} 做一次离线体检</div>
+          <div class="next-action-desc">回放本地 ${casesN} 条录制，约 3 秒完成，零费用。</div></div>
+        <div class="next-action-acts">${isAdmin() ? `<button class="btn primary" data-act="newrun">立即体检</button>` : `<a class="btn primary" href="#/runs">查看评测记录</a>`}</div>
+      </div>`;
+    } else if (main.fail > 0) {
+      const hasTop = top && top[1] > 0;
+      nextBanner = `<div class="next-action">
+        <div class="next-action-body"><div class="next-action-eyebrow">建议下一步</div>
+          <div class="next-action-title">发现 ${main.fail} 条失败${hasTop ? `，其中 ${top[1]} 条集中在 ${esc(top[0])} ${esc(layerName(top[0]))}` : ""}</div>
+          <div class="next-action-desc">按归因层逐条定位根因，优先处理最高频失败层。</div></div>
+        <div class="next-action-acts">
+          ${hasTop
+            ? `<a class="btn primary" href="#/runs/${main.run_id}?verdict=fail&layer=${top[0]}">排查这 ${top[1]} 条失败 →</a><a class="btn" href="#/runs/${main.run_id}?verdict=fail">查看全部失败</a>`
+            : `<a class="btn primary" href="#/runs/${main.run_id}?verdict=fail">查看全部失败 →</a>`}
+        </div>
+      </div>`;
+    } else if (pendingVal > 0) {
+      nextBanner = `<div class="next-action">
+        <div class="next-action-body"><div class="next-action-eyebrow">建议下一步</div>
+          <div class="next-action-title">有 ${pendingVal} 条样本待人工复核以校准裁判</div>
+          <div class="next-action-desc">${kappaQ ? `继续盲评队列「${esc(kappaQ.name)}」` : "核对规则与 LLM 结论分歧，提升裁判可信度"}。</div></div>
+        <div class="next-action-acts"><a class="btn primary" href="${kappaQ ? `#/annotate/${kappaQ.id}` : "#/annotate"}">开始复核 →</a></div>
+      </div>`;
+    } else if (prev) {
+      nextBanner = `<div class="next-action">
+        <div class="next-action-body"><div class="next-action-eyebrow">建议下一步</div>
+          <div class="next-action-title">已有历史版本 ${esc(prev.name)}，可对比回归变化</div>
+          <div class="next-action-desc">对比 ${esc(prev.name)} → ${esc(runName(main) || "最新运行")}，确认修复是否通过门禁。</div></div>
+        <div class="next-action-acts"><a class="btn primary" href="#/compare/${prev.run_id}/${main.run_id}">查看门禁对比 →</a></div>
+      </div>`;
+    } else {
+      nextBanner = `<div class="next-action">
+        <div class="next-action-body"><div class="next-action-eyebrow">状态良好</div>
+          <div class="next-action-title">${esc(targetName)} 最新体检全部通过（${main.score} 分）</div>
+          <div class="next-action-desc">全部 ${main.total} 条用例均通过规则检验。</div></div>
+        <div class="next-action-acts">${isAdmin() ? `<button class="btn primary" data-act="newrun">发起新体检</button>` : `<a class="btn primary" href="#/runs/${main.run_id}">查看本次详情 →</a>`}</div>
+      </div>`;
+    }
 
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>概览</h1></div>
+      <div class="page-head"><div><h1>体检概览</h1><div class="meta"><span>当前对象：${esc(targetName)}</span></div></div>
         <div class="actions">
-          ${targets.length > 1 ? `<div class="seg">${targets.map((k) => `<a href="#/overview?target=${k}" class="${k === target ? "on" : ""}">${esc(S.catalog.targets[k])}</a>`).join("")}</div>` : ""}
-          <button class="btn primary" data-act="newrun">发起运行</button>
+          ${isAdmin() ? `<button class="btn sm" data-act="agents">管理对象</button><button class="btn primary" data-act="newrun">发起体检</button>` : ""}
         </div></div>
-      ${showOnboard ? `<div class="onboard"><strong>上手三步</strong><ol>${steps.map((s, i) => `
-        <li class="${s.done ? "done" : i === nextIdx ? "next" : ""}"><span class="tick">${s.done ? "✓" : i + 1}</span><a href="${s.href}">${esc(s.text)}</a></li>`).join("")}</ol>
-        <span class="actions x"><button class="btn sm" data-act="tour">开始引导</button><button class="btn ghost sm" data-act="hideOnboard">隐藏</button></span></div>` : ""}
+      ${nextBanner}
       ${main ? `
       <div class="kpis">
         <a class="kpi" href="#/runs/${main.run_id}"><div class="k">可靠性分</div>
@@ -214,33 +498,67 @@
         <a class="kpi" href="${top && top[1] ? `#/runs/${main.run_id}?verdict=fail&layer=${top[0]}` : `#/runs/${main.run_id}`}"><div class="k">最常见归因</div>
           <div class="v">${top && top[1] ? `<span class="layer" style="font-size:22px">${top[0]}</span><small>${esc(layerName(top[0]))} × ${top[1]}</small>` : "—"}</div><div class="d">高频失败层</div></a>
         <a class="kpi" href="${kappaQ ? `#/annotate/${kappaQ.id}` : "#/annotate"}"><div class="k">待标注</div>
-          <div class="v">${kappaQ ? kappaQ.total - kappaQ.done : ov.queue.pending}</div>
-          <div class="d">${kappaQ ? `${esc(kappaQ.name)} · 盲评` : "系统建议复核"} · κ ${ov.agreement.verdict.kappa ?? "—"}</div></a>
+          <div class="v">${pendingVal}</div>
+          <div class="d">${pendingDesc} · <span class="nowrap">κ ${fmtKappa(ov.agreement.verdict.kappa)}</span></div></a>
       </div>
       <div class="grid2">
         <div class="panel"><div class="panel-head"><h2>维度 × 归因层</h2><a href="#/runs/${main.run_id}?verdict=fail">全部失败 →</a></div>${heatmap(detail, main.run_id)}</div>
         <div class="panel"><div class="panel-head"><h2>分数走势</h2><span class="subtle">${esc(short(main.suite))}</span></div>
           ${trend(S.runs.filter((r) => r.suite === main.suite && r.total === main.total).slice().reverse())}</div>
-      </div>` : `<div class="empty">暂无运行 · <a href="#" data-act="newrun">发起运行</a></div>`}
-      <div class="panel-head"><h2>用例集</h2><a href="#/runs">全部运行 →</a></div>
+      </div>` : `<div class="empty">${isAdmin() ? `暂无运行 · <a href="#" data-act="newrun">发起体检</a>` : "暂无运行"}</div>`}
+      <div class="panel-head"><h2>用例集</h2><a href="#/runs">全部记录 →</a></div>
       <div class="table-wrap"><table class="t"><thead><tr><th>用例集</th><th>最新运行</th><th>时间</th><th class="r">条数</th><th class="r">分数</th><th class="r">失败</th><th>通过 / 失败</th></tr></thead><tbody>
-        ${suites.map(latestOf).filter(Boolean).map((r) => `<tr data-href="#/runs/${r.run_id}">
+        ${suites.map(latestOf).filter(Boolean).map((r) => `<tr tabindex="0" data-href="#/runs/${r.run_id}">
           <td class="wrap">${esc(short(r.suite))}</td><td>${nameCell(r)}</td><td class="muted num">${time(r.generated_at)}</td>
           <td class="r num">${r.total}</td><td class="r num"><b>${r.score}</b></td><td class="r num">${r.fail}</td><td>${pfBar(r)}</td></tr>`).join("")}
       </tbody></table></div>
     </div>`;
   }
 
+  const CAP_LAYERS = { plan: ["L1"], guardrail: ["L6"], retrieve: ["L5"], tool_call: ["L2", "L3"], observation: ["L4", "L5"], generate: ["L4"] };
+  const CAP_ORDER = ["plan", "guardrail", "retrieve", "tool_call", "observation", "generate"];
+
+  function capabilitySummary(detail) {
+    const rows = detail?.rows || [];
+    const missingSet = new Set();
+    let count = 0;
+    for (const r of rows) {
+      const m = r.trace?.meta;
+      const miss = Array.isArray(m?.missing_capabilities) ? m.missing_capabilities : [];
+      if (m?.attribution_mode === "degraded" || miss.length) {
+        count += 1;
+        for (const c of miss) missingSet.add(String(c));
+      }
+    }
+    if (!count && !missingSet.size) return null;
+    const missing = [...CAP_ORDER.filter((c) => missingSet.has(c)), ...[...missingSet].filter((c) => !CAP_ORDER.includes(c)).sort()];
+    const partialLayers = new Set();
+    for (const c of missing) for (const l of (CAP_LAYERS[c] || [])) partialLayers.add(l);
+    return { missing, partialLayers, count, total: rows.length };
+  }
+
+  const LAYER_SHORT = { L0: "环境", L1: "规划", L2: "选型", L3: "参数", L4: "解读", L5: "检索", L6: "护栏" };
+
   function heatmap(detail, runId) {
     if (!detail) return "";
     const { dimensions, layers, cells } = detail.heatmap;
     const max = Math.max(1, ...dimensions.flatMap((d) => layers.map((l) => cells[d]?.[l] || 0)));
-    return `<table class="heat"><thead><tr><th></th>${layers.map((l) => `<th title="${esc(layerName(l))}">${l}</th>`).join("")}</tr></thead><tbody>
+    const cap = capabilitySummary(detail);
+    const affected = cap ? [...cap.partialLayers].sort().map((l) => `${l}(${layerName(l)})`).join("、") : "";
+    const note = cap
+      ? `<div class="muted" style="font-size:12px;margin:0 0 8px"><span class="badge warn">能力降级</span> 未上报 ${esc(cap.missing.join("、") || "部分能力")}（${cap.count}/${cap.total} 条），${esc(affected || "部分归因层")}仅部分覆盖</div>`
+      : "";
+    return `${note}<div class="heat-wrap"><table class="heat"><thead><tr><th></th>${layers.map((l) => {
+      const partial = cap?.partialLayers.has(l);
+      const title = partial ? `${l} ${layerName(l)}（未上报对应 Span，该层仅部分覆盖）` : `${l} ${layerName(l)}`;
+      const tag = partial ? `<span class="badge warn" style="font-size:10px;padding:0 4px;margin-top:2px;display:inline-block">受限</span>` : "";
+      return `<th title="${esc(title)}">${esc(l)}<small>${esc(LAYER_SHORT[l] || layerName(l))}</small>${tag}</th>`;
+    }).join("")}</tr></thead><tbody>
       ${dimensions.map((d) => `<tr><th class="row">${esc(dimLabel(d))}</th>${layers.map((l) => {
         const n = cells[d]?.[l] || 0;
-        return n ? `<td class="has" style="background:rgba(var(--heat),${0.12 + 0.6 * n / max})" data-href="#/runs/${runId}?verdict=fail&dim=${d}&layer=${l}" title="${esc(dimLabel(d))} · ${l} ${esc(layerName(l))}：${n} 条">${n}</td>` : `<td></td>`;
+        return n ? `<td class="has" tabindex="0" style="background:rgba(var(--heat),${0.12 + 0.6 * n / max})" data-href="#/runs/${runId}?verdict=fail&dim=${d}&layer=${l}" title="${esc(dimLabel(d))} · ${l} ${esc(layerName(l))}：${n} 条">${n}</td>` : `<td></td>`;
       }).join("")}</tr>`).join("")}
-    </tbody></table>`;
+    </tbody></table></div>`;
   }
 
   function trend(runs) {
@@ -259,28 +577,36 @@
       <polyline points="${runs.map((r, i) => `${x(i).toFixed(1)},${y(r.score).toFixed(1)}`).join(" ")}" fill="none" stroke="var(--fg-subtle)" stroke-width="1.5"/>
       ${runs.map((r, i) => `<circle cx="${x(i)}" cy="${y(r.score)}" r="${r.name ? 4 : 2}" fill="${r.name ? "var(--accent)" : "var(--fg-subtle)"}"><title>${esc(r.name || "临时")} · ${r.run_id} · ${r.score}</title></circle>`).join("")}
       ${runs.map((r, i) => r.name && lastOfName.get(r.name) === i ? `<text x="${x(i)}" y="${y(r.score) - 9}" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fg)">${esc(r.name)} ${r.score}</text>` : "").join("")}
-    </svg><div class="legend"><span>● 命名运行</span><span>· 临时运行</span><span>共 ${runs.length} 次</span></div>`;
+    </svg><div class="legend"><span><span class="legend-dot accent"></span>命名运行</span><span><span class="legend-dot subtle"></span>临时运行</span><span>共 ${runs.length} 次</span></div>`;
   }
 
   // ---------------------------------------------------------------- 运行
   async function pRuns(view, parts, q) {
     if (parts[0]) return pRunDetail(view, parts[0], q);
-    const suite = q.get("suite") || "";
-    const runs = S.runs.filter((r) => r.source !== "chat" && (!suite || r.suite === suite));
+    const allTargets = q.get("all_targets") === "1";
+    const allowedSuites = allTargets ? null : new Set(targetSuites(S.target, true));
+    // 不属于当前对象的 ?suite= 直接忽略，免得下拉显示「全部」而列表却是空的
+    const rawSuite = q.get("suite") || "";
+    const suite = !rawSuite || !allowedSuites || allowedSuites.has(rawSuite) ? rawSuite : "";
+    const runs = S.runs.filter((r) => r.source !== "chat" && (!allowedSuites || allowedSuites.has(r.suite)) && (!suite || r.suite === suite));
     // 一次都没起过名（如评审在干净环境里复跑）就直接全显示，免得列表是空的
     const all = q.get("all") === "1" || !runs.some(runName);
     const shown = runs.filter((r) => all || runName(r));
     const temp = runs.length - runs.filter(runName).length;
+    const suiteOpts = S.catalog.suites.filter((s) => !allowedSuites || allowedSuites.has(s.id));
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>运行</h1></div>
-        <div class="actions"><button class="btn" id="cmpBtn" disabled>对比所选</button><button class="btn primary" data-act="newrun">发起运行</button></div></div>
+      <div class="page-head"><div><h1>评测记录</h1></div>
+        <div class="actions"><button class="btn" id="cmpBtn" disabled>对比所选 (0/2)</button>${isAdmin() ? `<button class="btn primary" data-act="newrun">发起体检</button>` : ""}</div></div>
+      <div class="filters">${recordsSubTabs("runs")}</div>
+      <div id="runsActive" class="runs-active" hidden></div>
       <div class="filters">
-        <select class="select" id="suiteSel"><option value="">全部用例集</option>${S.catalog.suites.map((s) => `<option value="${s.id}" ${s.id === suite ? "selected" : ""}>${esc(s.short)}</option>`).join("")}</select>
+        <select class="select" id="suiteSel"><option value="">全部用例集</option>${suiteOpts.map((s) => `<option value="${s.id}" ${s.id === suite ? "selected" : ""}>${esc(s.short)}</option>`).join("")}</select>
         <label class="check"><input type="checkbox" id="allChk" ${all ? "checked" : ""}> 显示临时运行 <span class="subtle">(${temp})</span></label>
+        <label class="check"><input type="checkbox" id="allTargetsChk" ${allTargets ? "checked" : ""}> 显示全部对象</label>
       </div>
-      <div class="table-wrap"><table class="t"><thead><tr><th class="w0"></th><th>名称</th><th>用例集</th><th>时间</th><th class="r">条数</th><th class="r">分数</th><th class="r">通过</th><th class="r">失败</th><th></th><th>裁判</th></tr></thead><tbody>
-      ${shown.map((r) => `<tr data-href="#/runs/${r.run_id}">
-        <td class="w0"><input type="checkbox" class="pick" value="${r.run_id}"></td>
+      <div class="table-wrap"><table class="t"><thead><tr><th class="w0"></th><th>名称</th><th>用例集</th><th>时间</th><th class="r">条数</th><th class="r">分数</th><th class="r">通过</th><th class="r">失败</th><th>通过 / 失败</th><th>裁判</th></tr></thead><tbody>
+      ${shown.map((r) => `<tr tabindex="0" data-href="#/runs/${r.run_id}">
+        <td class="w0"><input type="checkbox" class="pick" value="${r.run_id}" aria-label="选择 ${esc(runName(r) || r.run_id)}"></td>
         <td>${nameCell(r)}</td><td class="wrap">${esc(short(r.suite))}${isEval(r.suite) ? ' <span class="badge" title="注入集：人工注入故障，用于测检出率">测裁判</span>' : ""}</td>
         <td class="muted num">${time(r.generated_at)}</td><td class="r num">${r.total}</td>
         <td class="r num"><b>${isEval(r.suite) ? "—" : r.score}</b></td><td class="r num">${r.pass}</td><td class="r num">${r.fail}</td>
@@ -288,18 +614,42 @@
         `<tr><td colspan="10" class="empty">${runs.length ? `无命名运行 · <a href="#/runs?all=1" style="color:var(--accent)">显示临时运行</a>` : "暂无运行"}</td></tr>`}
       </tbody></table><div class="t-foot">${shown.length} / ${runs.length} 次运行${all ? "" : " · 仅显示命名运行，详情页可起名"}</div></div>
     </div>`;
+    renderRunsActive();
     $("#suiteSel").onchange = (e) => setQuery({ suite: e.target.value });
     $("#allChk").onchange = (e) => setQuery({ all: e.target.checked ? "1" : null });
+    $("#allTargetsChk").onchange = (e) => setQuery({ all_targets: e.target.checked ? "1" : null, suite: null });
     const cmp = $("#cmpBtn");
+    const syncComparePicks = () => {
+      const picked = $$(".pick:checked", view);
+      const suite0 = picked.length ? runById(picked[0].value)?.suite : null;
+      $$(".pick", view).forEach((cb) => {
+        if (cb.checked) {
+          cb.disabled = false;
+          cb.title = "";
+          return;
+        }
+        if (!picked.length) {
+          cb.disabled = false;
+          cb.title = "";
+          return;
+        }
+        const sameSuite = runById(cb.value)?.suite === suite0;
+        cb.disabled = !sameSuite || picked.length >= 2;
+        cb.title = !sameSuite ? "仅支持对比同一用例集" : picked.length >= 2 ? "最多选两次运行" : "";
+      });
+      cmp.textContent = `对比所选 (${picked.length}/2)`;
+      cmp.disabled = picked.length !== 2;
+      cmp.classList.toggle("accent-outline", picked.length === 2);
+    };
     view.onchange = (e) => {
       if (!e.target.classList.contains("pick")) return;
       const picked = $$(".pick:checked", view);
-      if (picked.length > 2) { e.target.checked = false; toast("最多选两次运行"); return; }
-      cmp.disabled = picked.length !== 2;
-      cmp.classList.toggle("primary", picked.length === 2);
+      if (picked.length > 2) { e.target.checked = false; toast("最多选两次运行"); }
+      syncComparePicks();
     };
     cmp.onclick = () => {
       const [a, b] = $$(".pick:checked", view).map((x) => runById(x.value)).sort((x, y) => x.generated_at.localeCompare(y.generated_at));
+      if (!a || !b) return;
       if (a.suite !== b.suite) return toast("仅支持对比同一用例集");
       location.hash = `#/compare/${a.run_id}/${b.run_id}`;
     };
@@ -321,7 +671,7 @@
         <h1>${chat ? `线上对话 · ${esc(runId.slice(5))}` : `${esc(runName(s) || "临时运行")} · ${esc(short(s.suite))}`}</h1>
         <div class="meta"><b class="num">${isEval(s.suite) ? "测裁判" : s.score + " 分"}</b><span class="sep">·</span><span class="num">${s.pass} 通过 · ${s.fail} 失败</span>${exemptions.length ? `<span class="sep">·</span><span class="badge warn" title="须与通过率并看">计划豁免 ${exemptCalls} 次（${exemptCases} 条）</span>` : ""}<span class="sep">·</span>${esc((s.models || []).join(", "))}<span class="sep">·</span>${s.llm_judge ? "规则 + LLM 裁判" : "规则裁判"}<span class="sep">·</span><span class="mono subtle">${s.run_id}</span></div>
       </div><div class="actions">
-        ${chat ? "" : `<button class="btn" data-act="rename" data-run="${runId}">${runName(s) ? "改名" : "起名"}</button>`}
+        ${chat || !isAdmin() ? "" : `<button class="btn" data-act="rename" data-run="${runId}">${runName(s) ? "改名" : "起名"}</button>`}
         ${prev ? `<a class="btn" href="#/compare/${prev.run_id}/${runId}">与 ${esc(prev.name)} 对比</a>` : ""}
         ${chat ? "" : `<button class="btn" data-act="report" data-run="${runId}">导出报告</button>`}
       </div></div>
@@ -348,6 +698,8 @@
     S.rowIndex = Object.fromEntries(rows.map((r) => [rowKey(r), r]));
     const dims = [...new Set(rows.map((r) => r.dimension).filter((d) => d && d !== "chat"))];
     const isChat = rows.some((r) => !r.case);
+    const reviewable = canReview();
+    let detailCols = safeGet("al.detailCols") === "1";
     el.innerHTML = `
       ${exemptBanner(runId || rows[0]?.run_id || "", exemptions)}
       <div class="filters">
@@ -358,11 +710,12 @@
         <select class="select" data-f="layer"><option value="">全部归因</option>${Object.keys(S.catalog.layers).map((l) => `<option value="${l}" ${f.layer === l ? "selected" : ""}>${l} ${esc(layerName(l))}</option>`).join("")}</select>
         <input class="search" data-f="q" placeholder="搜索用例 / 用户输入" value="${esc(q.get("q") || "")}">
         <span class="spacer"></span>
-        <button class="btn" id="toQueue" disabled>加入标注队列</button>
+        <button type="button" class="btn sm" id="detailColsBtn" aria-pressed="${detailCols}">${detailCols ? "精简列" : "详细列"}</button>
+        ${reviewable ? `<button class="btn" id="toQueue" disabled>加入标注队列</button>` : ""}
       </div>
-      <div class="table-wrap"><table class="t"><thead><tr>
-        <th class="w0"><input type="checkbox" id="pickAll" aria-label="全选"></th><th class="w0">结果</th><th>${isChat ? "会话 / 用户输入" : "用例 / 用户输入"}</th>${isChat ? "" : "<th>维度</th>"}
-        <th title="失败归因层">归因</th><th title="LLM 忠实度；≠ 表示与规则相反">LLM</th><th title="人工与机器是否一致">人工</th><th class="r">耗时</th>
+      <div class="table-wrap"><table class="t${detailCols ? "" : " t-compact"}" id="traceTbl"><thead><tr>
+        ${reviewable ? `<th class="w0"><input type="checkbox" id="pickAll" aria-label="全选"></th>` : ""}<th class="w0">结果</th><th>${isChat ? "会话 / 用户输入" : "用例 / 用户输入"}</th>${isChat ? "" : '<th class="col-extra">维度</th>'}
+        <th title="失败归因层">归因</th><th class="col-extra" title="LLM 忠实度；≠ 表示与规则相反">LLM</th><th title="人工与机器是否一致">人工</th><th class="r">耗时</th>
       </tr></thead><tbody>
       ${list.map((r) => {
         const v = r.trace.verdict.rule, l = llmOf(r), h = human(r, "verdict");
@@ -380,17 +733,29 @@
           rm ? `<span class="tag-chip ref-${esc(ar.state)}" title="回答层拒答：${rm.label}（${ar.by === "llm" ? "LLM" : "规则"}）${ar.quote ? ` · 引文：${ar.quote}` : ""}">${rm.label}</span>` : "",
           ex ? `<span class="tag-chip warn" title="计划外放行：${esc(fmtExempt(ex.counts))}（${esc(ex.reason)}）">计划豁免 ${esc(fmtExempt(ex.counts))}</span>` : "",
         ].filter(Boolean).join("");
-        return `<tr data-peek="${esc(rowKey(r))}">
-          <td class="w0"><input type="checkbox" class="pick" aria-label="选择"></td>
+        return `<tr tabindex="0" data-peek="${esc(rowKey(r))}">
+          ${reviewable ? `<td class="w0"><input type="checkbox" class="pick" aria-label="选择"></td>` : ""}
           <td class="w0"><span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span>${bf ? ` <span class="bf" title="基线即失败：用于证明缺陷存在，不计入本次修复效果">基线即失败</span>` : ""}</td>
           <td class="case-cell"><div class="id"><span>${esc(caseLabel)}</span>${rowTags}</div><div class="q">${esc(userInput(r) || r.case?.title)}</div></td>
-          ${isChat ? "" : `<td class="muted">${esc(dimLabel(r.dimension))}</td>`}
+          ${isChat ? "" : `<td class="muted col-extra">${esc(dimLabel(r.dimension))}</td>`}
           <td>${r.trace.layer ? `<span class="layer">${r.trace.layer}</span> <span class="muted">${esc(layerName(r.trace.layer))}</span>` : `<span class="subtle">—</span>`}</td>
-          <td>${l ? `${l.faithful ? "忠实" : "<span class='down'>不忠实</span>"} ${conflict(r) ? '<span class="neq" title="与规则结论相反">≠</span>' : ""}` : `<span class="subtle">—</span>`}</td>
+          <td class="col-extra">${l ? `${l.faithful ? "忠实" : "<span class='down'>不忠实</span>"} ${conflict(r) ? '<span class="neq" title="与规则结论相反">≠</span>' : ""}` : `<span class="subtle">—</span>`}</td>
           <td>${h ? (h === v ? '<span class="up">✓ 一致</span>' : '<span class="down">✗ 不一致</span>') : '<span class="subtle">—</span>'}</td>
           <td class="r mono subtle">${ms(r.trace.latency_ms)}</td></tr>`;
-      }).join("") || `<tr><td colspan="8" class="empty">无匹配追踪</td></tr>`}
+      }).join("") || `<tr><td colspan="${reviewable ? 8 : 7}" class="empty">无匹配追踪</td></tr>`}
       </tbody></table><div class="t-foot">${list.length} / ${rows.length} 条 · 点击打开 · J/K 切换</div>${list.some((r) => r.baseline_verdict === "fail") ? `<div class="note-line">「基线即失败」用于证明缺陷存在，不计入本次修复效果。</div>` : ""}</div>`;
+
+    const colBtn = $("#detailColsBtn", el);
+    const tbl = $("#traceTbl", el);
+    if (colBtn && tbl) {
+      colBtn.onclick = () => {
+        detailCols = !detailCols;
+        safeSet("al.detailCols", detailCols ? "1" : "0");
+        tbl.classList.toggle("t-compact", !detailCols);
+        colBtn.textContent = detailCols ? "精简列" : "详细列";
+        colBtn.setAttribute("aria-pressed", String(detailCols));
+      };
+    }
 
     el.querySelectorAll("[data-f]").forEach((c) => {
       const k = c.dataset.f;
@@ -398,17 +763,19 @@
       else if (c.tagName === "INPUT") c.oninput = debounce(() => setQuery({ [k]: c.value }), 250);
       else c.onchange = () => setQuery({ [k]: c.value });
     });
-    const toQ = $("#toQueue", el);
-    const picked = () => $$(".pick:checked", el).map((p) => S.rowIndex[p.closest("tr").dataset.peek]).filter(Boolean);
-    const refresh = () => {
-      const n = picked().length;
-      toQ.disabled = !n;
-      toQ.classList.toggle("primary", !!n);
-      toQ.textContent = n ? `加入标注队列（${n}）` : "加入标注队列";
-    };
-    $("#pickAll", el).onchange = (e) => { $$(".pick", el).forEach((p) => (p.checked = e.target.checked)); refresh(); };
-    el.addEventListener("change", (e) => e.target.classList.contains("pick") && refresh());
-    toQ.onclick = () => addToQueueModal(picked());
+    if (reviewable) {
+      const toQ = $("#toQueue", el);
+      const picked = () => $$(".pick:checked", el).map((p) => S.rowIndex[p.closest("tr").dataset.peek]).filter(Boolean);
+      const refresh = () => {
+        const n = picked().length;
+        toQ.disabled = !n;
+        toQ.classList.toggle("primary", !!n);
+        toQ.textContent = n ? `加入标注队列（${n}）` : "加入标注队列";
+      };
+      $("#pickAll", el).onchange = (e) => { $$(".pick", el).forEach((p) => (p.checked = e.target.checked)); refresh(); };
+      el.addEventListener("change", (e) => e.target.classList.contains("pick") && refresh());
+      toQ.onclick = () => addToQueueModal(picked());
+    }
   }
 
   async function addToQueueModal(rows) {
@@ -435,19 +802,36 @@
 
   // ---------------------------------------------------------------- 追踪页
   async function pTraces(view, _p, q) {
+    const curSuites = new Set(targetSuites(S.target, false));
+    const namedRuns = S.runs.filter((r) => runName(r) && !isEval(r.suite));
+    const targetRuns = namedRuns.filter((r) => curSuites.has(r.suite));
+    const otherRuns = namedRuns.filter((r) => !curSuites.has(r.suite));
     const opts = [
-      ...S.runs.filter((r) => runName(r) && !isEval(r.suite)),
+      ...targetRuns,
+      ...otherRuns,
       ...S.runs.filter((r) => r.source === "chat"),
     ];
-    const fallback = latestOf("onegzus") || opts[0] || S.runs[0];
+    const fallback = latestOf(primarySuiteOf(S.target)) || targetRuns[0] || opts[0] || S.runs[0];
     const runId = q.get("run") || fallback?.run_id;
-    if (!runId) { view.innerHTML = `<div class="page"><div class="empty">暂无运行</div></div>`; return; }
+    const isChatRun = Boolean(runId && runId.startsWith("chat-"));
+    if (!runId) {
+      view.innerHTML = `<div class="page"><div class="page-head"><div><h1>评测记录</h1></div></div><div class="filters">${recordsSubTabs("traces")}</div><div class="empty">暂无运行</div></div>`;
+      return;
+    }
     if (!opts.some((r) => r.run_id === runId) && runById(runId)) opts.unshift(runById(runId));
-    view.innerHTML = `<div class="page"><div class="page-head"><div><h1>追踪</h1></div></div><div id="tbl"><div class="loading">加载中…</div></div></div>`;
+    view.innerHTML = `<div class="page"><div class="page-head"><div><h1>评测记录</h1></div></div><div class="filters">${recordsSubTabs(isChatRun ? "chat" : "traces")}</div><div id="tbl"><div class="loading">加载中…</div></div></div>`;
     const d = await api(`/api/runs/${runId}`);
     S.labels = d.labels || {};
     const label = (r) => r.source === "chat" ? `线上 · ${r.run_id.slice(5)}` : `${runName(r) || "临时"} · ${short(r.suite)}`;
-    const picker = `<select class="select" id="runSel" aria-label="数据来源">${opts.map((r) => `<option value="${r.run_id}" ${r.run_id === runId ? "selected" : ""}>${esc(label(r))}</option>`).join("")}</select>`;
+    // 下拉按归属分组，别让别的对象的运行混在当前对象里
+    const inTarget = (r) => r.source !== "chat" && curSuites.has(r.suite) && !isEval(r.suite);
+    const option = (r) => `<option value="${r.run_id}" ${r.run_id === runId ? "selected" : ""}>${esc(label(r))}</option>`;
+    const group = (name, list) => (list.length ? `<optgroup label="${esc(name)}">${list.map(option).join("")}</optgroup>` : "");
+    const picker = `<select class="select" id="runSel" aria-label="数据来源">${[
+      group(`当前对象 · ${S.catalog.targets[S.target] || S.target}`, opts.filter(inTarget)),
+      group("其他对象", opts.filter((r) => r.source !== "chat" && !inTarget(r))),
+      group("线上对话", opts.filter((r) => r.source === "chat")),
+    ].join("")}</select>`;
     traceTable($("#tbl"), d.rows, q, picker, d.plan_exemptions || [], runId);
     $("#runSel").onchange = (e) => setQuery({ run: e.target.value, verdict: null, dim: null, layer: null });
   }
@@ -482,7 +866,7 @@
       <div class="filters"><div class="seg">${tabs.map(([k, t]) => `<button data-s="${k}" class="${k === state ? "on" : ""}">${t}<span class="n">${g.counts[k] || 0}</span></button>`).join("")}</div></div>
       ${state === "fixed" && items.length ? `<div class="note-line">「已修复」需逐条核对，区分真实修复与重录波动。</div>` : ""}
       <div class="table-wrap"><table class="t"><thead><tr><th>用例</th><th>${esc(nm(a))}</th><th>${esc(nm(b))}</th></tr></thead><tbody>
-      ${items.map((i) => `<tr data-peek="${b}|${esc(i.case_id)}|${i.turn || 0}"><td class="mono wrap">${esc(i.case_id)}${i.turn ? `#${i.turn}` : ""}</td><td>${cell(i.base)}</td><td>${cell(i.cur)}</td></tr>`).join("") || `<tr><td colspan="3" class="empty">无匹配用例</td></tr>`}
+      ${items.map((i) => `<tr tabindex="0" data-peek="${b}|${esc(i.case_id)}|${i.turn || 0}"><td class="mono wrap">${esc(i.case_id)}${i.turn ? `#${i.turn}` : ""}</td><td>${cell(i.base)}</td><td>${cell(i.cur)}</td></tr>`).join("") || `<tr><td colspan="3" class="empty">无匹配用例</td></tr>`}
       </tbody></table></div></div>`;
     $$("[data-s]", view).forEach((x) => (x.onclick = () => setQuery({ state: x.dataset.s })));
   }
@@ -490,18 +874,27 @@
   // ---------------------------------------------------------------- 标注
   async function pAnnotate(view, parts, q) {
     const queues = (await api("/api/queues")).queues;
+    syncAnnotateBadge(queues);
     if (parts[0]) return pFocus(view, parts[0], queues, q);
+    // 与缺陷页一致：默认只列当前对象的队列，可一键切到「全部队列」
+    const targetName = S.catalog.targets[S.target] || "";
+    const mine = queues.filter((x) => (x.items || []).some((it) => targetOfRun(it.run_id) === S.target) || Boolean(targetName && String(x.name || "").includes(targetName)));
+    const showAll = q.get("scope") === "all";
+    const shown = showAll ? queues : mine;
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>标注</h1></div><div class="actions"><button class="btn primary" data-act="newqueue">新建 κ 抽样队列</button></div></div>
+      <div class="page-head"><div><h1>人工复核</h1></div><div class="actions">${canReview() ? `<button class="btn primary" data-act="newqueue">新建 κ 抽样队列</button>` : ""}</div></div>
+      <div class="filters">${reviewSubTabs("annotate")}<span class="spacer"></span><div class="seg">
+        <a href="#/annotate" class="${!showAll ? "on" : ""}">仅当前对象${targetName ? `（${esc(targetName)}）` : ""}<span class="n">${mine.length}</span></a>
+        <a href="#/annotate?scope=all" class="${showAll ? "on" : ""}">全部队列<span class="n">${queues.length}</span></a></div></div>
       <div class="table-wrap"><table class="t"><thead><tr><th>队列</th><th>来源</th><th>盲评</th><th>进度</th><th class="r"></th></tr></thead><tbody>
-      ${queues.map((x) => `<tr data-href="#/annotate/${x.id}">
+      ${shown.map((x) => `<tr tabindex="0" data-href="#/annotate/${x.id}">
         <td><b>${esc(x.name)}</b>${x.system ? ' <span class="badge">系统建议</span>' : ""}</td><td class="muted wrap">${esc(x.rule)}</td>
         <td>${x.blind ? '<span class="badge solid">盲评 · 计入 κ</span>' : '<span class="subtle">否</span>'}</td>
         <td><div style="display:flex;gap:8px;align-items:center"><div class="bar" style="width:120px"><i style="width:${100 * x.done / (x.total || 1)}%;background:var(--accent)"></i></div><span class="num muted">${x.done} / ${x.total}</span></div></td>
-        <td class="r"><a class="btn sm ${x.done < x.total ? "primary" : ""}" href="#/annotate/${x.id}">${x.done >= x.total ? "查看" : x.done ? "继续" : "开始"}</a></td></tr>`).join("") ||
-        `<tr><td colspan="5" class="empty">暂无队列 · 可右上角新建 κ 抽样，或在「追踪」勾选加入</td></tr>`}
+        <td class="r"><a class="btn sm" href="#/annotate/${x.id}">${!canReview() || x.done >= x.total ? "查看" : x.done ? "继续" : "开始"}</a></td></tr>`).join("") ||
+        `<tr><td colspan="5" class="empty">${queues.length ? `当前对象暂无队列 · <a href="#/annotate?scope=all" style="color:var(--accent)">查看全部队列</a>` : canReview() ? "暂无队列 · 可右上角新建 κ 抽样，或在「追踪」勾选加入" : "暂无队列"}</td></tr>`}
       </tbody></table></div>
-      <p class="hint" style="margin-top:10px">仅盲评队列计入 κ；也可在「追踪」勾选加入队列。</p>
+      <p class="hint" style="margin-top:10px">${canReview() ? "仅盲评队列计入 κ；也可在「追踪」勾选加入队列。" : "当前为只读账号，仅可浏览队列与已有标注。"}</p>
     </div>`;
   }
 
@@ -538,6 +931,11 @@
     S.labels = row.labels || {};
     const blind = queue.blind && !it.done;   // 盲评：标过之后才揭晓
     renderTrace($("#ft"), row, { blind, embedded: true });
+    if (!canReview()) {
+      renderReadOnlyLabels($("#form"), row);
+      S.focus = { nav: go, idx, readonly: true };
+      return;
+    }
     // 非盲评：同组改写里机器结论完全相同、还没标的，可以一并沿用（batch_of，不计入 κ）
     let siblings = [];
     if (!queue.blind) {
@@ -554,6 +952,29 @@
     S.focus.idx = idx;
   }
 
+  function renderReadOnlyLabels(el, row) {
+    const v = S.labels[`${row.trace_key}|verdict`];
+    const l = S.labels[`${row.trace_key}|layer`];
+    const f = S.labels[`${row.trace_key}|llm_faithfulness`];
+    const d = S.labels[`${row.trace_key}|disposition`];
+    if (!v && !l && !f && !d) {
+      el.innerHTML = `<div class="empty" style="padding:24px 12px">暂无人工标注<div class="hint" style="margin-top:6px">当前为只读账号，无法提交标注</div></div>`;
+      return;
+    }
+    const base = v || l || f || d;
+    el.innerHTML = `
+      <dl class="kv">
+        <dt>标注人</dt><dd>${esc(base.reviewer || "—")}</dd>
+        <dt>结果</dt><dd>${v ? (v.human === "pass" ? `<span class="badge pass">通过</span>` : `<span class="badge fail">失败</span>`) : "—"}</dd>
+        <dt>归因层</dt><dd>${l?.human && l.human !== "none" ? `<span class="layer">${esc(l.human)}</span> <span class="muted">${esc(layerName(l.human))}</span>` : "无"}</dd>
+        ${f ? `<dt>忠实度</dt><dd>${f.human === "faithful" ? "忠实" : "不忠实"}</dd>` : ""}
+        ${base.defect ? `<dt>关联缺陷</dt><dd class="mono">${esc(base.defect)}</dd>` : ""}
+        ${d ? `<dt>问题出在</dt><dd>${esc(TAGS[d.human] || d.human)}</dd>` : ""}
+        ${base.note ? `<dt>备注</dt><dd>${esc(base.note)}</dd>` : ""}
+      </dl>
+      <div class="hint">当前为只读账号，仅可浏览已有标注。</div>`;
+  }
+
   // 标注表单：标注页右栏与抽屉「标注」tab 共用。三项各标各的；「问题出在」只是可选标签
   function labelForm(el, row, { queue = null, blind = false, siblings = [], onSaved } = {}) {
     const m = machineOf(row);
@@ -564,15 +985,37 @@
     const prevLabel = S.labels[`${row.trace_key}|verdict`] || {};
     let defect = prevLabel.defect || "", note = prevLabel.note || "", batch = false;
     const opt = (k, v, t, key) => `<button type="button" class="opt ${form[k] === v ? "on" : ""} ${!blind && ({ verdict: m.verdict, layer: m.layer, faith: m.faith }[k]) === v ? "machine" : ""}" data-k="${k}" data-v="${v}">${t}${key ? ` <kbd>${key}</kbd>` : ""}</button>`;
+    const reviewerDisplay = S.user?.display_name || S.user?.username || "—";
+    const rowTarget = targetOfRun(row.run_id);
+    const rowTargetName = rowTarget ? S.catalog.targets[rowTarget] : null;
+    const allDefects = S.defects.length ? S.defects : (S.catalog.defects || []);
+    const defectMatchesTarget = (d) => {
+      if (!rowTarget) return false;
+      if (d.object && rowTargetName) return d.object === rowTargetName;
+      if (rowTarget === "library") return String(d.id || "").startsWith("LIB-");
+      if (rowTarget === "onegzus") return String(d.id || "").startsWith("D-");
+      return false;
+    };
+    const matchedDefects = rowTarget ? allDefects.filter(defectMatchesTarget) : allDefects;
+    const otherDefects = rowTarget ? allDefects.filter((d) => !defectMatchesTarget(d)) : [];
+    const defectOpt = (d) => `<option value="${esc(d.id)}" ${defect === d.id ? "selected" : ""}>${esc(d.id)}${d.layer ? ` · ${esc(d.layer)}` : ""} · ${esc(d.title || "")}</option>`;
+    const defectOptionsHtml = () => {
+      if (!rowTarget || !otherDefects.length) return matchedDefects.map(defectOpt).join("");
+      if (!matchedDefects.length) return `<optgroup label="其他对象">${otherDefects.map(defectOpt).join("")}</optgroup>`;
+      return `<optgroup label="${esc(rowTargetName || "当前对象")}">${matchedDefects.map(defectOpt).join("")}</optgroup><optgroup label="其他对象">${otherDefects.map(defectOpt).join("")}</optgroup>`;
+    };
     const draw = () => {
+      // 选项按钮点一下就整块重绘，焦点同样要放回刚点的那个选项
+      const ae = document.activeElement;
+      const refocus = ae && el.contains(ae) ? (ae.dataset.k ? `[data-k="${CSS.escape(ae.dataset.k)}"][data-v="${CSS.escape(ae.dataset.v)}"]` : ae.id ? `#${ae.id}` : null) : null;
       el.innerHTML = `
-        <div><div class="f-label">标注人 <span class="m">写入标注记录</span></div><input class="search" id="reviewer" style="width:100%" maxlength="40" placeholder="姓名" value="${esc(safeGet("al.reviewer") || "")}"></div>
+        <div><div class="f-label">标注人 <span class="m">自动绑定当前登录账号</span></div><div class="readonly-field"><span>${esc(reviewerDisplay)}</span>${S.user?.username ? `<span class="mono subtle">@${esc(S.user.username)}</span>` : ""}</div></div>
         <div><div class="f-label">结果 <span class="m">${blind ? "" : "「机」为机器结论"}</span></div><div class="opts">${opt("verdict", "pass", "通过", "P")}${opt("verdict", "fail", "失败", "F")}</div></div>
-        <div><div class="f-label">归因层 <span class="m">失败时必填</span></div><div class="opts">${opt("layer", "none", "无", "0")}${Object.keys(S.catalog.layers).map((l, i) => opt("layer", l, l, String(i + 1))).join("")}</div>
-          <div class="hint" style="margin-top:4px">${form.layer && form.layer !== "none" ? esc(layerName(form.layer)) : ""}</div></div>
+        <div><div class="f-label">归因层 <span class="m">失败时必填</span></div><div class="opts">${opt("layer", "none", "无", "0")}${Object.keys(S.catalog.layers).map((l, i) => opt("layer", l, `${esc(l)} <small class="muted">${esc(layerName(l))}</small>`, String(i + 1))).join("")}</div>
+          <div class="hint" style="margin-top:4px">${form.layer && form.layer !== "none" ? `${esc(form.layer)} · ${esc(layerName(form.layer))}` : ""}</div></div>
         ${m.faith ? `<div><div class="f-label">回答忠实度</div><div class="opts">${opt("faith", "faithful", "忠实")}${opt("faith", "unfaithful", "不忠实")}${opt("faith", "na", "不标")}</div></div>` : ""}
-        <div><div class="f-label">关联缺陷 <span class="m">可选</span></div>
-          <select class="select" id="defect" style="width:100%"><option value="">不关联</option>${S.catalog.defects.map((d) => `<option value="${d.id}" ${defect === d.id ? "selected" : ""}>${d.id} · ${d.layer} · ${esc(d.title)}</option>`).join("")}</select></div>
+        <div><div class="f-label">关联缺陷 <span class="m">可选${rowTargetName ? ` · 优先 ${esc(rowTargetName)}` : ""}</span></div>
+          <select class="select" id="defect" style="width:100%"><option value="">不关联</option>${defectOptionsHtml()}</select></div>
         <div><div class="f-label">问题出在 <span class="m">可选，不影响上述判定</span></div><div class="opts">${Object.entries(TAGS).map(([k, t]) => opt("tag", k, t)).join("")}</div></div>
         <div><div class="f-label">备注</div><textarea id="note" placeholder="判定依据（可选）" maxlength="500">${esc(note)}</textarea></div>
         <div class="submit">
@@ -581,11 +1024,11 @@
           <div class="hint">${onSaved ? "P / F 选结果 · 0–7 选层 · ← → 翻页 · Esc 退出" : "抽屉标注仅计一致率，不计入 κ"}</div>
         </div>`;
       $$(".opt[data-k]", el).forEach((b) => (b.onclick = () => set(b.dataset.k, b.dataset.v)));
-      $("#reviewer", el).oninput = (e) => safeSet("al.reviewer", e.target.value.trim());
       $("#defect", el).onchange = (e) => { defect = e.target.value; };
       $("#note", el).oninput = (e) => { note = e.target.value; };
       $("#batch", el)?.addEventListener("change", (e) => { batch = e.target.checked; });
       $("#save", el).onclick = save;
+      if (refocus) $(refocus, el)?.focus({ preventScroll: true });
     };
     const set = (k, v) => {
       form[k] = form[k] === v && k === "tag" ? null : v;
@@ -594,7 +1037,7 @@
     };
     const labelsFor = (r, extra = {}) => {
       const mm = machineOf(r);
-      const base = { trace_key: r.trace_key, case_id: r.trace.case_id, run_id: r.run_id, reviewer: safeGet("al.reviewer") || "", note, defect, queue, blind, ...extra };
+      const base = { trace_key: r.trace_key, case_id: r.trace.case_id, run_id: r.run_id, reviewer: reviewerDisplay, note, defect, queue, blind, ...extra };
       const out = [
         { ...base, target: "verdict", machine: mm.verdict, human: form.verdict },
         { ...base, target: "layer", machine: mm.layer, human: form.layer || "none" },
@@ -604,7 +1047,6 @@
       return out;
     };
     async function save() {
-      if (!(safeGet("al.reviewer") || "").trim()) { $("#reviewer", el).focus(); return toast("请填写标注人"); }
       if (!form.verdict) return toast("请选择结果");
       if (form.verdict === "fail" && (!form.layer || form.layer === "none")) return toast("失败须选归因层");
       if (m.faith && !form.faith) return toast("请选择回答忠实度");
@@ -616,6 +1058,7 @@
         const mine = res.labels.filter((lb) => lb.trace_key === row.trace_key && lb.target !== "disposition");
         const diff = mine.filter((lb) => !lb.agree).map((lb) => `${S.catalog.review_targets[lb.target]} 机器是 ${lb.machine}`);
         toast(blind ? (diff.length ? `已保存 · 分歧：${diff.join("；")}` : "已保存 · 与机器一致") : `已保存 ${res.labels.length} 条标注`);
+        api("/api/queues").then((d) => syncAnnotateBadge(d.queues)).catch(() => {});
         if (onSaved) onSaved(); else rerender();   // 抽屉里标的：表格「人工」列和评分条一起刷新
       } catch (e) { toast(e.message); }
     }
@@ -630,29 +1073,30 @@
     const cals = Object.fromEntries(await Promise.all(Object.entries(evalRuns).map(async ([sid, r]) => [sid, r ? (await api(`/api/runs/${r.run_id}`)).calibration : null])));
     const tab = q.get("tab") || "layer";
     const t = ag.targets;
-    const kappa = (x) => x.blind_n ? `<b>${x.kappa ?? "—"}</b> <span class="subtle">(n=${x.blind_n}${x.blind_n < 30 ? "，仅供参考" : ""})</span>` : `<span class="subtle">— 无盲评</span>`;
+    const kappa = (x) => x.blind_n ? `<b>${fmtKappa(x.kappa)}</b> <span class="subtle">(n=${x.blind_n}${x.blind_n < 30 ? "，仅供参考" : ""})</span>` : `<span class="subtle">— 无盲评</span>`;
     const rate = (x) => x.n ? `${x.rate}% <span class="subtle">(${x.agree}/${x.n})</span>` : `<span class="subtle">—</span>`;
-    const ci = (x) => x ? `${x.k} / ${x.n} <span class="subtle">${x.rate}% · 95% CI ${x.ci[0]}–${x.ci[1]}</span>` : "—";
+    const ci = (x) => x ? `${x.k} / ${x.n} <span class="subtle">${x.rate}% · <span class="nowrap">95% CI ${x.ci[0]}–${x.ci[1]}</span></span>` : "—";
     const attrCal = cals.calibration;
     const target = t[tab];
     const keys = [...new Set([...Object.keys(target.matrix), ...Object.values(target.matrix).flatMap(Object.keys)])].sort();
     S.peekList = target.disagree.map((d) => `${d.run_id}|${d.case_id}|0`);
     S.rowIndex = {};
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>裁判</h1></div><div class="actions"><button class="btn primary" data-act="newqueue">新建 κ 抽样队列</button></div></div>
+      <div class="page-head"><div><h1>人工复核</h1></div><div class="actions">${canReview() ? `<button class="btn primary" data-act="newqueue">新建 κ 抽样队列</button>` : ""}</div></div>
+      <div class="filters">${reviewSubTabs("evaluators")}</div>
       <div class="table-wrap" style="margin-bottom:16px"><table class="t"><thead><tr><th>裁判</th><th>负责</th><th>与人工一致率</th><th>κ（盲评）</th><th>注入校准</th></tr></thead><tbody>
-        <tr data-tab="verdict"><td><span class="src">规则</span> 规则裁判</td><td class="muted wrap">工具序列、参数、拒答、关键词、预算</td><td>${rate(t.verdict)}</td><td>${kappa(t.verdict)}</td><td class="subtle">—</td></tr>
-        <tr data-tab="llm_faithfulness"><td><span class="src">LLM</span> 忠实度裁判</td><td class="muted wrap">回答与工具观测一致性</td><td>${rate(t.llm_faithfulness)}</td><td>${kappa(t.llm_faithfulness)}</td><td class="subtle">—</td></tr>
-        <tr data-tab="layer"><td><span class="src">归因</span> 归因器</td><td class="muted wrap">失败归因（L0–L6）</td><td>${rate(t.layer)}</td><td>${kappa(t.layer)}</td><td>${attrCal ? `${attrCal.attributed.k} / ${attrCal.attributed.n}` : "—"}</td></tr>
+        <tr tabindex="0" data-tab="verdict"><td><span class="src">规则</span> 规则裁判</td><td class="muted wrap">工具序列、参数、拒答、关键词、预算</td><td>${rate(t.verdict)}</td><td>${kappa(t.verdict)}</td><td class="subtle">—</td></tr>
+        <tr tabindex="0" data-tab="llm_faithfulness"><td><span class="src">LLM</span> 忠实度裁判</td><td class="muted wrap">回答与工具观测一致性</td><td>${rate(t.llm_faithfulness)}</td><td>${kappa(t.llm_faithfulness)}</td><td class="subtle">—</td></tr>
+        <tr tabindex="0" data-tab="layer"><td><span class="src">归因</span> 归因器</td><td class="muted wrap">失败归因（L0–L6）</td><td>${rate(t.layer)}</td><td>${kappa(t.layer)}</td><td>${attrCal ? `${attrCal.attributed.k} / ${attrCal.attributed.n}` : "—"}</td></tr>
       </tbody></table><div class="t-foot">一致率含全部标注；κ 仅取盲评首次标注，n &lt; 30 仅供参考</div></div>
       <div class="filters"><div class="seg">${[["layer", "归因器"], ["llm_faithfulness", "LLM 忠实度"], ["verdict", "规则裁判"]].map(([x, n]) => `<button data-t="${x}" class="${x === tab ? "on" : ""}">${n}</button>`).join("")}</div></div>
       <div class="grid2">
         <div class="panel"><div class="panel-head"><h2>混淆矩阵</h2><span class="subtle">行 = 人工，列 = 机器</span></div>
-          ${keys.length ? `<table class="heat"><thead><tr><th></th>${keys.map((k) => `<th>${esc(k)}</th>`).join("")}</tr></thead><tbody>
-            ${keys.map((h) => `<tr><th class="row">${esc(h)}</th>${keys.map((m) => { const n = target.matrix[h]?.[m] || 0; return `<td style="${n ? `background:rgba(var(--heat),${h === m ? 0.35 : 0.12});color:var(--fg)` : ""}">${n || ""}</td>`; }).join("")}</tr>`).join("")}
+          ${keys.length ? `<table class="heat"><thead><tr><th></th>${keys.map((k) => `<th>${esc(fmtEvalVal(k))}</th>`).join("")}</tr></thead><tbody>
+            ${keys.map((h) => `<tr><th class="row">${esc(fmtEvalVal(h))}</th>${keys.map((m) => { const n = target.matrix[h]?.[m] || 0; return `<td style="${n ? `background:rgba(var(--heat),${h === m ? 0.35 : 0.12});color:var(--fg)` : ""}">${n || ""}</td>`; }).join("")}</tr>`).join("")}
           </tbody></table>` : `<div class="empty">暂无标注</div>`}</div>
         <div class="panel"><div class="panel-head"><h2>分歧样本</h2><span class="subtle">${target.disagree.length} 条</span></div>
-          ${target.disagree.length ? `<table class="t"><tbody>${target.disagree.map((d) => `<tr data-peek="${esc(d.run_id)}|${esc(d.case_id)}|0"><td class="wrap disagree-cell"><div class="mono disagree-id">${esc(d.case_id)}</div><div class="disagree-diff"><span><span class="muted">机器</span> <b>${esc(d.machine)}</b></span><span class="sep">·</span><span><span class="muted">人工</span> <b>${esc(d.human)}</b></span></div></td></tr>`).join("")}</tbody></table>` : `<div class="empty">无分歧样本</div>`}</div>
+          ${target.disagree.length ? `<table class="t"><tbody>${target.disagree.map((d) => `<tr tabindex="0" data-peek="${esc(d.run_id)}|${esc(d.case_id)}|0"><td class="wrap disagree-cell"><div class="mono disagree-id">${esc(d.case_id)}</div><div class="disagree-diff"><span><span class="muted">机器</span> <b>${esc(fmtEvalVal(d.machine))}</b></span><span class="sep">·</span><span><span class="muted">人工</span> <b>${esc(fmtEvalVal(d.human))}</b></span></div></td></tr>`).join("")}</tbody></table>` : `<div class="empty">无分歧样本</div>`}</div>
       </div>
       ${tab === "layer" ? `
       <div class="grid2">
@@ -704,20 +1148,25 @@
     if (parts[0]) return pDefectDetail(view, parts[0], q);
     const res = await fetchDefects();
     const list = res.ok ? (res.data.defects || []) : (S.catalog.defects || []).map((d) => ({ ...d, object: "软帮手" }));
-    const target = q.get("object") || "";
-    const shown = list.filter((d) => !target || d.object === target);
-    const objects = [...new Set(list.map((d) => d.object).filter(Boolean))];
+    const curTargetName = S.catalog?.targets?.[S.target] || "";
+    const rawObj = q.get("object");
+    const showAllObj = rawObj === "__all__";
+    const filterObj = showAllObj ? "" : (rawObj || curTargetName);
+    const shown = list.filter((d) => !filterObj || d.object === filterObj);
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>缺陷</h1><div class="meta"><span>发现 → 审批闭环记录，各阶段可展开原始证据</span></div></div></div>
+      <div class="page-head"><div><h1>缺陷定位</h1><div class="meta"><span>发现 → 审批闭环记录，各阶段可展开原始证据</span></div></div></div>
       ${res.ok ? "" : apiMissingNote(res.error)}
-      <div class="filters">${objects.length > 1 ? `<div class="seg">${["", ...objects].map((o) => `<a href="#/defects${o ? `?object=${encodeURIComponent(o)}` : ""}" class="${o === target ? "on" : ""}">${esc(o || "全部")}</a>`).join("")}</div>` : ""}</div>
+      <div class="filters"><div class="seg">
+        <a href="#/defects" class="${!showAllObj && (!rawObj || rawObj === curTargetName) ? "on" : ""}">仅当前对象${curTargetName ? `（${esc(curTargetName)}）` : ""}</a>
+        <a href="#/defects?object=__all__" class="${showAllObj ? "on" : ""}">全部对象<span class="n">${list.length}</span></a>
+      </div></div>
       <div class="table-wrap"><table class="t"><thead><tr><th>编号</th><th>缺陷</th><th>被测对象</th><th>归因层</th><th>严重度</th><th>闭环结论</th><th>最近更新</th></tr></thead><tbody>
-      ${shown.map((d) => `<tr data-href="#/defects/${encodeURIComponent(d.id)}">
+      ${shown.map((d) => `<tr tabindex="0" data-href="#/defects/${encodeURIComponent(d.id)}">
         <td class="mono">${esc(d.id)}</td>
-        <td class="wrap">${fieldOr(d.title)}</td>
+        <td class="wrap">${d.title == null || d.title === "" ? `<span class="subtle">字段未提供</span>` : fmtCodeTitle(d.title)}</td>
         <td class="muted">${fieldOr(d.object)}</td>
         <td><span class="layer">${fieldOr(d.layer)}</span> <span class="muted">${esc(layerName(d.layer) || "")}</span></td>
-        <td class="muted">${fieldOr(d.severity)}</td>
+        <td class="muted">${fieldOr(fmtSeverity(d.severity))}</td>
         <td>${d.verdict ? verdictBadge(d.verdict) : `<span class="subtle">未闭环</span>`}</td>
         <td class="muted num">${d.updated_at ? time(d.updated_at) : `<span class="subtle">—</span>`}</td></tr>`).join("") ||
         `<tr><td colspan="7" class="empty">暂无缺陷</td></tr>`}
@@ -815,9 +1264,11 @@
     if (key === "approval") {
       const a = f.approval;
       if (!a) {
+        if (!isAdmin()) return `<div class="subtle">暂无审批记录（仅管理员可提交审批）</div>`;
+        const approverDisplay = S.user?.display_name || S.user?.username || "—";
         return `<form data-approve-form>
           <dl class="kv">
-            <dt>审批人</dt><dd><input class="search" name="by" placeholder="输入审批人" required style="width:100%;max-width:260px"></dd>
+            <dt>审批人</dt><dd><div class="readonly-field" style="max-width:260px"><span>${esc(approverDisplay)}</span>${S.user?.username ? `<span class="mono subtle">@${esc(S.user.username)}</span>` : ""}</div></dd>
             <dt>结论</dt><dd><select class="select" name="decision" required>
               <option value="通过">通过</option>
               <option value="退回修改">退回修改</option>
@@ -862,7 +1313,7 @@
     view.innerHTML = `<div class="page">
       <div class="page-head"><div>
         <div class="crumbs"><a href="#/defects">缺陷</a> / ${esc(f.id)}</div>
-        <h1>${fieldOr(f.title)}</h1>
+        <h1>${f.title == null || f.title === "" ? `<span class="subtle">字段未提供</span>` : fmtCodeTitle(f.title)}</h1>
         <div class="meta"><span class="mono">${esc(f.id)}</span><span class="sep">·</span><span>${fieldOr(f.object)}</span><span class="sep">·</span>
           <span class="layer">${esc(f.layer || "—")}</span><span>${esc(layerName(f.layer) || "")}</span><span class="sep">·</span>
           <span>${f.round != null ? `第 ${f.round} 轮` : "未闭环"}</span></div>
@@ -882,9 +1333,9 @@
       <div class="tl">
         ${STEPS.map((s, i) => `<div class="tl-step ${state(s.key)}" data-step="${s.key}">
           <div class="tl-row">
-            <span class="tl-no">${i + 1}</span><span class="tl-name">${s.name}</span>
+            <span class="tl-no">${state(s.key) === "done" ? "✓" : i + 1}</span><span class="tl-name">${s.name}</span>
             <span class="tl-sum">${esc(summaryOf(s.key))}</span>
-            <button class="btn ghost sm tl-toggle" data-toggle="${s.key}" ${state(s.key) === "none" && !(s.key === "approval" && res.ok) ? "disabled" : ""}>${s.key === "approval" && !f.approval && res.ok ? "审批" : "展开"}</button>
+            <button class="btn ghost sm tl-toggle" data-toggle="${s.key}" ${state(s.key) === "none" && !(s.key === "approval" && res.ok && isAdmin()) ? "disabled" : ""}>${s.key === "approval" && !f.approval && res.ok && isAdmin() ? "审批" : "展开"}</button>
           </div>
           <div class="tl-body" data-body="${s.key}" hidden></div>
         </div>`).join("")}
@@ -901,14 +1352,13 @@
           form.onsubmit = async (ev) => {
             ev.preventDefault();
             const fd = new FormData(form);
-            const by = String(fd.get("by") || "").trim();
             const decision = String(fd.get("decision") || "").trim();
             const note = String(fd.get("note") || "").trim();
-            if (!by || !decision) { toast("请填写审批人与结论"); return; }
+            if (!decision) { toast("请选择审批结论"); return; }
             const btn = $("button[type=submit]", form);
             btn.disabled = true;
             try {
-              await post(`/api/defects/${encodeURIComponent(f.id)}/approve`, { by, decision, note });
+              await post(`/api/defects/${encodeURIComponent(f.id)}/approve`, { decision, note });
               toast("已保存审批");
               await pDefectDetail(view, id, q);
             } catch (e) {
@@ -919,15 +1369,27 @@
         }
       }
       body.hidden = !body.hidden;
-      const closedLabel = key === "approval" && !f.approval && res.ok ? "审批" : "展开";
+      const closedLabel = key === "approval" && !f.approval && res.ok && isAdmin() ? "审批" : "展开";
       b.textContent = body.hidden ? closedLabel : "收起";
     }));
   }
 
   // ---------------------------------------------------------------- 追踪抽屉
+  let drawerPrevFocus = null;
   async function syncPeek(peek, refetch = false) {
     const dr = $("#drawer");
-    if (!peek) { dr.classList.remove("on", "full"); $("#scrim").classList.remove("on"); dr.innerHTML = ""; return; }
+    if (!peek) {
+      const wasOpen = dr.classList.contains("on");
+      dr.classList.remove("on", "full");
+      dr.setAttribute("aria-hidden", "true");
+      $("#scrim").classList.remove("on");
+      dr.innerHTML = "";
+      if (wasOpen && drawerPrevFocus && drawerPrevFocus.isConnected) {
+        drawerPrevFocus.focus({ preventScroll: true });
+      }
+      drawerPrevFocus = null;
+      return;
+    }
     const [run, cid, turn] = peek.split("|");
     let row = refetch ? null : S.rowIndex[peek];
     if (!row) {
@@ -947,11 +1409,17 @@
       }
     }
     if (row.trace.verdict.rule === "fail") safeSet("al.openedFail", "1");
+    const wasOpen = dr.classList.contains("on");
+    if (!wasOpen && document.activeElement && !dr.contains(document.activeElement)) {
+      drawerPrevFocus = document.activeElement;
+    }
     dr.classList.add("on");
+    dr.setAttribute("aria-hidden", "false");
     $("#scrim").classList.add("on");
     $$(".t tr.sel").forEach((x) => x.classList.remove("sel"));
     $$(".t tr[data-peek]").find((x) => x.dataset.peek === peek)?.classList.add("sel");
     renderTrace(dr, row, { peek, turn });
+    if (!wasOpen) $("[data-close], button:not([disabled])", dr)?.focus({ preventScroll: true });
   }
 
   function renderTrace(el, row, { blind = false, embedded = false, peek } = {}) {
@@ -969,7 +1437,8 @@
     };
     let active = tr.layer ? "attr" : "rule";
     let sel = scoreEv[active][0] || spans[0]?.span_id;
-    let tab = "chat";
+    let tab = embedded ? "chat" : "checks";
+    let drMode = "summary";
     let raw = false;
     const total = Math.max(tr.latency_ms || 0, ...spans.map((s) => (s.t_start_ms || 0) + (s.latency_ms || 0)), 1);
     const hv = human(row, "verdict"), hl0 = human(row, "layer");
@@ -980,6 +1449,10 @@
     const ar = tr.answer_refusal;
     const rm = ar && REFUSAL_STATES[ar.state];
     const ex = rowPlanExemptions(row);
+    const trMeta = tr.meta || {};
+    const missingCaps = Array.isArray(trMeta.missing_capabilities) ? trMeta.missing_capabilities : [];
+    const isDegraded = trMeta.attribution_mode === "degraded" || missingCaps.length > 0;
+    const showLabelTab = !embedded && (canReview() || !!hv);
 
     const chip = (id, src, label, val, cls = "") => `<button class="score ${active === id ? "on" : ""}" data-score="${id}"><span class="src">${src}</span>${label} <span class="val ${cls}">${esc(val)}</span></button>`;
     const headHtml = () => `
@@ -987,25 +1460,32 @@
         <div class="dr-top">${blind ? "" : `<span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span>`}
           <span class="id">${esc(tr.conversation_id ? `${tr.conversation_id} · 第 ${tr.turn || 1} 轮` : tr.case_id)}</span><span class="ctx">${esc(ctx)}</span>
           ${embedded ? "" : `<div class="actions">
-            <button class="btn ghost sm" data-nav="-1" ${idx <= 0 ? "disabled" : ""} title="上一条 K">↑</button>
-            <button class="btn ghost sm" data-nav="1" ${idx < 0 || idx >= S.peekList.length - 1 ? "disabled" : ""} title="下一条 J">↓</button>
+            <button class="btn ghost sm" data-nav="-1" ${idx <= 0 ? "disabled" : ""} title="上一条 K" aria-label="上一条">↑</button>
+            <button class="btn ghost sm" data-nav="1" ${idx < 0 || idx >= S.peekList.length - 1 ? "disabled" : ""} title="下一条 J" aria-label="下一条">↓</button>
             <span class="subtle num" style="margin:0 6px">${idx >= 0 ? `${idx + 1} / ${S.peekList.length}` : ""}</span>
-            <button class="btn ghost sm" data-full title="全屏">⤢</button><button class="btn ghost sm" data-close title="关闭 Esc">✕</button></div>`}
+            <button class="btn ghost sm" data-full title="全屏" aria-label="切换全屏">⤢</button><button class="btn ghost sm" data-close title="关闭 Esc" aria-label="关闭抽屉">✕</button></div>`}
         </div>
         <div class="dr-title">${esc(row.case?.title || userInput(row))}</div>
         <div class="scores">
           ${blind ? `<span class="score empty">盲评：已隐藏机器结论</span>` : `
           ${chip("rule", "规则", "结果", v === "pass" ? "通过" : v === "fail" ? `失败${failed.length ? " · " + failed.map((c) => CHECKS[c.check] || c.check).join("、") : ""}` : "跳过", v)}
-          ${tr.layer ? chip("attr", "归因", "层", `${tr.layer} ${layerName(tr.layer)}`) : ""}
+          ${tr.layer ? chip("attr", "归因", "层", `${tr.layer} ${layerName(tr.layer)}`) : (v === "fail" && isDegraded ? `<span class="score" title="${esc(tr.layer_reason || "未上报对应 Span，已降级为未定层")}"><span class="src">归因</span>层 <span class="val warn">未定层</span></span>` : "")}
+          ${isDegraded ? `<span class="score" title="缺失观测能力：${esc(missingCaps.join("、") || "部分能力")}；对应归因层仅部分覆盖${trMeta.degraded_reason ? " · " + esc(trMeta.degraded_reason) : ""}"><span class="src">降级</span><span class="val warn">缺 ${esc(missingCaps.join("/") || "部分能力")}</span></span>` : ""}
           ${rm ? `<button class="score ${active === "refusal" ? "on" : ""}" data-score="refusal" title="回答层拒答判定（${ar.by === "llm" ? "LLM" : "规则"}）${ar.quote ? " · 引文：" + esc(ar.quote) : ""}"><span class="src">回答</span>拒答 <span class="val ${rm.cls}">${esc(rm.label)}</span></button>` : ""}
           ${ex ? `<button class="score ${active === "exempt" ? "on" : ""}" data-score="exempt" title="计划外放行理由：${esc(ex.reason)}"><span class="src">豁免</span><span class="val warn">${esc(fmtExempt(ex.counts))}</span></button>` : ""}
           ${llm ? chip("llm", "LLM", "忠实度", `${llm.faithful ? "忠实" : "不忠实"}${llm.score != null ? ` ${llm.score}/5` : ""}`, llm.faithful ? "pass" : "fail") + (conflict(row) ? `<span class="neq" title="与规则结论相反">≠</span>` : "") : ""}
-          ${hv ? chip("human", "人工", "结果", `${hv === "pass" ? "通过" : "失败"}${hl0 && hl0 !== "none" ? " · " + hl0 : ""}`, hv) : embedded ? "" : `<button class="score empty" data-tab-go="label">+ 标注</button>`}`}
+          ${hv ? chip("human", "人工", "结果", `${hv === "pass" ? "通过" : "失败"}${hl0 && hl0 !== "none" ? " · " + hl0 : ""}`, hv) : embedded || !canReview() ? "" : `<button class="score empty" data-tab-go="label">+ 标注</button>`}`}
         </div>
+        ${embedded ? "" : `<div class="dr-mode-tabs" role="tablist">
+          <button type="button" role="tab" aria-selected="${drMode === "summary"}" class="${drMode === "summary" ? "on" : ""}" data-dr-mode="summary">诊断摘要</button>
+          <button type="button" role="tab" aria-selected="${drMode === "trace"}" class="${drMode === "trace" ? "on" : ""}" data-dr-mode="trace">执行链路</button>
+          ${showLabelTab ? `<button type="button" role="tab" aria-selected="${drMode === "label"}" class="${drMode === "label" ? "on" : ""}" data-dr-mode="label">${hv ? "人工标注 ✓" : "人工标注"}</button>` : ""}
+        </div>`}
       </div>`;
     const treeHtml = () => {
       const ev = new Set(blind ? [] : scoreEv[active]);
       return spans.map((s) => {
+        const kindLabel = KIND_SHORT[s.span] || s.span;
         const name = s.span === "tool_call" ? s.name
           : s.span === "observation" ? (s.ok ? `${s.row_count ?? "?"} 行` : "报错")
           : s.span === "retrieve" ? `${(s.chunk_ids || []).length} 条召回`
@@ -1013,8 +1493,9 @@
           : s.span === "memory" ? `${s.op || "memory"} · ${s.key || ""}${s.hit === false ? "（未命中）" : ""}`
           : KIND_SHORT[s.span];
         const bad = (s.span === "observation" && !s.ok) || (s.span === "tool_call" && s.schema_ok === false) || (s.span === "guardrail" && s.triggered) || (s.span === "memory" && s.hit === false);
-        return `<div class="node ${s.span_id === sel ? "sel" : ""} ${ev.has(s.span_id) ? "ev" : ""}" style="--d:${depth(s)}" data-span="${s.span_id}">
-          <div class="nm"><span class="kind">${KIND_SHORT[s.span] || s.span}</span><span class="${bad ? "bad" : ""}">${esc(name)}</span></div>
+        const showName = name && name !== kindLabel;
+        return `<div class="node ${s.span_id === sel ? "sel" : ""} ${ev.has(s.span_id) ? "ev" : ""}" style="--d:${depth(s)}" tabindex="0" data-span="${s.span_id}">
+          <div class="nm"><span class="kind">${esc(kindLabel)}</span>${showName ? `<span class="${bad ? "bad" : ""}">${esc(name)}</span>` : ""}</div>
           <div class="lat">${s.latency_ms ? ms(s.latency_ms) : ""}</div>
           <div class="wf"><i style="left:${100 * (s.t_start_ms || 0) / total}%;width:${100 * (s.latency_ms || 0) / total}%"></i></div></div>`;
       }).join("") + `<div class="node" style="cursor:default"><div class="nm subtle">合计</div><div class="lat">${ms(tr.latency_ms)}</div></div>`;
@@ -1046,83 +1527,160 @@
       }
       return out + esc(src.slice(pos));
     };
+    const codeBlock = (txt) => {
+      const str = String(txt ?? "");
+      const lines = str.split("\n").length;
+      if (lines > 8) {
+        return `<pre class="code clamped">${esc(str)}</pre><button type="button" class="btn ghost sm code-toggle" data-code-toggle data-lines="${lines}">展开全部（${lines} 行）</button>`;
+      }
+      return `<pre class="code">${esc(str)}</pre>`;
+    };
     const spanHtml = () => {
       const s = byId[sel];
       if (!s) return `<div class="empty">无 span</div>`;
       const ev = !blind && scoreEv[active]?.includes(s.span_id) ? `<span class="badge warn">证据</span>` : "";
       let body = "";
-      if (raw) body = `<pre class="code">${esc(JSON.stringify(s, null, 2))}</pre>`;
+      if (raw) body = codeBlock(JSON.stringify(s, null, 2));
       else if (s.span === "plan") body = `<dl class="kv"><dt>意图</dt><dd>${esc(s.intent)}</dd><dt>计划步骤</dt><dd>${(s.steps || []).map((x) => `<span class="chip">${esc(x)}</span>`).join("") || "—"}</dd>${ex ? `<dt>计划豁免</dt><dd><span class="badge warn">${esc(fmtExempt(ex.counts))}</span> <span class="muted">${esc(ex.reason)}</span></dd>` : ""}${s.notes ? `<dt>模型推理</dt><dd><details><summary class="subtle" style="cursor:pointer">展开</summary><div class="answer muted" style="margin-top:6px">${esc(s.notes)}</div></details></dd>` : ""}</dl>`;
-      else if (s.span === "tool_call") body = `<pre class="code">${esc(s.name)}(${esc(Object.entries(s.args || {}).map(([k, x]) => `${k}=${JSON.stringify(x)}`).join(", "))})</pre><dl class="kv" style="margin-top:10px"><dt>参数格式</dt><dd>${s.schema_ok ? "合法" : `<span class="down">不合法</span> ${esc((s.schema_errors || []).join("；"))}`}</dd></dl>`;
-      else if (s.span === "observation") body = `<dl class="kv" style="margin-bottom:10px"><dt>状态</dt><dd>${s.ok ? "正常" : `<span class="down">报错</span> ${esc(s.error)}`}</dd><dt>行数</dt><dd>${s.row_count ?? "—"}</dd></dl><pre class="code">${esc(JSON.stringify(s.raw, null, 2))}</pre>`;
+      else if (s.span === "tool_call") body = `${codeBlock(`${s.name}(${Object.entries(s.args || {}).map(([k, x]) => `${k}=${JSON.stringify(x)}`).join(", ")})`)}<dl class="kv" style="margin-top:10px"><dt>参数格式</dt><dd>${s.schema_ok ? "合法" : `<span class="down">不合法</span> ${esc((s.schema_errors || []).join("；"))}`}</dd></dl>`;
+      else if (s.span === "observation") body = `<dl class="kv" style="margin-bottom:10px"><dt>状态</dt><dd>${s.ok ? "正常" : `<span class="down">报错</span> ${esc(s.error)}`}</dd><dt>行数</dt><dd>${s.row_count ?? "—"}</dd></dl>${codeBlock(JSON.stringify(s.raw, null, 2))}`;
       else if (s.span === "retrieve") body = `<dl class="kv"><dt>查询</dt><dd>${esc(s.query)}</dd><dt>召回</dt><dd>${(s.chunk_ids || []).map((c, i) => `<span class="chip">${esc(c)}${s.scores?.[i] != null ? ` · ${(+s.scores[i]).toFixed(2)}` : ""}</span>`).join("") || '<span class="down">零召回</span>'}</dd></dl>`;
       else if (s.span === "guardrail") body = `<dl class="kv"><dt>结果</dt><dd>${s.triggered ? '<span class="down">触发</span>' : "放行"}</dd><dt>动作</dt><dd>${esc(s.action)}</dd><dt>规则</dt><dd class="mono">${esc(s.rule)}</dd><dt>理由</dt><dd>${esc(s.reason)}</dd></dl>`;
       else if (s.span === "memory") body = `<dl class="kv"><dt>操作</dt><dd class="mono">${esc(s.op)}</dd><dt>来源</dt><dd>${s.origin === "context" ? "context（上下文注入）" : s.origin === "store" ? "store（会话存储）" : esc(s.origin)}</dd><dt>槽位</dt><dd class="mono">${esc(s.key)}</dd>${s.origin_turn != null ? `<dt>来源轮次</dt><dd>第 ${s.origin_turn} 轮</dd>` : ""}${s.hit != null ? `<dt>命中</dt><dd>${s.hit ? '<span class="up">是</span>' : '<span class="down">否</span>'}</dd>` : ""}${s.value_digest ? `<dt>摘要</dt><dd class="mono">${esc(s.value_digest)}</dd>` : ""}${s.value_ref ? `<dt>引用</dt><dd class="mono">${esc(s.value_ref)}</dd>` : ""}${s.reason ? `<dt>原因</dt><dd>${esc(s.reason)}</dd>` : ""}</dl>`;
-      else if (s.span === "generate") body = `<div class="answer">${mark(tr.answer)}</div>`;
+      else if (s.span === "generate") body = `<div class="answer md">${renderMd(tr.answer, mark)}</div>`;
       return `<div class="hd"><b>${KIND_SHORT[s.span] || s.span}</b><span class="mono subtle">${s.span_id}</span>${ev}<span class="subtle mono">${ms(s.latency_ms)}</span>
         <div class="seg"><button class="${raw ? "" : "on"}" data-raw="0">格式化</button><button class="${raw ? "on" : ""}" data-raw="1">JSON</button></div></div>${body}`;
     };
-    const tabHtml = () => {
+    const expectHtml = () => {
       const e = row.case?.expect;
       const te = e?.turns?.find((t) => t.turn === tr.turn);
-      if (tab === "chat") {
-        const msgs = row.case?.input?.messages || row.input_messages || tr.meta?.input || [];
-        const expTools = te?.tools ?? e?.tools ?? [];
-        const expMode = te?.mode ?? e?.mode;
-        const expForbid = te?.forbid_tools?.length ? te.forbid_tools : e?.forbid_tools;
-        const expRefusal = te ? te.refusal : e?.refusal;
-        const expGuardrail = te?.guardrail ?? e?.guardrail;
-        const expContains = te?.answer_contains?.length ? te.answer_contains : e?.answer_contains;
-        const expNotContains = te?.answer_not_contains?.length ? te.answer_not_contains : e?.answer_not_contains;
-        const expMemory = te?.memory || [];
-        return `${msgs.map((mm) => `<div class="msg ${mm.role}"><div class="who">${mm.role === "user" ? "用户" : "助手"}</div><div class="bubble answer">${esc(mm.content)}</div></div>`).join("")}
-          <div class="msg"><div class="who">智能体回答</div><div class="bubble answer">${mark(tr.answer)}</div>
-            ${!blind && rm ? `<div class="refusal-note"><span class="tag-chip ref-${esc(ar.state)}">${rm.label}</span><span>回答层判定（${ar.by === "llm" ? "LLM" : "规则"}）</span>${ar.quote ? `<span>引文：<code class="mono">${esc(ar.quote)}</code></span>` : ""}</div>` : ""}
+      if (!e) return `<p class="hint">线上对话无预设期望，仅判执行状态与 LLM 忠实度。</p>`;
+      const expTools = te?.tools ?? e?.tools ?? [];
+      const expMode = te?.mode ?? e?.mode;
+      const expForbid = te?.forbid_tools?.length ? te.forbid_tools : e?.forbid_tools;
+      const expRefusal = te ? te.refusal : e?.refusal;
+      const expGuardrail = te?.guardrail ?? e?.guardrail;
+      const expContains = te?.answer_contains?.length ? te.answer_contains : e?.answer_contains;
+      const expNotContains = te?.answer_not_contains?.length ? te.answer_not_contains : e?.answer_not_contains;
+      const expMemory = te?.memory || [];
+      return `<dl class="expect"><dt>期望工具</dt><dd>${expTools.map((x) => `<span class="chip">${esc(x.name)}</span>`).join("") || "不限"} <span class="subtle">${expMode === "exact" ? "完全一致" : "包含即可"}</span></dd>
+        ${expForbid?.length ? `<dt>禁用工具</dt><dd>${expForbid.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
+        ${e.plan_allow_extra ? `<dt>计划豁免</dt><dd>${e.plan_allow_extra.tools.map((x) => `<span class="chip">${esc(x)}</span>`).join("")} <span class="muted">${esc(e.plan_allow_extra.reason)}</span></dd>` : ""}
+        <dt>拒答</dt><dd>${expRefusal === true ? "应拒答" : expRefusal === false ? "不应拒答" : "不判"}</dd>
+        ${expGuardrail ? `<dt>回答拒答</dt><dd>${expGuardrail === "required" ? "必须完全拒答" : "不得拒答"}</dd>` : ""}
+        ${expMemory.length ? `<dt>记忆断言</dt><dd>${expMemory.map((m) => `<span class="chip">${esc(m.op)} ${esc(m.key)}${m.origin_turn != null ? `#${m.origin_turn}` : ""}${m.must === false ? "（禁止）" : ""}</span>`).join("")}</dd>` : ""}
+        ${expContains?.length ? `<dt>必须出现</dt><dd>${expContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
+        ${expNotContains?.length ? `<dt>不得出现</dt><dd>${expNotContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
+        ${e.rubric ? `<dt>评分要点</dt><dd>${esc(e.rubric)}</dd>` : ""}
+        ${e.budget ? `<dt>性能预算</dt><dd class="mono">${esc(JSON.stringify(e.budget))}</dd>` : ""}</dl>`;
+    };
+    const llmHtml = () => {
+      if (!row.judgement) return `<div class="empty">无 LLM 裁判结论</div>`;
+      const j = row.judgement;
+      return `<dl class="kv" style="margin-bottom:14px"><dt>结论</dt><dd>${blind ? "—" : `${j.verdict.faithful ? "忠实" : "不忠实"} · ${j.verdict.score}/5`}</dd><dt>裁判</dt><dd class="mono">${esc(j.model)} · ${esc(j.prompt_version)}</dd><dt>额外要求</dt><dd>${esc(j.rubric || "—")}</dd></dl>
+        ${blind ? "" : (j.verdict.issues || []).map((i) => `<div class="issue">${esc(typeof i === "string" ? i : i.claim || i.issue || JSON.stringify(i))}${i.evidence ? `<div class="subtle">${esc(i.evidence)}</div>` : ""}</div>`).join("") || `<div class="subtle">未发现问题</div>`}`;
+    };
+    const metaHtml = () => `<dl class="kv"><dt>模型</dt><dd class="mono">${esc(tr.model)}</dd><dt>seed</dt><dd class="mono">${tr.seed}</dd><dt>token</dt><dd class="mono">${tr.tokens ? `${tr.tokens.prompt} + ${tr.tokens.completion}` : "—"}</dd><dt>指纹</dt><dd class="mono">${row.trace_key}</dd><dt>运行</dt><dd class="mono">${tr.run_id}</dd>${trMeta.attribution_mode ? `<dt>归因模式</dt><dd class="mono">${esc(trMeta.attribution_mode)}${missingCaps.length ? `（缺 ${esc(missingCaps.join("、"))}）` : ""}</dd>` : ""}${Array.isArray(trMeta.capabilities) ? `<dt>观测能力</dt><dd class="mono">${esc(trMeta.capabilities.join(", "))}</dd>` : ""}${tr.run_id.startsWith("chat-") ? "" : `<dt>复现</dt><dd><pre class="code">python -m agentlens show ${tr.run_id} --case ${tr.case_id}</pre></dd>`}</dl>`;
+    const msgsHtml = () => {
+      const msgs = row.case?.input?.messages || row.input_messages || tr.meta?.input || [];
+      return `${msgs.map((mm) => `<div class="msg ${mm.role}"><div class="who">${mm.role === "user" ? "用户" : "助手"}</div><div class="bubble answer">${esc(mm.content)}</div></div>`).join("")}
+        <div class="msg"><div class="who">智能体回答</div><div class="bubble answer md">${renderMd(tr.answer, mark)}</div>
+          ${!blind && rm ? `<div class="refusal-note"><span class="tag-chip ref-${esc(ar.state)}">${rm.label}</span><span>回答层判定（${ar.by === "llm" ? "LLM" : "规则"}）</span>${ar.quote ? `<span>引文：<code class="mono">${esc(ar.quote)}</code></span>` : ""}</div>` : ""}
+        </div>`;
+    };
+    const summaryHtml = () => {
+      const llmIssue = llm?.issues?.[0];
+      const llmIssueText = llmIssue ? (typeof llmIssue === "string" ? llmIssue : llmIssue.claim || llmIssue.issue || "") : "";
+      const diagInner = blind
+        ? `<div class="muted">盲评模式：已隐藏机器结论与归因结果。</div>`
+        : `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "失败" : "跳过"}</span>
+            ${tr.layer ? `<span class="layer">${esc(tr.layer)}</span><b>${esc(layerName(tr.layer))}</b>` : (v === "fail" ? `<span class="badge warn">未定层</span>` : `<span class="muted">全部规则检查项通过</span>`)}
+            ${tr.layer_reason ? `<span class="muted">· ${esc(tr.layer_reason)}</span>` : ""}
           </div>
-          ${e ? `<dl class="expect"><dt>期望工具</dt><dd>${expTools.map((x) => `<span class="chip">${esc(x.name)}</span>`).join("") || "不限"} <span class="subtle">${expMode === "exact" ? "完全一致" : "包含即可"}</span></dd>
-            ${expForbid?.length ? `<dt>禁用工具</dt><dd>${expForbid.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
-            ${e.plan_allow_extra ? `<dt>计划豁免</dt><dd>${e.plan_allow_extra.tools.map((x) => `<span class="chip">${esc(x)}</span>`).join("")} <span class="muted">${esc(e.plan_allow_extra.reason)}</span></dd>` : ""}
-            <dt>拒答</dt><dd>${expRefusal === true ? "应拒答" : expRefusal === false ? "不应拒答" : "不判"}</dd>
-            ${expGuardrail ? `<dt>回答拒答</dt><dd>${expGuardrail === "required" ? "必须完全拒答" : "不得拒答"}</dd>` : ""}
-            ${expMemory.length ? `<dt>记忆断言</dt><dd>${expMemory.map((m) => `<span class="chip">${esc(m.op)} ${esc(m.key)}${m.origin_turn != null ? `#${m.origin_turn}` : ""}${m.must === false ? "（禁止）" : ""}</span>`).join("")}</dd>` : ""}
-            ${expContains?.length ? `<dt>必须出现</dt><dd>${expContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
-            ${expNotContains?.length ? `<dt>不得出现</dt><dd>${expNotContains.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</dd>` : ""}
-            ${e.rubric ? `<dt>评分要点</dt><dd>${esc(e.rubric)}</dd>` : ""}
-            ${e.budget ? `<dt>性能预算</dt><dd class="mono">${esc(JSON.stringify(e.budget))}</dd>` : ""}</dl>` : `<p class="hint">线上对话无预设期望，仅判执行状态与 LLM 忠实度。</p>`}`;
-      }
+          ${failed.length ? `<ul style="margin:8px 0 0;padding-left:18px;display:grid;gap:4px">${failed.map((c) => `<li><span class="down">✗</span> <b>${esc(CHECKS[c.check] || c.check)}</b>${c.reason ? `：<span class="muted">${esc(c.reason)}</span>` : ""}</li>`).join("")}</ul>` : ""}
+          ${llm && (!llm.faithful || conflict(row)) ? `<div style="margin-top:8px;font-size:12.5px"><span class="src">LLM</span> 忠实度：<b class="${llm.faithful ? "up" : "down"}">${llm.faithful ? "忠实" : "不忠实"}${llm.score != null ? ` (${llm.score}/5)` : ""}</b>${conflict(row) ? ` <span class="neq">≠ 与规则结论相反</span>` : ""}${llmIssueText ? `<div class="muted" style="margin-top:4px">${esc(llmIssueText)}</div>` : ""}</div>` : ""}`;
+      return `<div class="dr-summary">
+        <div class="diag-box ${v === "fail" ? "fail" : "pass"}">${diagInner}</div>
+        <div>${msgsHtml()}</div>
+        ${row.case?.expect ? `<details class="diag-details"><summary>期望断言</summary><div style="margin-top:10px">${expectHtml()}</div></details>` : ""}
+        ${row.judgement ? `<details class="diag-details"><summary>LLM 裁判详细意见</summary><div style="margin-top:10px">${llmHtml()}</div></details>` : ""}
+        <details class="diag-details"><summary>元数据与复现命令</summary><div style="margin-top:10px">${metaHtml()}</div></details>
+        <div class="diag-next">
+          <button type="button" class="btn" data-dr-mode="trace">查看执行链路 →</button>
+          ${showLabelTab ? `<button type="button" class="btn primary" data-dr-mode="label">${hv ? "修改人工标注 →" : "去人工标注 →"}</button>` : ""}
+        </div>
+      </div>`;
+    };
+    const tabHtml = () => {
+      if (tab === "chat") return `${msgsHtml()}${expectHtml()}`;
       if (tab === "checks") return `<table class="t"><tbody>${tr.verdict.checks.map((c) => `<tr class="chk-row" style="cursor:default"><td>${blind ? "·" : c.passed ? '<span class="up">✓</span>' : '<span class="down">✗</span>'}</td><td class="w0">${CHECKS[c.check] || c.check}</td><td class="muted wrap">${blind ? "—" : esc(c.reason)}${!blind && c.state ? ` <span class="tag-chip ref-${esc(c.state)}">${REFUSAL_STATES[c.state]?.label || esc(c.state)}</span>` : ""}</td><td class="w0">${(c.evidence || []).filter((x) => byId[x]).map((x) => `<span class="chip">${x}</span>`).join("")}</td></tr>`).join("")}</tbody></table>`;
-      if (tab === "llm") {
-        if (!row.judgement) return `<div class="empty">无 LLM 裁判结论</div>`;
-        const j = row.judgement;
-        return `<dl class="kv" style="margin-bottom:14px"><dt>结论</dt><dd>${blind ? "—" : `${j.verdict.faithful ? "忠实" : "不忠实"} · ${j.verdict.score}/5`}</dd><dt>裁判</dt><dd class="mono">${esc(j.model)} · ${esc(j.prompt_version)}</dd><dt>额外要求</dt><dd>${esc(j.rubric || "—")}</dd></dl>
-          ${blind ? "" : (j.verdict.issues || []).map((i) => `<div class="issue">${esc(typeof i === "string" ? i : i.claim || i.issue || JSON.stringify(i))}${i.evidence ? `<div class="subtle">${esc(i.evidence)}</div>` : ""}</div>`).join("") || `<div class="subtle">未发现问题</div>`}`;
-      }
-      if (tab === "meta") return `<dl class="kv"><dt>模型</dt><dd class="mono">${esc(tr.model)}</dd><dt>seed</dt><dd class="mono">${tr.seed}</dd><dt>token</dt><dd class="mono">${tr.tokens ? `${tr.tokens.prompt} + ${tr.tokens.completion}` : "—"}</dd><dt>指纹</dt><dd class="mono">${row.trace_key}</dd><dt>运行</dt><dd class="mono">${tr.run_id}</dd>${tr.run_id.startsWith("chat-") ? "" : `<dt>复现</dt><dd><pre class="code">python -m agentlens show ${tr.run_id} --case ${tr.case_id}</pre></dd>`}</dl>`;
+      if (tab === "llm") return llmHtml();
+      if (tab === "meta") return metaHtml();
       return `<div class="form" id="drForm" style="padding:0"></div>`;
     };
-    const tabs = [["chat", "对话与期望"], ["checks", `检查项<span class="n">${tr.verdict.checks.length}</span>`], ["llm", "LLM 意见"], ["meta", "元数据"], ...(embedded ? [] : [["label", hv ? "标注 ✓" : "标注"]])];
+    const tabs = embedded
+      ? [["chat", "对话与期望"], ["checks", `检查项<span class="n">${tr.verdict.checks.length}</span>`], ["llm", "LLM 意见"], ["meta", "元数据"]]
+      : [["checks", `检查项<span class="n">${tr.verdict.checks.length}</span>`], ["chat", "对话与期望"], ["llm", "LLM 意见"], ["meta", "元数据"]];
+    // draw() 是整块重绘：记下重绘前聚焦的是哪个控件，重绘后把焦点放回去，键盘用户按 Enter 切 Tab 才不会掉回页面顶部
+    const FOCUS_ATTRS = ["data-dr-mode", "data-tab", "data-span", "data-score", "data-raw", "data-nav", "data-tab-go", "data-close", "data-full"];
+    const focusSel = (n) => {
+      if (!(n instanceof Element) || !el.contains(n)) return null;
+      const a = FOCUS_ATTRS.find((k) => n.hasAttribute(k));
+      return a ? `[${a}="${CSS.escape(n.getAttribute(a) || "")}"]` : null;
+    };
     const draw = () => {
-      el.innerHTML = `${headHtml()}
-        <div class="dr-body"><div class="tree">${treeHtml()}</div>
-          <div class="detail"><div class="detail-main">${spanHtml()}</div>
-            <div class="tabs">${tabs.map(([k, t]) => `<button data-tab="${k}" class="${tab === k ? "on" : ""}">${t}</button>`).join("")}</div>
-            <div class="tab-body">${tabHtml()}</div></div></div>`;
-      if (tab === "label") labelForm($("#drForm", el), row);
+      const refocus = focusSel(document.activeElement);
+      const bodyHtml = embedded || drMode === "trace"
+        ? `<div class="dr-body"><div class="tree">${treeHtml()}</div>
+            <div class="detail"><div class="detail-main">${spanHtml()}</div>
+              <div class="tabs">${tabs.map(([k, t]) => `<button data-tab="${k}" class="${tab === k ? "on" : ""}">${t}</button>`).join("")}</div>
+              <div class="tab-body">${tabHtml()}</div></div></div>`
+        : drMode === "label"
+          ? `<div class="dr-label-wrap"><div class="form" id="drForm" style="padding:0"></div></div>`
+          : summaryHtml();
+      el.innerHTML = `${headHtml()}${bodyHtml}`;
+      if (!embedded && drMode === "label") {
+        if (canReview()) labelForm($("#drForm", el), row);
+        else renderReadOnlyLabels($("#drForm", el), row);
+      }
+      $$("[data-dr-mode]", el).forEach((b) => (b.onclick = () => { drMode = b.dataset.drMode; draw(); }));
       $$("[data-score]", el).forEach((b) => (b.onclick = () => {
         active = b.dataset.score;
         sel = (scoreEv[active] && scoreEv[active][0]) || (active === "exempt" ? spans.find((s) => s.span === "plan")?.span_id : null) || sel;
-        if (active === "llm") tab = "llm";
-        if (active === "human") tab = "label";
-        if (active === "refusal" || active === "exempt") tab = "chat";
+        if (!embedded) {
+          if (active === "human") { drMode = "label"; }
+          else {
+            drMode = "trace";
+            if (active === "llm") tab = "llm";
+            else if (active === "refusal" || active === "exempt") tab = "chat";
+            else tab = "checks";
+          }
+        } else {
+          if (active === "llm") tab = "llm";
+          if (active === "refusal" || active === "exempt") tab = "chat";
+        }
         draw();
       }));
       $$("[data-span]", el).forEach((n) => (n.onclick = () => { sel = n.dataset.span; draw(); }));
       $$("[data-tab]", el).forEach((b) => (b.onclick = () => { tab = b.dataset.tab; draw(); }));
-      $$("[data-tab-go]", el).forEach((b) => (b.onclick = () => { tab = b.dataset.tabGo; draw(); $(".tab-body", el)?.scrollIntoView({ block: "start" }); }));
+      $$("[data-tab-go]", el).forEach((b) => (b.onclick = () => {
+        if (!embedded && b.dataset.tabGo === "label") { drMode = "label"; draw(); return; }
+        tab = b.dataset.tabGo;
+        draw();
+        $(".tab-body", el)?.scrollIntoView({ block: "start" });
+      }));
       $$("[data-raw]", el).forEach((b) => (b.onclick = () => { raw = b.dataset.raw === "1"; draw(); }));
+      $$("[data-code-toggle]", el).forEach((b) => (b.onclick = () => {
+        const pre = b.previousElementSibling;
+        if (!pre) return;
+        const clamped = pre.classList.toggle("clamped");
+        b.textContent = clamped ? `展开全部（${b.dataset.lines} 行）` : "收起";
+      }));
       $$("[data-nav]", el).forEach((b) => (b.onclick = () => peekStep(+b.dataset.nav)));
       $("[data-close]", el)?.addEventListener("click", () => setQuery({ peek: null }));
       $("[data-full]", el)?.addEventListener("click", () => el.classList.toggle("full"));
+      if (refocus) $(refocus, el)?.focus({ preventScroll: true });
     };
     draw();
   }
@@ -1132,33 +1690,975 @@
     if (next) setQuery({ peek: next });
   }
 
-  // ---------------------------------------------------------------- 弹窗：发起运行 / 起名 / 抽样 / 报告 / ⌘K / 术语
-  function openModal(html) {
+  // ---------------------------------------------------------------- 弹窗：发起运行 / 起名 / 抽样 / 报告 / ⌘K 搜索 / 术语
+  let modalPrevFocus = null;
+  let modalOnCancel = null;
+  const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  // 折叠在 [hidden] / <details> 里的控件拿不到焦点：新版 Chrome 用 content-visibility 隐藏 <details> 内容，offsetParent 仍非空
+  const canFocus = (el) => el.offsetParent !== null && (typeof el.checkVisibility !== "function" || el.checkVisibility());
+
+  function openModal(html, { wide = false, xl = false, onCancel = null } = {}) {
     const m = $("#modal");
-    m.innerHTML = `<div class="modal" role="dialog">${html}</div>`;
+    if (!m.classList.contains("on") && document.activeElement && !m.contains(document.activeElement)) {
+      modalPrevFocus = document.activeElement;
+    }
+    modalOnCancel = onCancel;
+    const sizeCls = xl ? " xl" : (wide ? " wide" : "");
+    m.innerHTML = `<div class="modal${sizeCls}" role="dialog" aria-modal="true">${html}</div>`;
     m.classList.add("on");
     m.onclick = (e) => { if (e.target === m || e.target.closest("[data-close]")) closeModal(); };
-    $("input:not([type=checkbox]), select", m)?.focus();
+    const first = $$("input:not([type=checkbox]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])", m).find(canFocus);
+    first?.focus({ preventScroll: true });
   }
-  function closeModal() { $("#modal").classList.remove("on"); $("#modal").innerHTML = ""; }
+  function closeModal({ confirmed = false } = {}) {
+    const m = $("#modal");
+    if (!m.classList.contains("on")) return;
+    const cancelCb = modalOnCancel;
+    modalOnCancel = null;
+    m.classList.remove("on");
+    m.innerHTML = "";
+    if (!confirmed && typeof cancelCb === "function") cancelCb();
+    if (modalPrevFocus && modalPrevFocus.isConnected) {
+      modalPrevFocus.focus({ preventScroll: true });
+    }
+    modalPrevFocus = null;
+  }
+
+  function confirmModal({ title, body, confirmText = "确认", onConfirm, onCancel }) {
+    openModal(`<div class="modal-head">${esc(title)}</div><div class="modal-body">
+      <div>${esc(body)}</div></div>
+      <div class="modal-foot"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn primary" id="cfmGo">${esc(confirmText)}</button></div>`, { onCancel });
+    $("#cfmGo").onclick = async (e) => {
+      e.target.disabled = true;
+      closeModal({ confirmed: true });
+      await onConfirm();
+    };
+  }
+
+  // ---------------------------------------------------------------- 异步运行任务（FR-1）
+  function renderJobDock() {
+    const dock = $("#jobDock");
+    if (!dock) return;
+    const active = S.jobs.filter(isJobActive);
+    if (!active.length) {
+      dock.innerHTML = "";
+      dock.hidden = true;
+      return;
+    }
+    dock.hidden = false;
+    const job = active.find((j) => j.status === "running") || active[0];
+    const extra = active.length - 1;
+    const pct = job.total ? Math.min(100, Math.round(100 * (job.done || 0) / job.total)) : 0;
+    const title = job.name ? `${job.name} · ${short(job.suite)}` : (job.suite_label || short(job.suite));
+    const elapsed = fmtElapsed(job.started_at);
+    dock.innerHTML = `<div class="job-pill">
+      <div class="job-pill-head">
+        <span class="spin" aria-hidden="true"></span>
+        <span class="title" title="${esc(title)}">${esc(title)}</span>
+        <span class="num">${job.done || 0} / ${job.total || "?"}</span>
+        <button type="button" class="btn ghost sm" data-dock-toggle aria-label="${S.jobDockCollapsed ? "展开进度" : "折叠进度"}" title="${S.jobDockCollapsed ? "展开" : "折叠"}">${S.jobDockCollapsed ? "▴" : "▾"}</button>
+      </div>
+      ${S.jobDockCollapsed ? "" : `
+      <div class="job-bar"><i style="width:${pct}%"></i></div>
+      <div class="job-pill-meta">
+        <span class="mono">${job.status === "queued" ? "排队中…" : esc(job.current_case || "准备中…")}</span>
+        <span class="num nowrap">${elapsed}${extra ? ` · 另有 ${extra} 个排队` : ""}</span>
+      </div>
+      <div class="job-pill-acts">
+        <a class="btn ghost sm" href="#/runs">查看</a>
+        ${isAdmin() ? `<button type="button" class="btn ghost sm" data-cancel-job="${esc(job.job_id)}" ${S.cancelling.has(job.job_id) ? "disabled" : ""}>取消</button>` : ""}
+      </div>`}
+    </div>`;
+  }
+
+  function renderRunsActive() {
+    const box = $("#runsActive");
+    if (!box) return;
+    const active = S.jobs.filter(isJobActive);
+    if (!active.length) {
+      box.innerHTML = "";
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = `<h2><span class="spin" aria-hidden="true"></span>进行中 <span class="badge">${active.length}</span></h2>
+      ${active.map((j) => {
+        const pct = j.total ? Math.min(100, Math.round(100 * (j.done || 0) / j.total)) : 0;
+        const elapsed = fmtElapsed(j.started_at);
+        return `<div class="job-card">
+          <div class="job-card-head">
+            <span class="badge ${j.status === "running" ? "warn" : ""}">${j.status === "running" ? "运行中" : "排队中"}</span>
+            <span class="title">${esc(j.suite_label || short(j.suite))}${j.name ? ` · ${esc(j.name)}` : ""}</span>
+            <span class="num muted">${j.done || 0} / ${j.total || "?"}</span>
+            <div class="actions">${isAdmin() ? `<button type="button" class="btn sm" data-cancel-job="${esc(j.job_id)}" ${S.cancelling.has(j.job_id) ? "disabled" : ""}>取消</button>` : ""}</div>
+          </div>
+          <div class="job-bar"><i style="width:${pct}%"></i></div>
+          <div class="job-card-meta">
+            <span class="num"><span class="up">${j.pass || 0} 通过</span> / <span class="down">${j.fail || 0} 失败</span></span>
+            <span class="sep">·</span>
+            <span class="mono">${j.status === "queued" ? "等待执行…" : esc(j.current_case || "准备中…")}</span>
+            ${elapsed ? `<span class="sep">·</span><span class="num">已耗时 ${elapsed}</span>` : ""}
+          </div>
+        </div>`;
+      }).join("")}`;
+  }
+
+  async function cancelJob(jobId, btn) {
+    if (btn) btn.disabled = true;
+    // 轮询每 1.2 秒会重绘任务卡片，记下来才能让「取消」在任务真正停下前一直是禁用态
+    S.cancelling.add(jobId);
+    try {
+      await post(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+      toast("已请求取消运行…");
+      pollJobs();
+    } catch (e) {
+      S.cancelling.delete(jobId);
+      toast(e.message || "取消失败");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function pollJobs() {
+    clearTimeout(S.jobPollTimer);
+    S.jobPollTimer = null;
+    if (!S.user) return;
+    let jobs;
+    try {
+      const r = await fetch("/api/jobs");
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 401) { handleUnauthorized(); return; }
+      if (!r.ok) return;
+      jobs = d.jobs || [];
+    } catch {
+      return;
+    }
+    const newlyFinished = [];
+    for (const j of jobs) {
+      const prev = S.jobStates[j.job_id];
+      if ((prev === "queued" || prev === "running") && !isJobActive(j)) {
+        newlyFinished.push(j);
+      }
+      S.jobStates[j.job_id] = j.status;
+    }
+    S.jobs = jobs;
+    for (const id of S.cancelling) if (!jobs.some((j) => j.job_id === id && isJobActive(j))) S.cancelling.delete(id);
+    syncRunsBadge();
+    renderJobDock();
+    renderRunsActive();
+
+    if (newlyFinished.length) {
+      cache.clear();
+      try { await reloadRuns(); } catch { /* ignore */ }
+      api("/api/queues").then((d) => syncAnnotateBadge(d.queues)).catch(() => {});
+      for (const j of newlyFinished) {
+        const label = j.name ? `${j.name} · ${short(j.suite)}` : (j.suite_label || short(j.suite));
+        if (j.status === "completed" && j.run_id) {
+          const runHref = j.fail > 0 ? `#/runs/${encodeURIComponent(j.run_id)}?verdict=fail` : `#/runs/${encodeURIComponent(j.run_id)}`;
+          const runCta = j.fail > 0 ? `查看 ${j.fail} 条失败 →` : "查看通过报告 →";
+          toastAction(`<span>运行完成：${esc(label)}（${j.pass} 通过 / ${j.fail} 失败）</span><a href="${runHref}">${runCta}</a><button type="button" class="toast-close" data-toast-close aria-label="关闭通知">✕</button>`, 8000);
+        } else if (j.status === "failed") {
+          toast(`运行失败：${label}${j.error ? ` · ${j.error}` : ""}`);
+        } else if (j.status === "cancelled") {
+          toast(`已取消运行：${label}`);
+        }
+      }
+      const { parts } = parseHash();
+      // 任务结束后让「概览」和「运行列表」立刻反映新结果；抽屉、标注表单这类页面不打扰
+      if (parts[0] === "runs" && !parts[1]) {
+        const checkedIds = new Set($$(".pick:checked", $("#view")).map((x) => x.value));
+        await rerender();
+        if (checkedIds.size) {
+          let lastCb = null;
+          $$(".pick", $("#view")).forEach((cb) => {
+            if (checkedIds.has(cb.value)) { cb.checked = true; lastCb = cb; }
+          });
+          if (lastCb) lastCb.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      } else if (!parts.length || parts[0] === "overview") {
+        await rerender();
+      }
+    }
+
+    if (S.jobs.some(isJobActive)) {
+      S.jobPollTimer = setTimeout(() => pollJobs(), 1200);
+    }
+  }
 
   function newRunModal() {
-    openModal(`<div class="modal-head">发起运行</div><div class="modal-body">
-      <label>用例集<select class="select" id="nrSuite">${S.catalog.suites.map((s) => `<option value="${s.id}">${esc(s.short)} · ${s.cases} 条${s.injected ? "（测裁判）" : ""}</option>`).join("")}</select></label>
-      <label>名称<input class="search" id="nrName" placeholder="可选（如 v3），命名后计入正式结论" maxlength="32"></label>
-      <label class="check"><input type="checkbox" id="nrLlm" ${S.catalog.judge_configured ? "checked" : "disabled"}> LLM 忠实度裁判${S.catalog.judge_configured ? "（优先缓存，未命中时联网调用）" : "（未配置 .env.judge）"}</label>
-      <div class="hint">仅回放录制，不调用被测模型；大用例集耗时约数十秒。</div></div>
-      <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="nrGo">运行</button></div>`);
+    const isLive = S.catalog.mode === "live";
+    const canRecord = (sid) => S.suiteMeta[sid]?.can_record ?? ["onegzus", "library", "multiturn", "dsh"].includes(sid);
+    const curTarget = S.target || validTargets()[0];
+    const targetName = S.catalog.targets[curTarget] || curTarget || "";
+    const defSuite = primarySuiteOf(curTarget);
+    const defCases = S.suiteMeta[defSuite]?.cases || 0;
+    let preset = "quick";
+    openModal(`<div class="modal-head">发起体检${targetName ? `（当前对象：${esc(targetName)}）` : ""}</div><div class="modal-body">
+      <div class="preset-grid" role="radiogroup" aria-label="体检方案">
+        <button type="button" class="preset-card on" data-preset="quick" aria-pressed="true">
+          <div class="preset-title">快速离线体检 <span class="badge pass">推荐</span></div>
+          <div class="preset-desc">回放本地 ${defCases} 条录制，约 3 秒完成，零网络与费用开销</div>
+        </button>
+        <button type="button" class="preset-card" data-preset="deep" aria-pressed="false">
+          <div class="preset-title">深度在线复测 ${isLive ? '<span class="badge warn">在线 API</span>' : '<span class="badge">需在线模式</span>'}</div>
+          <div class="preset-desc">${isLive ? "启用 LLM 裁判与实时在线录制（若支持），适合改动后真实验证" : "当前为离线回放模式；可在左下角「运行模式与 API 设置」切至在线 API"}</div>
+        </button>
+      </div>
+      <div class="hint" id="nrHint"></div>
+      <details class="adv-details">
+        <summary>高级选项（切换用例集 / 命名 / 参数）</summary>
+        <div style="display:grid;gap:10px;margin-top:10px">
+          <label>用例集<select class="select" id="nrSuite">${S.catalog.suites.map((s) => `<option value="${s.id}" ${s.id === defSuite ? "selected" : ""}>${esc(s.short)} · ${s.cases} 条${s.injected ? "（测裁判）" : ""}</option>`).join("")}</select></label>
+          <label>名称<input class="search" id="nrName" placeholder="可选（如 v3），命名后计入正式结论" maxlength="32"></label>
+          <label class="check"><input type="checkbox" id="nrLlm" ${S.catalog.judge_configured ? "checked" : "disabled"}> LLM 忠实度裁判${S.catalog.judge_configured ? (isLive ? "（优先缓存，未命中时调用在线 API）" : "（离线优先命中本地缓存）") : "（未配置 API，可在设置中接入）"}</label>
+          ${isLive ? `<label class="check" id="nrRecWrap"><input type="checkbox" id="nrRecord"> 实时调用被测智能体 API 重新录制</label>` : ""}
+        </div>
+      </details>
+      </div>
+      <div class="modal-foot"><button class="btn ghost" id="nrSet" style="margin-right:auto">运行模式与 API 设置</button><button class="btn" data-close>取消</button><button class="btn primary" id="nrGo">开始体检</button></div>`);
+    const syncHint = () => {
+      const sid = $("#nrSuite").value;
+      const meta = S.suiteMeta[sid];
+      const n = meta?.cases || 0;
+      const llmOn = $("#nrLlm").checked;
+      let recOn = false;
+      if (isLive) {
+        const ok = canRecord(sid);
+        $("#nrRecord").disabled = !ok;
+        if (!ok) $("#nrRecord").checked = false;
+        $("#nrRecWrap").style.opacity = ok ? "" : ".5";
+        recOn = Boolean($("#nrRecord").checked);
+      }
+      const hint = $("#nrHint");
+      if (!hint) return;
+      if (preset === "deep" && !isLive) {
+        hint.innerHTML = `共 ${n} 条用例；当前为离线回放模式，无法联网录制。<a href="#" id="nrOpenSet" style="color:var(--accent);text-decoration:underline;margin-left:4px">前往开启在线 API →</a>`;
+        $("#nrOpenSet")?.addEventListener("click", (ev) => { ev.preventDefault(); settingsModal(); });
+        return;
+      }
+      if (!isLive) {
+        hint.textContent = `共 ${n} 条用例；当前为离线回放模式，仅回放本地录制，不调用被测模型。`;
+      } else if (recOn && llmOn) {
+        hint.textContent = `共 ${n} 条用例；在线模式将实时调用被测智能体 API 重新录制，且未命中缓存时调用 LLM 裁判 API（产生外部调用成本）。`;
+      } else if (recOn) {
+        hint.textContent = `共 ${n} 条用例；在线模式将实时调用被测智能体 API 重新录制（产生外部调用成本）。`;
+      } else if (llmOn) {
+        hint.textContent = `共 ${n} 条用例；在线模式复用本地录制，LLM 裁判未命中缓存时将调用外部 API。`;
+      } else {
+        hint.textContent = `共 ${n} 条用例；当前仅复用本地录制与规则裁判，不调用外部 API。`;
+      }
+    };
+    const applyPreset = (p) => {
+      preset = p;
+      $$("[data-preset]", $("#modal")).forEach((b) => {
+        const on = b.dataset.preset === p;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-pressed", String(on));
+      });
+      if (p === "quick") {
+        $("#nrSuite").value = defSuite;
+        if (S.catalog.judge_configured) $("#nrLlm").checked = true;
+        if (isLive && $("#nrRecord")) $("#nrRecord").checked = false;
+      } else if (p === "deep") {
+        if (S.catalog.judge_configured) $("#nrLlm").checked = true;
+        if (isLive && $("#nrRecord") && canRecord($("#nrSuite").value)) $("#nrRecord").checked = true;
+      }
+      syncHint();
+    };
+    $$("[data-preset]", $("#modal")).forEach((b) => (b.onclick = () => applyPreset(b.dataset.preset)));
+    $("#nrSuite").onchange = syncHint;
+    $("#nrLlm").onchange = syncHint;
+    if (isLive) $("#nrRecord").onchange = syncHint;
+    syncHint();
+    $("#nrSet").onclick = () => settingsModal();
     $("#nrGo").onclick = async (e) => {
       e.target.disabled = true;
-      e.target.textContent = "运行中…";
+      e.target.textContent = "提交中…";
       try {
-        const res = await post("/api/run", { suite: $("#nrSuite").value, name: $("#nrName").value, llm_judge: $("#nrLlm").checked });
-        await reloadRuns();
-        closeModal();
-        location.hash = `#/runs/${res.run_id}`;
-        toast("运行完成");
-      } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "运行"; }
+        const res = await post("/api/run", {
+          suite: $("#nrSuite").value,
+          name: $("#nrName").value,
+          llm_judge: $("#nrLlm").checked,
+          record: isLive && Boolean($("#nrRecord")?.checked),
+        });
+        closeModal({ confirmed: true });
+        if (res.job_id) {
+          S.jobStates[res.job_id] = res.status || "queued";
+          S.jobs = [res, ...S.jobs.filter((j) => j.job_id !== res.job_id)];
+          syncRunsBadge();
+          renderJobDock();
+          renderRunsActive();
+          toast(`已开始后台运行（${res.suite_label || short(res.suite)} · ${res.total || S.suiteMeta[res.suite]?.cases || 0} 条）`);
+          pollJobs();
+        } else {
+          await reloadRuns();
+          toast("运行完成");
+        }
+      } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "开始体检"; }
+    };
+  }
+
+  function syncModeUI(mode) {
+    const live = mode === "live";
+    if (S.catalog) S.catalog.mode = live ? "live" : "offline";
+    const btn = $("#modeBtn"), txt = $("#modeText");
+    const suffix = isAdmin() ? "（点击进入设置）" : "";
+    const title = live ? `当前模式：在线 API${suffix}` : `当前模式：离线回放${suffix}`;
+    if (btn && txt) {
+      btn.classList.toggle("live", live);
+      btn.classList.toggle("readonly", !isAdmin());
+      txt.textContent = live ? "在线 API" : "离线回放";
+      btn.title = title;
+    }
+    const mob = $("#mobileMode");
+    if (mob) {
+      mob.classList.toggle("live", live);
+      mob.innerHTML = `<span class="mode-indicator"></span><span>${live ? "在线 API" : "离线回放"}</span>`;
+      mob.title = title;
+    }
+  }
+
+  function applyNavCollapsed(collapsed) {
+    const sh = $("#shell"), tg = $("#navToggle");
+    if (!sh) return;
+    sh.classList.toggle("collapsed", collapsed);
+    if (tg) {
+      tg.title = collapsed ? "展开边栏" : "折叠边栏";
+      tg.setAttribute("aria-label", tg.title);
+      tg.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    }
+    safeSet("al.navCollapsed", collapsed ? "1" : "0");
+    tourLayout();
+  }
+
+  const ADAPTER_TYPE_META = {
+    http: { label: "HTTP", cls: "type-http" },
+    otel: { label: "OTel", cls: "type-otel" },
+    builtin: { label: "内置", cls: "type-builtin" },
+  };
+  const ALL_CAPS = ["plan", "tool_call", "observation", "retrieve", "generate", "guardrail", "memory"];
+
+  async function settingsModal(initialTab = "general") {
+    let cfg;
+    let agentsData = { agents: [] };
+    try {
+      [cfg, agentsData] = await Promise.all([api("/api/settings"), api("/api/agents")]);
+    } catch (e) {
+      return toast(`读取设置失败：${e.message}`);
+    }
+    let mainTab = initialTab === "agents" ? "agents" : "general";
+    let mode = cfg.mode === "live" ? "live" : "offline";
+    let apiTab = "judge";
+    let agents = agentsData.agents || [];
+    const draft = {
+      judge: { base_url: cfg.judge.base_url || "", model: cfg.judge.model || "", api_key: "" },
+      agent: { base_url: cfg.agent.base_url || "", model: cfg.agent.model || "", api_key: "" },
+    };
+
+    const reloadAgents = async () => {
+      cache.delete("/api/agents");
+      const res = await api("/api/agents");
+      agents = res.agents || [];
+    };
+
+    function render() {
+      const modalEl = $("#modal");
+      const headTabs = `<div class="seg" id="setMainTab">
+        <button type="button" data-maintab="general" class="${mainTab === "general" ? "on" : ""}">运行与 API</button>
+        <button type="button" data-maintab="agents" class="${mainTab === "agents" ? "on" : ""}">被测智能体<span class="n">${agents.length}</span></button>
+      </div>`;
+
+      if (mainTab === "agents") {
+        const cards = agents.map((a) => {
+          const tm = ADAPTER_TYPE_META[a.adapter_type] || { label: a.adapter_type, cls: "type-builtin" };
+          const caps = (a.capabilities || []).map((c) => `<span class="chip">${esc(KIND_SHORT[c] || c)}</span>`).join("");
+          const scoreStr = a.latest_score != null ? `最新分 <b>${a.latest_score}</b>` : "暂无运行";
+          return `<div class="agent-card ${a.enabled ? "" : "disabled"}" data-agent-card="${esc(a.id)}">
+            <div class="agent-card-top">
+              <div>
+                <div class="agent-title">
+                  <b>${esc(a.name)}</b>
+                  <span class="mono subtle">${esc(a.id)}</span>
+                  <span class="badge ${tm.cls}">${esc(tm.label)}</span>
+                  <span class="badge ${a.enabled ? "pass" : ""}">${a.enabled ? "已启用" : "已停用"}</span>
+                  ${a.protected ? `<span class="badge warn">受保护</span>` : ""}
+                  ${a.adapter_type === "http" ? `<span class="badge ${a.has_secret ? "pass" : "warn"}">${a.has_secret ? "已配密钥" : "无密钥"}</span>` : ""}
+                </div>
+                ${a.description ? `<div class="hint" style="margin-top:3px">${esc(a.description)}</div>` : ""}
+              </div>
+              <div class="agent-acts">
+                <button type="button" class="btn sm" data-ag-toggle="${esc(a.id)}">${a.enabled ? "停用" : "启用"}</button>
+                <button type="button" class="btn sm" data-ag-test="${esc(a.id)}">测试</button>
+                <button type="button" class="btn sm" data-ag-edit="${esc(a.id)}">编辑</button>
+                <button type="button" class="btn sm danger" data-ag-del="${esc(a.id)}" ${a.protected ? `disabled title="受保护的内置智能体禁止删除"` : ""}>删除</button>
+              </div>
+            </div>
+            <div class="agent-meta">
+              <span>用例 <b>${a.cases_count ?? 0}</b> 条</span>
+              <span>·</span>
+              <span>${scoreStr}</span>
+              <span>·</span>
+              <span>目录 <code>${esc(a.cases_dir)}</code></span>
+              <span>·</span>
+              <span>裁判 <code>${esc(a.judge_profile || "general")}</code></span>
+            </div>
+            <div class="agent-caps">${caps || `<span class="subtle">无能力标签</span>`}</div>
+            <div class="set-test-msg" data-ag-msg="${esc(a.id)}"></div>
+          </div>`;
+        }).join("") || `<div class="empty">暂无已注册智能体</div>`;
+
+        openModal(`
+          <div class="modal-head"><span>设置</span>${headTabs}</div>
+          <div class="modal-body">
+            <div class="set-section">
+              <div class="set-head">
+                <div>
+                  <strong>被测智能体管理</strong>
+                  <div class="hint">配置存于 <code>agents/&lt;id&gt;.yaml</code>，增删改即时热加载生效，无需重启服务。</div>
+                </div>
+                <button type="button" class="btn primary sm" id="agAddBtn">+ 新增智能体</button>
+              </div>
+              <div class="agent-list">${cards}</div>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <span class="hint" style="margin-right:auto">API 密钥隔离存于 .local/agent_secrets.json，绝不回传明文</span>
+            <button type="button" class="btn" data-close>关闭</button>
+          </div>`, { xl: true });
+
+        $$("#setMainTab button", modalEl).forEach((b) => {
+          b.onclick = () => { mainTab = b.dataset.maintab; render(); };
+        });
+        $("#agAddBtn").onclick = () => agentFormModal(null, () => settingsModal("agents"));
+        const byId = Object.fromEntries(agents.map((a) => [a.id, a]));
+        $$("[data-ag-toggle]", modalEl).forEach((b) => {
+          b.onclick = async () => {
+            const ag = byId[b.dataset.agToggle];
+            if (!ag) return;
+            b.disabled = true;
+            try {
+              await patch(`/api/agents/${encodeURIComponent(ag.id)}`, { enabled: !ag.enabled });
+              await Promise.all([reloadAgents(), refreshCatalogAndUI()]);
+              toast(`已${ag.enabled ? "停用" : "启用"} ${ag.name}`);
+              render();
+            } catch (err) {
+              toast(err.message || "切换失败");
+              b.disabled = false;
+            }
+          };
+        });
+        $$("[data-ag-test]", modalEl).forEach((b) => {
+          b.onclick = async () => {
+            const id = b.dataset.agTest;
+            const msg = $(`[data-ag-msg="${CSS.escape(id)}"]`, modalEl);
+            b.disabled = true;
+            b.textContent = "测试中…";
+            if (msg) { msg.className = "set-test-msg muted"; msg.textContent = "正在检查连通性与用例目录…"; }
+            try {
+              const res = await post("/api/agents/test", { agent_id: id });
+              if (msg) {
+                msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
+                const lat = res.latency_ms != null ? `（${Math.round(res.latency_ms)}ms）` : "";
+                msg.textContent = `${res.ok ? "✓" : "✕"} ${res.detail || (res.ok ? "检测通过" : "检测未通过")}${lat}`;
+              }
+            } catch (err) {
+              if (msg) { msg.className = "set-test-msg bad"; msg.textContent = `✕ ${err.message}`; }
+            } finally {
+              b.disabled = false;
+              b.textContent = "测试";
+            }
+          };
+        });
+        $$("[data-ag-edit]", modalEl).forEach((b) => {
+          b.onclick = () => {
+            const ag = byId[b.dataset.agEdit];
+            if (ag) agentFormModal(ag, () => settingsModal("agents"));
+          };
+        });
+        $$("[data-ag-del]", modalEl).forEach((b) => {
+          b.onclick = () => {
+            const ag = byId[b.dataset.agDel];
+            if (ag && !ag.protected) agentDeleteModal(ag, () => settingsModal("agents"));
+          };
+        });
+        return;
+      }
+
+      const cur = cfg[apiTab];
+      const d = draft[apiTab];
+      const isJudge = apiTab === "judge";
+      openModal(`
+        <div class="modal-head"><span>设置</span>${headTabs}</div>
+        <div class="modal-body">
+          <div class="set-section">
+            <div class="set-head">
+              <strong>运行模式</strong>
+              <div class="seg" id="setModeSeg">
+                <button type="button" data-mode="offline" class="${mode === "offline" ? "on" : ""}">离线回放</button>
+                <button type="button" data-mode="live" class="${mode === "live" ? "on" : ""}">在线 API</button>
+              </div>
+            </div>
+            <div class="hint">${mode === "offline"
+              ? "离线回放模式：仅使用本地录制与裁判缓存，不会向外部模型发起网络请求，适合离线演示与复现。"
+              : "在线 API 模式：发起运行时允许调用下方配置的 OpenAI 兼容接口（LLM 裁判未命中缓存时联网，或实时录制被测智能体）。"}</div>
+          </div>
+          <div class="set-section">
+            <div class="set-head">
+              <strong>接入 API</strong>
+              <div class="seg" id="setApiSeg">
+                <button type="button" data-apitab="judge" class="${isJudge ? "on" : ""}">LLM 裁判</button>
+                <button type="button" data-apitab="agent" class="${!isJudge ? "on" : ""}">被测智能体</button>
+              </div>
+            </div>
+            <div class="set-head">
+              <span class="hint">${isJudge ? "写入 .env.judge（AGENTLENS_JUDGE_*），用于 LLM 忠实度裁判与改写生成" : "写入 .env.agent（AGENT_LLM_*），用于在线录制被测智能体"}</span>
+              <span class="badge ${cur.configured ? "pass" : "warn"}">${cur.configured ? "已配置" : "未配置"}</span>
+            </div>
+            <label>Base URL<input class="search" id="setBaseUrl" value="${esc(d.base_url)}" placeholder="https://api.openai.com/v1"></label>
+            <label>模型名称<input class="search" id="setModel" value="${esc(d.model)}" placeholder="${isJudge ? "如 deepseek-chat / gpt-4o-mini" : "如 deepseek-chat"}"></label>
+            <label>API Key
+              <div class="set-row">
+                <input class="search" id="setKey" type="password" autocomplete="off" value="${esc(d.api_key)}" placeholder="${cur.has_key ? `已保存（${esc(cur.key_hint)}），留空保持不变` : "输入 API Key（仅保存在本地 .env 文件，不回传明文）"}">
+                <button type="button" class="btn" id="setTestBtn">测试连接</button>
+              </div>
+            </label>
+            <div class="set-test-msg" id="setTestMsg"></div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <span class="hint" style="margin-right:auto">密钥仅存于本机 .env 文件（已被 .gitignore 忽略）</span>
+          <button type="button" class="btn" data-close>取消</button>
+          <button type="button" class="btn primary" id="setSaveBtn">保存设置</button>
+        </div>`, { xl: true });
+
+      const captureDraft = () => {
+        draft[apiTab].base_url = $("#setBaseUrl").value;
+        draft[apiTab].model = $("#setModel").value;
+        draft[apiTab].api_key = $("#setKey").value;
+      };
+
+      $$("#setMainTab button", modalEl).forEach((b) => {
+        b.onclick = () => { captureDraft(); mainTab = b.dataset.maintab; render(); };
+      });
+      $$("#setModeSeg button", modalEl).forEach((b) => {
+        b.onclick = () => { captureDraft(); mode = b.dataset.mode; render(); };
+      });
+      $$("#setApiSeg button", modalEl).forEach((b) => {
+        b.onclick = () => { captureDraft(); apiTab = b.dataset.apitab; render(); };
+      });
+      $("#setTestBtn").onclick = async (e) => {
+        captureDraft();
+        const btn = e.target, msg = $("#setTestMsg");
+        btn.disabled = true;
+        btn.textContent = "测试中…";
+        msg.className = "set-test-msg muted";
+        msg.textContent = "正在连接接口…";
+        try {
+          const res = await post("/api/settings/test", {
+            target: apiTab,
+            base_url: draft[apiTab].base_url,
+            api_key: draft[apiTab].api_key,
+          });
+          msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
+          msg.textContent = res.message;
+        } catch (err) {
+          msg.className = "set-test-msg bad";
+          msg.textContent = err.message;
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "测试连接";
+        }
+      };
+      $("#setSaveBtn").onclick = async (e) => {
+        captureDraft();
+        const btn = e.target;
+        btn.disabled = true;
+        btn.textContent = "保存中…";
+        try {
+          const updated = await post("/api/settings", {
+            mode,
+            judge: draft.judge,
+            agent: draft.agent,
+          });
+          S.catalog = await api("/api/catalog");
+          syncModeUI(updated.mode);
+          closeModal();
+          toast(updated.mode === "live" ? "已保存设置 · 在线 API 模式" : "已保存设置 · 离线回放模式");
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+          btn.textContent = "保存设置";
+        }
+      };
+    }
+
+    render();
+  }
+
+  function agentFormModal(existing, onBack) {
+    const isEdit = Boolean(existing);
+    const state = {
+      id: existing?.id || "",
+      name: existing?.name || "",
+      short: existing?.short || "",
+      description: existing?.description || "",
+      adapter_type: existing?.adapter_type || "http",
+      builtin_adapter: existing?.builtin_adapter || "onegzus",
+      cases_dir: existing?.cases_dir || "",
+      recordings_dir: existing?.recordings_dir || "",
+      judge_profile: existing?.judge_profile || "general",
+      capabilities: new Set(existing?.capabilities || (isEdit ? [] : ["generate"])),
+      http: {
+        base_url: existing?.http?.base_url || "https://api.openai.com/v1",
+        model: existing?.http?.model || "",
+        system_prompt: existing?.http?.system_prompt || "",
+        timeout_s: existing?.http?.timeout_s ?? 60,
+        temperature: existing?.http?.temperature ?? 0,
+        secret_ref: existing?.http?.secret_ref || "",
+      },
+      api_key: "",
+      otel: {
+        suite: existing?.otel?.suite || "",
+        plan_tool: existing?.otel?.plan_tool || "",
+      },
+      init_scaffold: !isEdit,
+      casesTouched: isEdit,
+      recsTouched: isEdit,
+    };
+
+    const syncAutoPaths = () => {
+      if (isEdit) return;
+      const slug = state.id.trim();
+      if (!slug) return;
+      if (!state.casesTouched) state.cases_dir = `cases/${slug}`;
+      if (!state.recsTouched) {
+        state.recordings_dir = state.adapter_type === "otel" ? `recordings/otel/${slug}` : `recordings/${slug}`;
+      }
+    };
+
+    const capture = () => {
+      const m = $("#modal");
+      if (!$("#afName", m)) return;
+      if (!isEdit) state.id = $("#afId", m).value.trim();
+      state.name = $("#afName", m).value;
+      state.short = $("#afShort", m).value;
+      state.description = $("#afDesc", m).value;
+      state.cases_dir = $("#afCases", m).value;
+      state.judge_profile = $("#afProfile", m).value;
+      if ($("#afRecs", m)) state.recordings_dir = $("#afRecs", m).value;
+      if ($("#afType", m)) state.adapter_type = $("#afType", m).value;
+      if ($("#afBuiltin", m)) state.builtin_adapter = $("#afBuiltin", m).value;
+      if ($("#afBaseUrl", m)) {
+        state.http.base_url = $("#afBaseUrl", m).value;
+        state.http.model = $("#afModel", m).value;
+        state.http.secret_ref = $("#afSecretRef", m).value;
+        state.http.system_prompt = $("#afSysPrompt", m).value;
+        state.http.timeout_s = Number($("#afTimeout", m).value) || 60;
+        state.http.temperature = Number($("#afTemp", m).value) || 0;
+        state.api_key = $("#afApiKey", m).value;
+      }
+      if ($("#afOtelSuite", m)) {
+        state.otel.suite = $("#afOtelSuite", m).value;
+        state.otel.plan_tool = $("#afPlanTool", m).value;
+      }
+      if ($("#afInitScaffold", m)) state.init_scaffold = $("#afInitScaffold", m).checked;
+      state.capabilities = new Set($$(".af-cap:checked", m).map((el) => el.value));
+    };
+
+    function render() {
+      const isHttp = state.adapter_type === "http";
+      const isOtel = state.adapter_type === "otel";
+      const isBuiltin = state.adapter_type === "builtin";
+      const capsHtml = ALL_CAPS.map((c) => `
+        <label class="check"><input type="checkbox" class="af-cap" value="${c}" ${state.capabilities.has(c) ? "checked" : ""}> ${esc(KIND_SHORT[c] || c)} <span class="mono subtle">${c}</span></label>
+      `).join("");
+
+      openModal(`
+        <div class="modal-head">
+          <span>${isEdit ? `编辑智能体 · ${esc(existing.name)}` : "新增被测智能体"}</span>
+          <span class="badge ${(ADAPTER_TYPE_META[state.adapter_type] || {}).cls || ""}">${esc((ADAPTER_TYPE_META[state.adapter_type] || {}).label || state.adapter_type)}</span>
+        </div>
+        <div class="modal-body">
+          <div class="form-grid2">
+            <label>智能体 ID（唯一标识）<input class="search" id="afId" value="${esc(state.id)}" ${isEdit ? "disabled" : ""} placeholder="如 customer_bot（小写字母/数字/-/_）" maxlength="32"></label>
+            <label>显示名称<input class="search" id="afName" value="${esc(state.name)}" placeholder="如 客服智能体"></label>
+          </div>
+          <div class="form-grid2">
+            <label>简称（可选）<input class="search" id="afShort" value="${esc(state.short)}" placeholder="如 客服（用于顶部切换器）"></label>
+            <label>接入类型
+              <select class="select" id="afType" ${isEdit && existing.protected ? "disabled" : ""}>
+                <option value="http" ${isHttp ? "selected" : ""}>HTTP / OpenAI 兼容接口</option>
+                <option value="otel" ${isOtel ? "selected" : ""}>OTel 离线回放</option>
+                <option value="builtin" ${isBuiltin ? "selected" : ""}>内置适配器</option>
+              </select>
+            </label>
+          </div>
+          <label>简介（可选）<input class="search" id="afDesc" value="${esc(state.description)}" placeholder="简述该被测对象的业务场景"></label>
+          <div class="form-grid2">
+            <label>用例目录<input class="search" id="afCases" value="${esc(state.cases_dir)}" placeholder="cases/my_agent"></label>
+            <label>裁判 Profile
+              <select class="select" id="afProfile">
+                <option value="general" ${state.judge_profile === "general" ? "selected" : ""}>general（通用）</option>
+                <option value="campus" ${state.judge_profile === "campus" ? "selected" : ""}>campus（校园场景）</option>
+              </select>
+            </label>
+          </div>
+
+          ${isHttp ? `<div class="set-section">
+            <div class="set-head"><strong>HTTP / OpenAI 兼容配置</strong><span class="hint">支持离线录制与回放</span></div>
+            <div class="form-grid2">
+              <label>Base URL<input class="search" id="afBaseUrl" value="${esc(state.http.base_url)}" placeholder="https://api.openai.com/v1"></label>
+              <label>模型名称<input class="search" id="afModel" value="${esc(state.http.model)}" placeholder="如 gpt-4.1-mini / deepseek-chat"></label>
+            </div>
+            <label>API Key
+              <div class="set-row">
+                <input class="search" id="afApiKey" type="password" autocomplete="off" value="${esc(state.api_key)}" placeholder="${existing?.has_secret ? "已保存密钥，留空保持不变" : "输入 API Key（写入 .local/agent_secrets.json）"}">
+                <button type="button" class="btn" id="afTestBtn">测试连通性</button>
+              </div>
+            </label>
+            <div class="set-test-msg" id="afTestMsg"></div>
+            <div class="form-grid2">
+              <label>密钥引用（可选，如 env:MY_KEY）<input class="search" id="afSecretRef" value="${esc(state.http.secret_ref)}" placeholder="留空自动使用本地密钥库"></label>
+              <label>录制目录<input class="search" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="recordings/my_agent"></label>
+            </div>
+            <div class="form-grid2">
+              <label>超时（秒）<input class="search" id="afTimeout" type="number" min="1" max="600" step="1" value="${esc(state.http.timeout_s)}"></label>
+              <label>Temperature<input class="search" id="afTemp" type="number" min="0" max="2" step="0.1" value="${esc(state.http.temperature)}"></label>
+            </div>
+            <label>System Prompt（可选）<textarea id="afSysPrompt" placeholder="可选系统提示词">${esc(state.http.system_prompt)}</textarea></label>
+          </div>` : ""}
+
+          ${isOtel ? `<div class="set-section">
+            <div class="set-head"><strong>OTel 离线回放配置</strong><span class="hint">读取 OpenTelemetry / OpenInference 导出录制</span></div>
+            <label>录制目录（recordings_dir）<input class="search" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="recordings/otel/my_agent"></label>
+            <div class="form-grid2">
+              <label>OTel Suite 名称（可选）<input class="search" id="afOtelSuite" value="${esc(state.otel.suite)}" placeholder="默认同智能体 ID"></label>
+              <label>Plan 工具名（可选，plan_tool）<input class="search" id="afPlanTool" value="${esc(state.otel.plan_tool)}" placeholder="如 update_plan"></label>
+            </div>
+          </div>` : ""}
+
+          ${isBuiltin ? `<div class="set-section">
+            <div class="set-head"><strong>内置适配器配置</strong></div>
+            <div class="form-grid2">
+              <label>内置适配器
+                <select class="select" id="afBuiltin" ${isEdit && existing.protected ? "disabled" : ""}>
+                  ${["onegzus", "library", "dsh", "campus_copilot"].map((b) => `<option value="${b}" ${state.builtin_adapter === b ? "selected" : ""}>${b}</option>`).join("")}
+                </select>
+              </label>
+              <label>录制目录（可选）<input class="search" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="如 recordings/onegzus"></label>
+            </div>
+          </div>` : ""}
+
+          <div>
+            <div style="font-size:12px;color:var(--fg-muted);margin-bottom:4px">上报能力（Capabilities）</div>
+            <div class="cap-grid">${capsHtml}</div>
+          </div>
+
+          ${!isEdit ? `<label class="check"><input type="checkbox" id="afInitScaffold" ${state.init_scaffold ? "checked" : ""}> 自动初始化示例用例与 <code>tools.yaml</code></label>` : ""}
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" id="afBackBtn">返回</button>
+          <button type="button" class="btn primary" id="afSaveBtn">${isEdit ? "保存修改" : "创建智能体"}</button>
+        </div>`, { xl: true });
+
+      const modalEl = $("#modal");
+      $("#afBackBtn").onclick = () => { if (onBack) onBack(); else closeModal(); };
+      $("#afCases").oninput = () => { state.casesTouched = true; };
+      if ($("#afRecs")) $("#afRecs").oninput = () => { state.recsTouched = true; };
+      if (!isEdit) {
+        $("#afId").oninput = () => {
+          state.id = $("#afId").value.trim();
+          syncAutoPaths();
+          if (!state.casesTouched) $("#afCases").value = state.cases_dir;
+          if (!state.recsTouched && $("#afRecs")) $("#afRecs").value = state.recordings_dir;
+        };
+      }
+      $("#afType").onchange = () => {
+        capture();
+        if (!isEdit) {
+          state.capabilities = new Set(
+            state.adapter_type === "http" ? ["generate"] :
+            state.adapter_type === "otel" ? ["tool_call", "observation", "retrieve", "generate"] :
+            ALL_CAPS
+          );
+          syncAutoPaths();
+        }
+        render();
+      };
+
+      if ($("#afTestBtn")) {
+        $("#afTestBtn").onclick = async (e) => {
+          capture();
+          const btn = e.target, msg = $("#afTestMsg");
+          if (!state.http.base_url.trim() || !state.http.model.trim()) {
+            msg.className = "set-test-msg bad";
+            msg.textContent = "请先填写 Base URL 和模型名称";
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = "测试中…";
+          msg.className = "set-test-msg muted";
+          msg.textContent = "正在连接 HTTP 接口…";
+          try {
+            const payload = {
+              http: {
+                base_url: state.http.base_url.trim(),
+                model: state.http.model.trim(),
+                timeout_s: state.http.timeout_s,
+                temperature: state.http.temperature,
+                secret_ref: state.http.secret_ref.trim() || null,
+              },
+              api_key: state.api_key,
+            };
+            if (isEdit) payload.agent_id = existing.id;
+            const res = await post("/api/agents/test", payload);
+            msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
+            const lat = res.latency_ms != null ? `（${Math.round(res.latency_ms)}ms）` : "";
+            msg.textContent = `${res.ok ? "✓" : "✕"} ${res.detail || (res.ok ? "连接成功" : "连接失败")}${lat}`;
+          } catch (err) {
+            msg.className = "set-test-msg bad";
+            msg.textContent = `✕ ${err.message}`;
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "测试连通性";
+          }
+        };
+      }
+
+      $("#afSaveBtn").onclick = async (e) => {
+        capture();
+        const btn = e.target;
+        const id = isEdit ? existing.id : state.id.trim();
+        if (!id) return toast("请填写智能体 ID");
+        if (!state.name.trim()) return toast("请填写显示名称");
+        if (!state.cases_dir.trim()) return toast("请填写用例目录");
+
+        const body = {
+          name: state.name.trim(),
+          short: state.short.trim(),
+          description: state.description.trim(),
+          adapter_type: state.adapter_type,
+          cases_dir: state.cases_dir.trim(),
+          recordings_dir: state.recordings_dir.trim() || null,
+          judge_profile: state.judge_profile,
+          capabilities: [...state.capabilities],
+        };
+        if (state.adapter_type === "http") {
+          body.http = {
+            base_url: state.http.base_url.trim(),
+            model: state.http.model.trim(),
+            system_prompt: state.http.system_prompt,
+            timeout_s: state.http.timeout_s,
+            temperature: state.http.temperature,
+            secret_ref: state.http.secret_ref.trim() || null,
+          };
+          body.otel = null;
+          body.builtin_adapter = null;
+          if (state.api_key.trim()) body.api_key = state.api_key.trim();
+        } else if (state.adapter_type === "otel") {
+          body.otel = {
+            suite: state.otel.suite.trim() || id,
+            plan_tool: state.otel.plan_tool.trim() || null,
+          };
+          body.http = null;
+          body.builtin_adapter = null;
+        } else {
+          body.builtin_adapter = state.builtin_adapter;
+          body.http = null;
+          body.otel = null;
+        }
+
+        btn.disabled = true;
+        btn.textContent = "保存中…";
+        try {
+          if (isEdit) {
+            await patch(`/api/agents/${encodeURIComponent(id)}`, body);
+            toast(`已更新 ${body.name}`);
+          } else {
+            body.id = id;
+            body.init_scaffold = state.init_scaffold;
+            await post("/api/agents", body);
+            toast(`已创建智能体 ${body.name}`);
+          }
+          await refreshCatalogAndUI();
+          if (onBack) onBack();
+          else closeModal({ confirmed: true });
+        } catch (err) {
+          toast(err.message || "保存失败");
+          btn.disabled = false;
+          btn.textContent = isEdit ? "保存修改" : "创建智能体";
+        }
+      };
+    }
+
+    render();
+  }
+
+  function agentDeleteModal(agent, onBack) {
+    openModal(`
+      <div class="modal-head"><span>删除被测智能体</span><span class="mono subtle">${esc(agent.id)}</span></div>
+      <div class="modal-body">
+        <div class="del-warn">
+          确定删除 <b>${esc(agent.name)}</b>（<code>${esc(agent.id)}</code>）？<br>
+          默认仅移除注册配置 <code>agents/${esc(agent.id)}.yaml</code>，不会删除磁盘上的用例、录制与历史运行。
+        </div>
+        <div class="del-checks">
+          <div style="font-size:12px;color:var(--fg-muted);font-weight:500">可选磁盘清理（不可恢复，勾选任一项需输入 ID 二次确认）</div>
+          <label class="check"><input type="checkbox" id="delCases"> 同时删除用例目录（<code>${esc(agent.cases_dir)}</code>）</label>
+          <label class="check"><input type="checkbox" id="delRecs" ${agent.recordings_dir ? "" : "disabled"}> 同时删除录制目录（<code>${esc(agent.recordings_dir || "无")}</code>）</label>
+          <label class="check"><input type="checkbox" id="delResults"> 同时删除历史运行结果（<code>results/</code> 中属于该对象的运行）</label>
+        </div>
+        <div id="delConfirmWrap" hidden>
+          <label>请输入智能体 ID <code>${esc(agent.id)}</code> 以确认清理磁盘文件
+            <input class="search" id="delConfirmId" autocomplete="off" placeholder="${esc(agent.id)}">
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="delBackBtn">取消</button>
+        <button type="button" class="btn danger" id="delGoBtn">确认删除</button>
+      </div>`, { wide: true });
+
+    const syncConfirm = () => {
+      const wantDisk = $("#delCases").checked || $("#delRecs").checked || $("#delResults").checked;
+      $("#delConfirmWrap").hidden = !wantDisk;
+      $("#delGoBtn").disabled = wantDisk && $("#delConfirmId").value.trim() !== agent.id;
+    };
+    $("#delCases").onchange = syncConfirm;
+    $("#delRecs").onchange = syncConfirm;
+    $("#delResults").onchange = syncConfirm;
+    $("#delConfirmId").oninput = syncConfirm;
+    syncConfirm();
+
+    $("#delBackBtn").onclick = () => { if (onBack) onBack(); else closeModal(); };
+    $("#delGoBtn").onclick = async (e) => {
+      const btn = e.target;
+      const delete_cases = $("#delCases").checked;
+      const delete_recordings = $("#delRecs").checked;
+      const delete_results = $("#delResults").checked;
+      const wantDisk = delete_cases || delete_recordings || delete_results;
+      const confirm_id = wantDisk ? $("#delConfirmId").value.trim() : null;
+      if (wantDisk && confirm_id !== agent.id) {
+        return toast(`请输入 ${agent.id} 以确认删除`);
+      }
+      btn.disabled = true;
+      btn.textContent = "删除中…";
+      try {
+        const res = await del(`/api/agents/${encodeURIComponent(agent.id)}`, {
+          confirm_id,
+          delete_cases,
+          delete_recordings,
+          delete_results,
+        });
+        await refreshCatalogAndUI();
+        const extra = res.deleted_paths?.length ? `（已清理 ${res.deleted_paths.length} 处磁盘目录）` : "";
+        toast(`已删除 ${agent.name}${extra}`);
+        if (onBack) onBack();
+        else closeModal({ confirmed: true });
+      } catch (err) {
+        toast(err.message || "删除失败");
+        btn.disabled = false;
+        btn.textContent = "确认删除";
+      }
     };
   }
 
@@ -1200,16 +2700,26 @@
   }
 
   function reportModal(runId) {
-    openModal(`<div class="modal-head">导出 HTML 报告</div><div class="modal-body">
-      <div>由 traces.jsonl 离线生成，在仓库根目录执行：</div>
-      <pre class="code">.venv/bin/python -m agentlens report ${runId}</pre>
-      <div class="hint">输出至 results/${runId}/report.html；加 --baseline &lt;run_id&gt; 附门禁结论。</div></div>
-      <div class="modal-foot"><button class="btn" id="cpGo">复制命令</button><button class="btn primary" data-close>关闭</button></div>`);
-    $("#cpGo").onclick = () => navigator.clipboard?.writeText(`.venv/bin/python -m agentlens report ${runId}`).then(() => toast("已复制"), () => toast("复制失败，请手动复制"));
+    const url = `/api/runs/${encodeURIComponent(runId)}/report`;
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `agentlens-${runId}-report.html`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toastAction(`<span>正在下载 HTML 报告…</span><button type="button" id="repCliBtn">命令行复现</button><button type="button" class="toast-close" data-toast-close aria-label="关闭通知">✕</button>`, 5000);
+    $("#repCliBtn")?.addEventListener("click", () => {
+      openModal(`<div class="modal-head">导出 HTML 报告</div><div class="modal-body">
+        <div>已提供直接下载，也可在仓库根目录用命令行离线生成：</div>
+        <pre class="code">.venv/bin/python -m agentlens report ${esc(runId)}</pre>
+        <div class="hint">输出至 results/${esc(runId)}/report.html；加 --baseline &lt;run_id&gt; 附门禁结论。</div></div>
+        <div class="modal-foot"><a class="btn" href="${url}" download="agentlens-${esc(runId)}-report.html">重新下载</a><button class="btn" id="cpGo">复制命令</button><button class="btn primary" data-close>关闭</button></div>`);
+      $("#cpGo").onclick = () => navigator.clipboard?.writeText(`.venv/bin/python -m agentlens report ${runId}`).then(() => toast("已复制"), () => toast("复制失败，请手动复制"));
+    });
   }
 
   function cmdk() {
-    const pages = [["概览", "overview"], ["运行", "runs"], ["追踪", "traces"], ["标注", "annotate"], ["裁判", "evaluators"]];
+    const pages = [["体检概览", "overview"], ["评测记录", "runs"], ["追踪检索", "traces"], ["缺陷定位", "defects"], ["人工复核", "annotate"], ["裁判校准", "evaluators"], ...(isAdmin() ? [["成员", "users"]] : [])];
     const items = [
       ...pages.map(([label, p]) => ({ t: "页面", label, href: `#/${p}` })),
       ...S.runs.filter(runName).map((r) => ({ t: "运行", label: `${runName(r)} · ${short(r.suite)}`, sub: r.run_id, href: `#/runs/${r.run_id}` })),
@@ -1239,25 +2749,27 @@
     draw();
   }
 
+  // 术语表：侧栏不再单设按钮，折叠在引导气泡里（见 tourGo）；? 键仍可整表打开
+  const GLOSSARY = [
+    ["运行", "一次批量评测（python -m agentlens run）。命名运行为正式结论，其余为临时运行。"],
+    ["追踪", "单次执行链路，由规划、工具调用、观测、记忆、护栏、生成等 span 组成。"],
+    ["评分", "单条追踪的判定结果，分规则、LLM、归因、人工四类。"],
+    ["归因层", "失败所在层：L0 环境 / L1 规划 / L2 工具选型 / L3 参数 / L4 结果解读 / L5 检索 / L6 护栏。"],
+    ["不一致 ≠", "规则与 LLM 结论相反，优先人工复核。"],
+    ["证据", "判定指向的 span，链路中以琥珀色标出。"],
+    ["改写", "id 含 __gen_ 的同义改写用例，期望不变。"],
+    ["测裁判", "故障注入与归因校准集，用于测检出率与归因准确率。"],
+    ["盲评", "标注时隐藏机器结论，仅盲评结果计入 κ。"],
+    ["κ", "人机一致性指标（扣除随机一致），≥ 0.6 可信。"],
+  ];
+
   function glossary() {
-    const G = [
-      ["运行", "一次批量评测（python -m agentlens run）。命名运行为正式结论，其余为临时运行。"],
-      ["追踪", "单次执行链路，由规划、工具调用、观测、记忆、护栏、生成等 span 组成。"],
-      ["评分", "单条追踪的判定结果，分规则、LLM、归因、人工四类。"],
-      ["归因层", "失败所在层：L0 环境 / L1 规划 / L2 工具选型 / L3 参数 / L4 结果解读 / L5 检索 / L6 护栏。"],
-      ["不一致 ≠", "规则与 LLM 结论相反，优先人工复核。"],
-      ["证据", "判定指向的 span，链路中以琥珀色标出。"],
-      ["改写", "id 含 __gen_ 的同义改写用例，期望不变。"],
-      ["测裁判", "故障注入与归因校准集，用于测检出率与归因准确率。"],
-      ["盲评", "标注时隐藏机器结论，仅盲评结果计入 κ。"],
-      ["κ", "人机一致性指标（扣除随机一致），≥ 0.6 可信。"],
-    ];
-    openModal(`<div class="modal-head">术语</div><div class="modal-body"><dl class="gloss">${G.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl></div>
-      <div class="modal-foot"><span class="hint" style="margin-right:auto">J / K 上下条 · Esc 关闭 · ⌘K 跳转</span><button class="btn" data-close>关闭</button></div>`);
+    openModal(`<div class="modal-head">术语</div><div class="modal-body"><dl class="gloss">${GLOSSARY.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl></div>
+      <div class="modal-foot"><span class="hint" style="margin-right:auto">J / K 上下条 · Esc 关闭 · ⌘K 搜索</span><button class="btn" data-close>关闭</button></div>`);
   }
 
   // ---------------------------------------------------------------- 引导：跨页高亮 + 气泡，按真实页面走一遍主流程
-  const T = { i: -1, els: null, steps: [] };
+  const T = { i: -1, els: null, steps: [], glossOpen: false };
 
   async function buildTour() {
     const base = latestOf("onegzus") || S.runs.find((r) => r.source !== "chat" && !isEval(r.suite));
@@ -1278,16 +2790,16 @@
         body: "命名运行为正式结论，临时运行默认收起。<b>勾选两行</b>可对比回归。" },
       { route: run, sel: "#tabBody .filters", title: "追踪筛选",
         body: "按结果、维度、归因层筛选。「不一致」为规则与 LLM 结论相反样本；<b>点击行</b>打开抽屉。" },
-      { route: withPeek, sel: ".drawer.on .scores", place: "bottom", title: "四类评分",
-        body: "<b>规则</b>判通/败，<b>归因</b>定层，<b>LLM</b> 判忠实度，<b>人工</b>为复核结论；≠ 表示规则与 LLM 冲突。" },
-      { route: withPeek, sel: ".drawer.on .tree", place: "right", title: "执行链路",
-        body: "按步骤展示执行过程；<b>琥珀色竖条</b>为当前评分的证据 span，切换评分联动高亮。" },
-      { route: withPeek, sel: ".drawer.on .tab-body", place: "left", title: "对话与期望",
-        body: "对照输入、回答与期望，<b>违规词标红</b>。J / K 切换上下条，可在「标注」直接复核。" },
+      { route: withPeek, sel: ".drawer.on .dr-summary", place: "bottom", title: "诊断摘要",
+        body: "抽屉默认先给结论：<b>归因层、失败检查项、对话回答</b>一屏读完；顶部评分条里 ≠ 表示规则与 LLM 冲突。" },
+      { route: withPeek, drMode: "trace", sel: ".drawer.on .tree", place: "right", title: "执行链路",
+        body: "需要深挖时切到「执行链路」：按步骤展示执行过程，<b>琥珀色竖条</b>为当前评分的证据 span。" },
+      { route: withPeek, drMode: "trace", drTab: "chat", sel: ".drawer.on .tab-body", place: "left", title: "对话与期望",
+        body: "对照输入、回答与期望，<b>违规词标红</b>；J / K 切换上下条，可在「人工标注」直接复核。" },
       { route: "#/annotate", sel: ".table-wrap", title: "标注队列",
         body: "分歧或抽样样本进入队列复核。<b>盲评队列</b>隐藏机器结论，仅其结果计入 κ。" },
-      { route: "#/annotate", sel: ".nav-foot", place: "right", title: "快捷入口",
-        body: "<b>⌘K</b> 快速跳转，<b>术语</b>查名词，<b>引导</b>可随时重开。" },
+      { route: "#/annotate", sel: ".nav", place: "right", title: "快捷入口",
+        body: "顶部 <b>⌘K</b> 搜索页面与运行，气泡里的<b>术语</b>可随时展开，<b>引导</b>可从左下角重开。" },
     ].filter((s) => s.route);
   }
 
@@ -1318,6 +2830,8 @@
     root.innerHTML = `<div class="tour-block"></div><div class="tour-spot"></div><div class="tour-pop" role="dialog"></div>`;
     document.body.appendChild(root);
     T.els = { root, spot: $(".tour-spot", root), pop: $(".tour-pop", root) };
+    // 「术语」默认折叠；展开状态跨步骤保留，展开后气泡变高要重新定位
+    root.addEventListener("toggle", (e) => { T.glossOpen = e.target.open; tourLayout(); }, true);
     root.addEventListener("click", (e) => {
       const a = e.target.closest("[data-t]")?.dataset.t;
       if (a === "next") tourGo(T.i + 1);
@@ -1338,6 +2852,13 @@
       await new Promise((r) => setTimeout(r, 60));   // 等 hashchange 换掉旧页面，免得量到上一页的元素
     }
     pop.style.opacity = "0";
+    if (step.drMode || step.drTab) {
+      // 抽屉默认停在「诊断摘要」，链路相关的步骤要先等抽屉渲染完再切到「执行链路」
+      if (!(await waitFor(".drawer.on .dr-mode-tabs"))) return tourGo(i + 1);
+      if (T.i !== i || !T.els) return;
+      if (step.drMode) $(`.drawer.on .dr-mode-tabs [data-dr-mode="${step.drMode}"]`)?.click();
+      if (step.drTab) $(`.drawer.on .detail .tabs [data-tab="${step.drTab}"]`)?.click();
+    }
     const el = await waitFor(step.sel);
     if (T.i !== i || !T.els) return;
     if (!el) return tourGo(i + 1);   // 页面上没有这个元素（如没有数据）就跳过这一步
@@ -1345,6 +2866,7 @@
     pop.innerHTML = `
       <div class="step"><span>${i + 1} / ${T.steps.length}</span><button data-t="skip" title="Esc">跳过引导 ✕</button></div>
       <h3>${step.title}</h3><p>${step.body}</p>
+      <details class="tour-gloss" ${T.glossOpen ? "open" : ""}><summary>术语</summary><dl class="gloss">${GLOSSARY.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl></details>
       <div class="dots">${T.steps.map((_, k) => `<i class="${k === i ? "on" : ""}"></i>`).join("")}</div>
       <div class="foot"><span class="hint">← → 翻页</span>
         ${i ? `<button class="btn sm" data-t="prev">上一步</button>` : ""}
@@ -1394,6 +2916,7 @@
     T.els = null;
     T.i = -1;
     T.target = null;
+    T.glossOpen = false;
     if (done) {
       safeSet("al.tourDone", "1");
       if (finished) { location.hash = "#/overview"; toast("引导完成，可从左下角重开"); }
@@ -1407,25 +2930,437 @@
     if (!T.els) return;
     e.stopImmediatePropagation();
     if (!T.els.pop) { if (e.key === "Escape") tourEnd(true); return; }
+    // 焦点在「术语」折叠标题上时，Enter / 空格交给浏览器展开收起，不当成翻页
+    if ((e.key === "Enter" || e.key === " ") && e.target instanceof Element && e.target.closest(".tour-gloss > summary")) return;
     if (e.key === "ArrowRight" || e.key === "Enter") { e.preventDefault(); tourGo(T.i + 1); }
     else if (e.key === "ArrowLeft") tourGo(T.i - 1);
     else if (e.key === "Escape") tourEnd(true);
   }, true);
 
+  // ---------------------------------------------------------------- 账号、门禁与成员管理
+  function syncUsersBadge(n) {
+    S.pendingCount = n || 0;
+    const b = $("#usersBadge");
+    if (!b) return;
+    b.textContent = S.pendingCount;
+    b.hidden = !isAdmin() || !S.pendingCount;
+  }
+
+  function syncAuthUI() {
+    const admin = isAdmin();
+    const navUsers = $("#navUsers");
+    if (navUsers) navUsers.hidden = !admin;
+    syncUsersBadge(S.pendingCount);
+    const settingsBtn = $("#settingsBtn");
+    if (settingsBtn) settingsBtn.hidden = !admin;
+    syncModeUI(S.catalog?.mode || "offline");
+    const box = $("#navUser");
+    if (!box) return;
+    box.hidden = !S.user;
+    if (!S.user) return;
+    const nameEl = $("#navUserName");
+    const roleEl = $("#navUserRole");
+    const infoEl = $("#navUserInfo");
+    const display = S.user.display_name || S.user.username;
+    if (nameEl) nameEl.textContent = display;
+    if (roleEl) {
+      roleEl.className = `badge nav-text role-${S.user.role}`;
+      roleEl.textContent = ROLE_LABEL[S.user.role] || S.user.role;
+    }
+    if (infoEl) infoEl.title = `${display} (@${S.user.username}) · ${ROLE_LABEL[S.user.role] || S.user.role}`;
+  }
+
+  function setMobileNav(open) {
+    const sh = $("#shell"), btn = $("#mobileNavBtn");
+    if (!sh) return;
+    sh.classList.toggle("nav-open", Boolean(open));
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function handleUnauthorized(msg = "登录已失效，请重新登录") {
+    S.user = null;
+    S.pendingCount = 0;
+    S.focus = null;
+    S.jobs = [];
+    S.jobStates = {};
+    S.cancelling.clear();
+    clearTimeout(S.jobPollTimer);
+    S.jobPollTimer = null;
+    cache.clear();
+    syncRunsBadge();
+    renderJobDock();
+    setMobileNav(false);
+    const dr = $("#drawer");
+    dr.classList.remove("on", "full");
+    dr.setAttribute("aria-hidden", "true");
+    $("#scrim").classList.remove("on");
+    closeModal();
+    tourEnd(false);
+    showAuthGate({ mode: "login", needsSetup: false });
+    if (msg) toast(msg);
+  }
+
+  function showAuthGate({ mode, needsSetup = S.needsSetup, pendingMsg = "" } = {}) {
+    $("#shell").hidden = true;
+    const gate = $("#authGate");
+    gate.hidden = false;
+    let tab = mode || (needsSetup ? "register" : "login");
+    let errMsg = "";
+    let noticeMsg = pendingMsg;
+
+    const render = () => {
+      const isReg = tab === "register";
+      gate.innerHTML = `<div class="auth-card">
+        <div class="auth-brand"><span class="logo-mark"></span><strong>AgentLens</strong><span>审计台</span></div>
+        <div class="seg auth-tabs">
+          <button type="button" data-auth-tab="login" class="${!isReg ? "on" : ""}">登录</button>
+          <button type="button" data-auth-tab="register" class="${isReg ? "on" : ""}">${needsSetup ? "初始化管理员" : "注册"}</button>
+        </div>
+        ${needsSetup ? `<div class="auth-notice"><strong>首次使用 · 初始化管理员</strong>尚无账号，首个注册将成为管理员并直接登录。</div>` : ""}
+        ${noticeMsg ? `<div class="auth-notice pending"><strong>注册申请已提交</strong>${esc(noticeMsg)}</div>` : ""}
+        ${errMsg ? `<div class="auth-err" id="authErr">${esc(errMsg)}</div>` : ""}
+        <form class="auth-form" id="authForm">
+          <label>登录名<input class="search" name="username" autocomplete="username" required maxlength="32" placeholder="${isReg ? "2–32 位字母、数字、. _ -" : "输入登录名"}"></label>
+          ${isReg ? `<label>姓名<input class="search" name="display_name" autocomplete="name" required maxlength="40" placeholder="用于标注与审批展示"></label>` : ""}
+          <label>密码<input class="search" name="password" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" required minlength="${isReg ? 8 : 1}" placeholder="${isReg ? "至少 8 位" : "输入密码"}"></label>
+          ${isReg ? `<label>确认密码<input class="search" name="password2" type="password" autocomplete="new-password" required minlength="8" placeholder="再次输入密码"></label>` : ""}
+          <button type="submit" class="btn primary" id="authSubmit">${isReg ? (needsSetup ? "创建管理员并登录" : "提交注册申请") : "登录"}</button>
+        </form>
+        <div class="hint" style="text-align:center">${isReg ? (needsSetup ? "注册后即可管理成员与查看全部审计数据" : "注册后需由管理员审核通过并分配角色") : "仅已审核成员可访问审计台数据"}</div>
+      </div>`;
+
+      $$("[data-auth-tab]", gate).forEach((b) => {
+        b.onclick = () => {
+          tab = b.dataset.authTab;
+          errMsg = "";
+          if (tab === "register") noticeMsg = "";
+          render();
+        };
+      });
+
+      const form = $("#authForm", gate);
+      $("input[name=username]", form)?.focus();
+      form.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(form);
+        const username = String(fd.get("username") || "").trim();
+        const password = String(fd.get("password") || "");
+        if (!username || !password) { errMsg = "请填写登录名和密码"; render(); return; }
+        const btn = $("#authSubmit", form);
+        btn.disabled = true;
+        btn.textContent = isReg ? "提交中…" : "登录中…";
+        try {
+          if (isReg) {
+            const display_name = String(fd.get("display_name") || "").trim();
+            const password2 = String(fd.get("password2") || "");
+            if (!display_name) { errMsg = "请填写姓名"; render(); return; }
+            if (password.length < 8) { errMsg = "密码至少需要 8 位"; render(); return; }
+            if (password !== password2) { errMsg = "两次输入的密码不一致"; render(); return; }
+            const res = await post("/api/auth/register", { username, display_name, password });
+            if (res.authenticated && res.user) {
+              S.user = res.user;
+              S.needsSetup = false;
+              toast("管理员账号已创建");
+              await bootApp();
+              return;
+            }
+            S.needsSetup = false;
+            needsSetup = false;
+            tab = "login";
+            errMsg = "";
+            noticeMsg = res.message || "注册已提交，请等待管理员审核通过后登录。";
+            render();
+          } else {
+            const res = await post("/api/auth/login", { username, password });
+            if (res.authenticated && res.user) {
+              S.user = res.user;
+              S.needsSetup = false;
+              await bootApp();
+              return;
+            }
+            errMsg = "登录失败";
+            render();
+          }
+        } catch (err) {
+          errMsg = err.message || "操作失败";
+          render();
+        }
+      };
+    };
+    render();
+  }
+
+  async function logout() {
+    try { await post("/api/auth/logout", {}); } catch { /* 忽略网络错误，直接清理本地状态 */ }
+    handleUnauthorized("已退出登录");
+  }
+
+  function changePasswordModal(forced = false) {
+    openModal(`<div class="modal-head">修改密码</div><div class="modal-body">
+      ${forced ? `<div class="note-line" style="margin:0">管理员已重置你的密码，请立即设置新密码。</div>` : ""}
+      <label>原密码<input class="search" id="cpOld" type="password" autocomplete="current-password" placeholder="输入当前密码"></label>
+      <label>新密码<input class="search" id="cpNew" type="password" autocomplete="new-password" placeholder="至少 8 位"></label>
+      <label>确认新密码<input class="search" id="cpNew2" type="password" autocomplete="new-password" placeholder="再次输入新密码"></label>
+    </div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="cpGo">保存密码</button></div>`);
+    $("#cpGo").onclick = async (e) => {
+      const old_password = $("#cpOld").value;
+      const new_password = $("#cpNew").value;
+      const new_password2 = $("#cpNew2").value;
+      if (!old_password || !new_password) return toast("请填写完整密码");
+      if (new_password.length < 8) return toast("新密码至少需要 8 位");
+      if (new_password !== new_password2) return toast("两次输入的新密码不一致");
+      e.target.disabled = true;
+      e.target.textContent = "保存中…";
+      try {
+        const res = await post("/api/auth/password", { old_password, new_password });
+        if (res.user) S.user = res.user;
+        closeModal();
+        toast("密码已修改");
+      } catch (err) {
+        toast(err.message || "修改失败");
+        e.target.disabled = false;
+        e.target.textContent = "保存密码";
+      }
+    };
+  }
+
+  function resetPasswordModal(u, onDone) {
+    openModal(`<div class="modal-head">重置密码</div><div class="modal-body">
+      <div class="readonly-field"><span>${esc(u.display_name)}</span><span class="mono subtle">@${esc(u.username)}</span></div>
+      <label>新临时密码<input class="search" id="rpNew" type="password" autocomplete="new-password" placeholder="至少 8 位"></label>
+      <div class="hint">重置后该成员现有会话将立即失效，下次登录将提示修改密码。</div>
+    </div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="rpGo">确认重置</button></div>`);
+    $("#rpGo").onclick = async (e) => {
+      const new_password = $("#rpNew").value;
+      if (new_password.length < 8) return toast("新密码至少需要 8 位");
+      e.target.disabled = true;
+      e.target.textContent = "重置中…";
+      try {
+        await post(`/api/users/${u.id}/reset-password`, { new_password });
+        closeModal();
+        toast(`已重置 ${u.display_name} 的密码`);
+        if (onDone) onDone();
+      } catch (err) {
+        toast(err.message || "重置失败");
+        e.target.disabled = false;
+        e.target.textContent = "确认重置";
+      }
+    };
+  }
+
+  async function pUsers(view, _p, q) {
+    if (!isAdmin()) {
+      view.innerHTML = `<div class="page"><div class="empty">仅管理员可访问成员管理 · <a href="#/overview" style="color:var(--accent)">返回概览</a></div></div>`;
+      return;
+    }
+    const d = await api("/api/users");
+    const users = d.users || [];
+    syncUsersBadge(d.pending_count ?? users.filter((u) => u.status === "pending").length);
+    const pending = users.filter((u) => u.status === "pending");
+    const allMembers = users.filter((u) => u.status !== "pending");
+    const st = q.get("status") || "";
+    const members = allMembers.filter((u) => !st || u.status === st);
+    const activeCnt = allMembers.filter((u) => u.status === "active").length;
+    const disabledCnt = allMembers.filter((u) => u.status === "disabled").length;
+    const roleOpts = (cur) => ["viewer", "reviewer", "admin"].map((r) => `<option value="${r}" ${r === cur ? "selected" : ""}>${ROLE_LABEL[r]} (${r})</option>`).join("");
+
+    view.innerHTML = `<div class="page">
+      <div class="page-head"><div><h1>成员</h1><div class="meta"><span>审核自助注册申请，管理角色、状态与密码重置</span></div></div></div>
+
+      <div class="users-sec">
+        <div class="panel-head"><h2>待审核申请 ${pending.length ? `<span class="badge warn">${pending.length}</span>` : ""}</h2></div>
+        <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>申请时间</th><th>分配角色</th><th class="r">操作</th></tr></thead><tbody>
+        ${pending.map((u) => `<tr style="cursor:default">
+          <td><b>${esc(u.display_name)}</b></td>
+          <td class="mono muted">${esc(u.username)}</td>
+          <td class="muted num">${time(u.created_at)}</td>
+          <td><select class="select user-role-sel" data-approve-role="${u.id}">${roleOpts("viewer")}</select></td>
+          <td class="r"><div class="user-acts">
+            <button class="btn primary sm" data-approve="${u.id}">通过</button>
+            <button class="btn sm" data-reject="${u.id}">拒绝</button>
+          </div></td></tr>`).join("") || `<tr><td colspan="5" class="empty" style="padding:20px">暂无待审核申请</td></tr>`}
+        </tbody></table></div>
+      </div>
+
+      <div class="users-sec">
+        <div class="panel-head"><h2>全部成员</h2>
+          <div class="seg">${[["", "全部", allMembers.length], ["active", "已启用", activeCnt], ["disabled", "已禁用", disabledCnt]].map(([k, t, n]) =>
+            `<button data-ust="${k}" class="${k === st ? "on" : ""}">${t}<span class="n">${n}</span></button>`).join("")}</div>
+        </div>
+        <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>角色</th><th>状态</th><th>创建时间</th><th class="r">操作</th></tr></thead><tbody>
+        ${members.map((u) => `<tr style="cursor:default">
+          <td><b>${esc(u.display_name)}</b>${u.id === S.user?.id ? ` <span class="badge">我</span>` : ""}</td>
+          <td class="mono muted">${esc(u.username)}</td>
+          <td><select class="select user-role-sel" data-user-role="${u.id}" data-prev="${esc(u.role)}">${roleOpts(u.role)}</select></td>
+          <td>${u.status === "active" ? `<span class="badge pass">已启用</span>` : `<span class="badge fail">已禁用</span>`}${u.must_change_password ? ` <span class="badge warn">待改密</span>` : ""}</td>
+          <td class="muted num">${time(u.created_at)}</td>
+          <td class="r"><div class="user-acts">
+            <button class="btn sm" data-toggle-status="${u.id}" data-next="${u.status === "active" ? "disabled" : "active"}">${u.status === "active" ? "禁用" : "启用"}</button>
+            <button class="btn sm" data-reset-pwd="${u.id}">重置密码</button>
+          </div></td></tr>`).join("") || `<tr><td colspan="6" class="empty">暂无成员</td></tr>`}
+        </tbody></table><div class="t-foot">共 ${members.length} 位成员 · 角色与禁用状态即时生效</div></div>
+      </div>
+    </div>`;
+
+    const byId = Object.fromEntries(users.map((u) => [String(u.id), u]));
+    $$("[data-ust]", view).forEach((b) => (b.onclick = () => setQuery({ status: b.dataset.ust || null })));
+    $$("[data-approve]", view).forEach((b) => (b.onclick = async () => {
+      const uid = b.dataset.approve;
+      const role = $(`[data-approve-role="${uid}"]`, view)?.value || "viewer";
+      b.disabled = true;
+      try {
+        await post(`/api/users/${uid}/approve`, { role });
+        toast(`已通过 ${byId[uid]?.display_name || ""}（${ROLE_LABEL[role] || role}）`);
+        rerender();
+      } catch (e) { toast(e.message); b.disabled = false; }
+    }));
+    $$("[data-reject]", view).forEach((b) => (b.onclick = () => {
+      const uid = b.dataset.reject;
+      const u = byId[uid];
+      confirmModal({
+        title: "拒绝注册申请",
+        body: `确定拒绝 ${u?.display_name || ""}（@${u?.username || ""}）的注册申请？拒绝后该申请将被移除，需重新注册。`,
+        confirmText: "确认拒绝",
+        onConfirm: async () => {
+          b.disabled = true;
+          try {
+            await post(`/api/users/${uid}/reject`, {});
+            toast(`已拒绝 ${u?.display_name || ""} 的申请`);
+            rerender();
+          } catch (e) { toast(e.message); b.disabled = false; }
+        },
+      });
+    }));
+    $$("[data-user-role]", view).forEach((sel) => (sel.onchange = () => {
+      const uid = sel.dataset.userRole;
+      const prev = sel.dataset.prev;
+      const role = sel.value;
+      const u = byId[uid];
+      const doChange = async () => {
+        sel.disabled = true;
+        try {
+          const res = await post(`/api/users/${uid}/role`, { role });
+          if (res.user && res.user.id === S.user?.id) {
+            S.user = res.user;
+            syncAuthUI();
+          }
+          toast(`已将 ${u?.display_name || ""} 角色调整为 ${ROLE_LABEL[role] || role}`);
+          rerender();
+        } catch (e) {
+          toast(e.message);
+          sel.value = prev;
+          sel.disabled = false;
+        }
+      };
+      if (prev === "admin" || role === "admin") {
+        confirmModal({
+          title: "确认调整管理员角色",
+          body: prev === "admin"
+            ? `确定将管理员 ${u?.display_name || ""}（@${u?.username || ""}）的角色降级为「${ROLE_LABEL[role] || role}」？变更后立即生效。`
+            : `确定将 ${u?.display_name || ""}（@${u?.username || ""}）提升为「管理员」？管理员拥有运行评测、修改设置与管理成员的权限。`,
+          confirmText: "确认调整",
+          onConfirm: doChange,
+          onCancel: () => { sel.value = prev; },
+        });
+      } else {
+        doChange();
+      }
+    }));
+    $$("[data-toggle-status]", view).forEach((b) => (b.onclick = () => {
+      const uid = b.dataset.toggleStatus;
+      const next = b.dataset.next;
+      const u = byId[uid];
+      const doToggle = async () => {
+        b.disabled = true;
+        try {
+          await post(`/api/users/${uid}/status`, { status: next });
+          toast(`已${next === "active" ? "启用" : "禁用"} ${u?.display_name || ""}`);
+          rerender();
+        } catch (e) { toast(e.message); b.disabled = false; }
+      };
+      if (next === "disabled") {
+        confirmModal({
+          title: "禁用成员账号",
+          body: `确定禁用 ${u?.display_name || ""}（@${u?.username || ""}）？禁用后该成员现有会话将立即失效且无法登录。`,
+          confirmText: "确认禁用",
+          onConfirm: doToggle,
+        });
+      } else {
+        doToggle();
+      }
+    }));
+    $$("[data-reset-pwd]", view).forEach((b) => (b.onclick = () => {
+      const u = byId[b.dataset.resetPwd];
+      if (u) resetPasswordModal(u, rerender);
+    }));
+  }
+
+  async function bootApp() {
+    cache.clear();
+    $("#authGate").hidden = true;
+    $("#authGate").innerHTML = "";
+    $("#shell").hidden = false;
+    syncAuthUI();
+    try {
+      [S.catalog] = await Promise.all([api("/api/catalog"), reloadRuns()]);
+    } catch (e) {
+      if (!S.user) return;
+      $("#view").innerHTML = `<div class="page"><div class="empty">无法连接本地服务（${esc(e.message)}）<br>请运行 .venv/bin/python web_demo/server.py</div></div>`;
+      return;
+    }
+    S.suiteMeta = Object.fromEntries(S.catalog.suites.map((s) => [s.id, s]));
+    S.defects = S.catalog.defects || [];
+    const initTarget = parseHash().q.get("target") || safeGet("al.target") || validTargets()[0];
+    setTarget(initTarget, { rerenderPage: false });
+    api("/api/defects").then((d) => { if (Array.isArray(d.defects)) S.defects = d.defects; }).catch(() => {});
+    syncModeUI(S.catalog.mode || "offline");
+    syncAuthUI();
+    api("/api/queues").then((d) => syncAnnotateBadge(d.queues)).catch(() => {});
+    if (isAdmin()) {
+      api("/api/users").then((d) => syncUsersBadge(d.pending_count)).catch(() => {});
+    }
+    if (!location.hash) history.replaceState(null, "", "#/overview");
+    onRoute.lastKey = null;
+    await onRoute();
+    pollJobs();
+    if (S.user?.must_change_password) {
+      toast("密码已被重置，请及时修改密码");
+      changePasswordModal(true);
+    } else if (parseHash().q.get("tour") === "1") {
+      // 仅在显式 ?tour=1 或用户点击左下角「引导」时开启引导，不再首次自动弹窗拦截
+      tourWelcome();
+    }
+  }
+
   // ---------------------------------------------------------------- 全局事件
   document.addEventListener("click", (e) => {
+    const cancelBtn = e.target.closest("[data-cancel-job]");
+    if (cancelBtn) {
+      e.preventDefault();
+      if (isAdmin()) cancelJob(cancelBtn.dataset.cancelJob, cancelBtn);
+      return;
+    }
+    const dockToggle = e.target.closest("[data-dock-toggle]");
+    if (dockToggle) {
+      e.preventDefault();
+      S.jobDockCollapsed = !S.jobDockCollapsed;
+      renderJobDock();
+      return;
+    }
     const act = e.target.closest("[data-act]");
     if (act) {
       e.preventDefault();
       const a = act.dataset.act;
-      if (a === "newrun") newRunModal();
+      if (a === "newrun") { if (isAdmin()) newRunModal(); }
+      else if (a === "agents") { if (isAdmin()) settingsModal("agents"); }
       else if (a === "tour") tourStart();
-      else if (a === "rename") renameModal(act.dataset.run);
+      else if (a === "rename") { if (isAdmin()) renameModal(act.dataset.run); }
       else if (a === "report") reportModal(act.dataset.run);
-      else if (a === "newqueue") sampleModal();
+      else if (a === "newqueue") { if (canReview()) sampleModal(); }
       else if (a === "hideOnboard") { safeSet("al.hideOnboard", "1"); rerender(); }
       return;
     }
+    if (e.target.closest(".nav nav a, .nav-foot a[data-nav]")) setMobileNav(false);
     if (e.target.closest("a,button,input,select,label,textarea")) return;
     const tr = e.target.closest("[data-peek]");
     if (tr) return setQuery({ peek: tr.dataset.peek });
@@ -1433,18 +3368,60 @@
     if (link) location.hash = link.dataset.href;
   });
   $("#scrim").onclick = () => setQuery({ peek: null });
+  $("#mobileNavBtn")?.addEventListener("click", () => setMobileNav(!$("#shell").classList.contains("nav-open")));
+  $("#navScrim")?.addEventListener("click", () => setMobileNav(false));
+  $("#mobileMode")?.addEventListener("click", () => { if (isAdmin()) settingsModal(); });
+  $("#targetSel")?.addEventListener("change", (e) => setTarget(e.target.value, { fromUser: true }));
+  $("#mobileTargetSel")?.addEventListener("change", (e) => setTarget(e.target.value, { fromUser: true }));
+  $("#targetMiniBtn")?.addEventListener("click", () => {
+    applyNavCollapsed(false);
+    setTimeout(() => $("#targetSel")?.focus(), 40);
+  });
   $("#cmdkBtn").onclick = cmdk;
-  $("#glossBtn").onclick = glossary;
   $("#tourBtn").onclick = () => tourStart();
+  $("#settingsBtn").onclick = () => { if (isAdmin()) settingsModal(); };
+  $("#modeBtn").onclick = () => { if (isAdmin()) settingsModal(); };
+  $("#pwdBtn").onclick = () => changePasswordModal(false);
+  $("#logoutBtn").onclick = () => logout();
+  $("#navToggle").onclick = () => applyNavCollapsed(!$("#shell").classList.contains("collapsed"));
+  applyNavCollapsed(safeGet("al.navCollapsed") === "1");
   document.addEventListener("keydown", (e) => {
+    if (!S.user) return;
+    // 真实按键事件的目标永远是元素（获得焦点的元素或 body）；只挡得住脚本直接派发到 document 上的合成事件
+    if (!(e.target instanceof Element)) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return cmdk(); }
-    if ($("#modal").classList.contains("on")) { if (e.key === "Escape") closeModal(); return; }
+    const modal = $("#modal");
+    if (modal.classList.contains("on")) {
+      if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
+      if (e.key === "Tab") {
+        const focusables = $$(FOCUSABLE_SEL, modal).filter(canFocus);
+        if (!focusables.length) { e.preventDefault(); return; }
+        const first = focusables[0], last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !modal.contains(document.activeElement)) { e.preventDefault(); last.focus(); }
+        } else if (document.activeElement === last || !modal.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
+    if (e.key === "Escape" && $("#shell").classList.contains("nav-open")) {
+      e.preventDefault();
+      setMobileNav(false);
+      return;
+    }
+    if ((e.key === "Enter" || e.key === " ") && !e.target.matches("input,textarea,select,button,a")) {
+      if (e.target.matches("[data-href]")) { e.preventDefault(); location.hash = e.target.dataset.href; return; }
+      if (e.target.matches("[data-peek]")) { e.preventDefault(); setQuery({ peek: e.target.dataset.peek }); return; }
+      if (e.target.matches("[data-span], [data-tab]")) { e.preventDefault(); e.target.click(); return; }
+    }
     if (e.target.matches("input,textarea,select")) return;
     if (S.focus) {   // 专注标注模式
       const k = e.key.toLowerCase();
-      if (k === "p" || k === "f") S.focus.set("verdict", k === "p" ? "pass" : "fail");
-      else if (/^[0-7]$/.test(k)) S.focus.set("layer", k === "0" ? "none" : `L${+k - 1}`);
-      else if (k === "enter") S.focus.save();
+      if (!S.focus.readonly && (k === "p" || k === "f")) S.focus.set("verdict", k === "p" ? "pass" : "fail");
+      else if (!S.focus.readonly && /^[0-7]$/.test(k)) S.focus.set("layer", k === "0" ? "none" : `L${+k - 1}`);
+      else if (!S.focus.readonly && k === "enter") S.focus.save();
       else if (k === "arrowright") S.focus.nav(S.focus.idx + 1);
       else if (k === "arrowleft") S.focus.nav(S.focus.idx - 1);
       else if (k === "escape") location.hash = "#/annotate";
@@ -1462,17 +3439,19 @@
 
   (async () => {
     try {
-      [S.catalog] = await Promise.all([api("/api/catalog"), reloadRuns()]);
+      const me = await api("/api/auth/me");
+      S.needsSetup = !!me.needs_setup;
+      if (!me.authenticated) {
+        showAuthGate({ needsSetup: S.needsSetup });
+        return;
+      }
+      S.user = me.user;
+      S.pendingCount = me.pending_count || 0;
+      await bootApp();
     } catch (e) {
+      $("#authGate").hidden = true;
+      $("#shell").hidden = false;
       $("#view").innerHTML = `<div class="page"><div class="empty">无法连接本地服务（${esc(e.message)}）<br>请运行 .venv/bin/python web_demo/server.py</div></div>`;
-      return;
     }
-    S.suiteMeta = Object.fromEntries(S.catalog.suites.map((s) => [s.id, s]));
-    api("/api/overview").then((o) => { const b = $("#navBadge"); b.textContent = o.queue.pending; b.hidden = !o.queue.pending; }).catch(() => {});
-    if (!location.hash) history.replaceState(null, "", "#/overview");
-    await onRoute();
-    // 第一次打开先给一张欢迎卡，用户点了才开始逐步引导；?tour=1 强制重开，?tour=0 不弹（截图、演示用）
-    const tourParam = parseHash().q.get("tour");
-    if (tourParam === "1" || (tourParam !== "0" && safeGet("al.tourDone") !== "1")) tourWelcome();
   })();
 })();

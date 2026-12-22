@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 242 64" width="242" height="64" fill="none" role="img" aria-label="AgentLens">
+  <defs>
+    <!-- Clean light-mode icon surface -->
+    <linearGradient id="wl-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f4f4f5"/>
+    </linearGradient>
+
+    <linearGradient id="wl-prism-glass" x1="18" y1="16" x2="41" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181b" stop-opacity="0.06"/>
+      <stop offset="55%" stop-color="#18181b" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.12"/>
+    </linearGradient>
+
+    <linearGradient id="wl-dispersion" x1="21" y1="33.5" x2="39" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181b" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <radialGradient id="wl-blue-glow" cx="44" cy="33" r="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.18"/>
+      <stop offset="60%" stop-color="#3b82f6" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="wl-card-clip">
+      <rect x="2" y="2" width="60" height="60" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- Prism Lens Icon (exact 64x64 light baseline) -->
+  <g>
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#wl-bg)"/>
+    <g clip-path="url(#wl-card-clip)">
+      <circle cx="44" cy="33" r="18" fill="url(#wl-blue-glow)"/>
+      <path d="M 8.5 36.5 L 21.2 33.5" stroke="#18181b" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M 34.2 26.5 L 53.5 22.0" stroke="#71717a" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M 36.8 33.0 L 55.2 33.0" stroke="#3b82f6" stroke-width="3.8" stroke-linecap="round"/>
+      <path d="M 39.2 39.5 L 53.5 44.0" stroke="#a1a1aa" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" fill="url(#wl-prism-glass)"/>
+      <path d="M 21.2 33.5 L 34.1 26.5 L 39.2 39.5 Z" fill="url(#wl-dispersion)"/>
+      <path d="M 21.6 33.4 L 36.6 33.0" stroke="#3b82f6" stroke-width="2.3" stroke-linecap="round" stroke-opacity="0.92"/>
+      <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" stroke="#18181b" stroke-width="3.1" stroke-linejoin="round"/>
+    </g>
+    <rect x="2" y="2" width="60" height="60" rx="14" stroke="#e4e4e7" stroke-width="1.5"/>
+  </g>
+
+  <!-- AgentLens Wordmark (high-contrast for light backgrounds) -->
+  <text x="76" y="43.5"
+        font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif"
+        font-size="34"
+        letter-spacing="-1.0">
+    <tspan fill="#09090b" font-weight="600">Agent</tspan><tspan fill="#2563eb" font-weight="500">Lens</tspan>
+  </text>
+</svg>

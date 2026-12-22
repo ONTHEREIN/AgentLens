@@ -4,26 +4,58 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AgentLens</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23111'/%3E%3Ccircle cx='14' cy='14' r='6' stroke='white' stroke-width='2.4' fill='none'/%3E%3Cpath d='m19 19 6 6' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-  <div class="shell" id="shell">
+  <div class="auth-gate" id="authGate" hidden></div>
+
+  <div class="shell" id="shell" hidden>
+    <header class="mobile-bar" id="mobileBar">
+      <button class="nav-toggle" id="mobileNavBtn" type="button" aria-label="打开导航" aria-expanded="false">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>
+      </button>
+      <a class="logo" href="#/overview"><span class="logo-mark"></span><span>AgentLens</span></a>
+      <select class="select mobile-target-sel" id="mobileTargetSel" aria-label="切换被测对象"></select>
+      <span class="mobile-mode" id="mobileMode"></span>
+    </header>
+    <div class="nav-scrim" id="navScrim"></div>
     <aside class="nav">
-      <a class="logo" href="#/overview"><span class="logo-mark"></span>AgentLens</a>
+      <div class="nav-top">
+        <a class="logo" href="#/overview" title="AgentLens"><span class="logo-mark"></span><span class="nav-text">AgentLens</span></a>
+        <button class="nav-toggle" id="navToggle" type="button" title="折叠边栏" aria-label="折叠边栏" aria-expanded="true">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/><path d="M10.5 6.5 9 8l1.5 1.5"/></svg>
+        </button>
+      </div>
+      <button class="nav-search" id="cmdkBtn" type="button" title="搜索 (⌘K)" aria-label="搜索"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><span class="nav-text">搜索</span><kbd>⌘K</kbd></button>
+      <div class="nav-target" id="navTargetWrap">
+        <label class="nav-target-label nav-text" for="targetSel">被测对象</label>
+        <select class="select nav-target-sel nav-text" id="targetSel" aria-label="切换被测对象"></select>
+        <button class="nav-btn nav-target-mini" id="targetMiniBtn" type="button" title="切换被测对象" aria-label="切换被测对象"><span id="targetMiniTxt">软</span></button>
+      </div>
       <nav>
-        <a href="#/overview" data-nav="overview">概览</a>
-        <a href="#/runs" data-nav="runs">运行</a>
-        <a href="#/defects" data-nav="defects">缺陷</a>
-        <a href="#/traces" data-nav="traces">追踪</a>
-        <a href="#/annotate" data-nav="annotate">标注 <b id="navBadge" class="count" hidden></b></a>
-        <a href="#/evaluators" data-nav="evaluators">裁判</a>
+        <div class="nav-group nav-text">体检主线</div>
+        <a href="#/overview" data-nav="overview" title="体检概览"><span class="nav-step">1</span><span class="nav-text">体检概览</span></a>
+        <a href="#/runs" data-nav="runs" title="评测记录"><span class="nav-step">2</span><span class="nav-text">评测记录</span><b id="runsBadge" class="count running" hidden></b></a>
+        <a href="#/defects" data-nav="defects" title="缺陷定位"><span class="nav-step">3</span><span class="nav-text">缺陷定位</span></a>
+        <a href="#/annotate" data-nav="annotate" title="人工复核"><span class="nav-step">4</span><span class="nav-text">人工复核</span><b id="navBadge" class="count" hidden></b></a>
       </nav>
       <div class="nav-foot">
-        <button class="nav-btn" id="tourBtn"><span>引导</span></button>
-        <button class="nav-btn" id="cmdkBtn"><span>跳转</span><kbd>⌘K</kbd></button>
-        <button class="nav-btn" id="glossBtn"><span>术语</span><kbd>?</kbd></button>
-        <span class="mode-dot">离线回放</span>
+        <div class="nav-group nav-text">系统</div>
+        <button class="nav-btn" id="tourBtn" title="引导"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><polygon points="10.2,5.8 8.9,8.9 5.8,10.2 7.1,7.1"/></svg><span class="nav-text">引导</span></button>
+        <button class="nav-btn" id="settingsBtn" title="设置（被测智能体 / 接入 API / 离线模式）"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.3M8 12.5v1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M2.2 8h1.3M12.5 8h1.3M3.9 12.1l.9-.9M11.2 4.8l.9-.9"/></svg><span class="nav-text">设置</span></button>
+        <button class="nav-btn mode-dot" id="modeBtn" title="当前模式：离线回放（点击进入设置）"><span class="mode-indicator"></span><span class="nav-text" id="modeText">离线回放</span></button>
+        <div class="nav-user" id="navUser" hidden>
+          <div class="nav-user-info" id="navUserInfo">
+            <span class="nav-user-name nav-text" id="navUserName"></span>
+            <span class="badge nav-text" id="navUserRole"></span>
+          </div>
+          <a class="nav-btn nav-foot-link" href="#/users" data-nav="users" id="navUsers" title="成员" hidden><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5.5" r="2.3"/><path d="M2 13c.4-2.2 2-3.5 4-3.5s3.6 1.3 4 3.5"/><circle cx="11.5" cy="6.2" r="1.7"/><path d="M10.5 9.8c1.5.2 2.9 1.2 3.3 3.2"/></svg><span class="nav-text">成员</span><b id="usersBadge" class="count" hidden></b></a>
+          <div class="nav-user-acts">
+            <button class="nav-btn sm" id="pwdBtn" type="button" title="修改密码"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="10" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span class="nav-text">改密</span></button>
+            <button class="nav-btn sm" id="logoutBtn" type="button" title="退出登录"><svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6"/><path d="M10.5 11 13.5 8l-3-3"/><path d="M13.5 8H6"/></svg><span class="nav-text">退出</span></button>
+          </div>
+        </div>
       </div>
     </aside>
     <main class="main" id="view"></main>
@@ -32,7 +64,8 @@
   <aside class="drawer" id="drawer" aria-hidden="true"></aside>
   <div class="scrim" id="scrim"></div>
   <div class="modal-root" id="modal"></div>
-  <div class="toast" id="toast"></div>
+  <div class="job-dock" id="jobDock" hidden aria-live="polite"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="./app.js"></script>
 </body>

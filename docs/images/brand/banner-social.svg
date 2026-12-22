@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none" role="img" aria-label="AgentLens — 智能体分层归因体检平台 · 深亦可测">
+  <defs>
+    <!-- Dark-field diagnostic bench base -->
+    <radialGradient id="bn-bg" cx="38%" cy="46%" r="72%">
+      <stop offset="0%" stop-color="#141419"/>
+      <stop offset="55%" stop-color="#0e0e11"/>
+      <stop offset="100%" stop-color="#0b0b0c"/>
+    </radialGradient>
+
+    <!-- Primary Lens Blue radial studio key light -->
+    <radialGradient id="bn-blue-key" cx="34%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#2563eb" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#0b0b0c" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Secondary subtle right-side optical wash -->
+    <radialGradient id="bn-blue-wash" cx="76%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0b0b0c" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Precision 40px diagnostic grid pattern -->
+    <pattern id="bn-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#27272a" stroke-width="1"/>
+    </pattern>
+
+    <!-- Soft radial mask for the diagnostic grid -->
+    <radialGradient id="bn-grid-fade" cx="46%" cy="50%" r="54%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.52"/>
+      <stop offset="65%" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="bn-grid-mask">
+      <rect width="1280" height="640" fill="url(#bn-grid-fade)"/>
+    </mask>
+
+    <!-- Subtle decorative refracted horizon beams extending softly behind layout -->
+    <linearGradient id="bn-ray-main" x1="320" y1="312" x2="1200" y2="312" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.32"/>
+      <stop offset="45%" stop-color="#3b82f6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Lens wordmark gradient -->
+    <linearGradient id="bn-lens-text" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+
+    <!-- Icon gradients (exact 1:1 from agentlens-icon.svg) -->
+    <linearGradient id="bn-icon-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181b"/>
+      <stop offset="50%" stop-color="#111113"/>
+      <stop offset="100%" stop-color="#0b0b0c"/>
+    </linearGradient>
+
+    <linearGradient id="bn-icon-border" x1="32" y1="2" x2="32" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3f3f46"/>
+      <stop offset="32%" stop-color="#27272a"/>
+      <stop offset="100%" stop-color="#1f1f23"/>
+    </linearGradient>
+
+    <linearGradient id="bn-prism-glass" x1="18" y1="16" x2="41" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#f4f4f5" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <linearGradient id="bn-dispersion" x1="21" y1="33.5" x2="39" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <radialGradient id="bn-icon-glow" cx="44" cy="33" r="19" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#3b82f6" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="bn-beam-blue" x1="36" y1="33" x2="55.5" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="38%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+
+    <linearGradient id="bn-beam-top" x1="34" y1="26.5" x2="53.5" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e4e4e7" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#a1a1aa" stop-opacity="0.86"/>
+    </linearGradient>
+
+    <linearGradient id="bn-beam-bottom" x1="39.5" y1="39.5" x2="53.5" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a1a1aa" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#71717a" stop-opacity="0.82"/>
+    </linearGradient>
+
+    <clipPath id="bn-card-clip">
+      <rect x="2" y="2" width="60" height="60" rx="14"/>
+    </clipPath>
+
+    <filter id="bn-icon-shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.72"/>
+      <feDropShadow dx="0" dy="0" stdDeviation="16" flood-color="#3b82f6" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+
+  <!-- 1. Dark-field diagnostic bench surface -->
+  <rect width="1280" height="640" fill="url(#bn-bg)"/>
+
+  <!-- 2. Precision diagnostic grid (faded toward edges) -->
+  <rect width="1280" height="640" fill="url(#bn-grid)" mask="url(#bn-grid-mask)"/>
+
+  <!-- 3. Lens Blue radial primary light & subtle ambient wash -->
+  <rect width="1280" height="640" fill="url(#bn-blue-key)"/>
+  <rect width="1280" height="640" fill="url(#bn-blue-wash)"/>
+
+  <!-- Subtle optical axis line across the diagnostic bench -->
+  <line x1="0" y1="312" x2="1280" y2="312" stroke="url(#bn-ray-main)" stroke-width="1"/>
+
+  <!-- 4. Restrained outer instrument frame with corner ticks -->
+  <rect x="28" y="28" width="1224" height="584" rx="16" stroke="#27272a" stroke-width="1" stroke-opacity="0.7"/>
+  <g stroke="#52525b" stroke-width="1.5" stroke-linecap="round">
+    <!-- Top-left corner bracket -->
+    <path d="M 48 64 L 48 48 L 64 48"/>
+    <!-- Top-right corner bracket -->
+    <path d="M 1216 48 L 1232 48 L 1232 64"/>
+    <!-- Bottom-left corner bracket -->
+    <path d="M 48 576 L 48 592 L 64 592"/>
+    <!-- Bottom-right corner bracket -->
+    <path d="M 1216 592 L 1232 592 L 1232 576"/>
+  </g>
+
+  <!-- 5. Hero Lockup: Prism Lens Icon (180x180) + Wordmark + Subtitle -->
+  <g transform="translate(194, 214)" filter="url(#bn-icon-shadow)">
+    <g transform="scale(2.8125)">
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bn-icon-bg)"/>
+      <g clip-path="url(#bn-card-clip)">
+        <circle cx="44" cy="33" r="19" fill="url(#bn-icon-glow)"/>
+        <path d="M 8.5 36.5 L 21.2 33.5" stroke="#f4f4f5" stroke-width="3.2" stroke-linecap="round"/>
+        <path d="M 34.2 26.5 L 53.5 22.0" stroke="url(#bn-beam-top)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M 36.8 33.0 L 55.2 33.0" stroke="url(#bn-beam-blue)" stroke-width="3.8" stroke-linecap="round"/>
+        <path d="M 39.2 39.5 L 53.5 44.0" stroke="url(#bn-beam-bottom)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" fill="url(#bn-prism-glass)"/>
+        <path d="M 21.2 33.5 L 34.1 26.5 L 39.2 39.5 Z" fill="url(#bn-dispersion)"/>
+        <path d="M 21.6 33.4 L 36.6 33.0" stroke="#3b82f6" stroke-width="2.3" stroke-linecap="round" stroke-opacity="0.9"/>
+        <path d="M 28.4 19.2 L 19.2 44.5" stroke="#ffffff" stroke-width="0.9" stroke-linecap="round" stroke-opacity="0.22"/>
+        <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" stroke="#f4f4f5" stroke-width="3.1" stroke-linejoin="round"/>
+      </g>
+      <rect x="2" y="2" width="60" height="60" rx="14" stroke="url(#bn-icon-border)" stroke-width="1.5"/>
+    </g>
+  </g>
+
+  <!-- Right-side Typography Block -->
+  <g transform="translate(424, 0)">
+    <!-- Diagnostic telemetry eyebrow badge -->
+    <rect x="0" y="216" width="268" height="30" rx="15" fill="#18181b" stroke="#27272a" stroke-width="1"/>
+    <circle cx="18" cy="231" r="4" fill="#3b82f6"/>
+    <text x="32" y="235.5"
+          font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace"
+          font-size="13"
+          font-weight="500"
+          letter-spacing="1.2"
+          fill="#a1a1aa">L0 – L6 ATTRIBUTION BENCH</text>
+
+    <!-- Brand Wordmark -->
+    <text x="-3" y="338"
+          font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif"
+          font-size="92"
+          letter-spacing="-3.2">
+      <tspan fill="#f4f4f5" font-weight="600">Agent</tspan><tspan fill="url(#bn-lens-text)" font-weight="500">Lens</tspan>
+    </text>
+
+    <!-- Subtitle -->
+    <text x="2" y="394"
+          font-family="'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', 'Inter', system-ui, sans-serif"
+          font-size="27"
+          font-weight="400"
+          letter-spacing="0.8">
+      <tspan fill="#a1a1aa">智能体分层归因体检平台</tspan><tspan fill="#71717a" dx="12">·</tspan><tspan fill="#e4e4e7" font-weight="500" dx="12">深亦可测</tspan>
+    </text>
+  </g>
+
+  <!-- 6. Subtle bottom L0-L6 diagnostic layer scale -->
+  <g transform="translate(152, 536)" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="12" font-weight="500">
+    <line x1="0" y1="0" x2="976" y2="0" stroke="#27272a" stroke-width="1"/>
+    <g transform="translate(0, 24)">
+      <text x="0" y="0" fill="#52525b">L0 ENV</text>
+      <text x="128" y="0" fill="#52525b">L1 PLAN</text>
+      <text x="262" y="0" fill="#52525b">L2 TOOL</text>
+      <text x="396" y="0" fill="#52525b">L3 ARGS</text>
+      <text x="524" y="0" fill="#3b82f6">● L4 INTERPRET</text>
+      <text x="708" y="0" fill="#52525b">L5 RETRIEVE</text>
+      <text x="868" y="0" fill="#52525b">L6 GUARDRAIL</text>
+    </g>
+  </g>
+</svg>

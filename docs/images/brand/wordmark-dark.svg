@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 242 64" width="242" height="64" fill="none" role="img" aria-label="AgentLens">
+  <defs>
+    <!-- Dark-field diagnostic bench icon background -->
+    <linearGradient id="wd-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181b"/>
+      <stop offset="50%" stop-color="#111113"/>
+      <stop offset="100%" stop-color="#0b0b0c"/>
+    </linearGradient>
+
+    <linearGradient id="wd-border-sheen" x1="32" y1="2" x2="32" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3f3f46"/>
+      <stop offset="32%" stop-color="#27272a"/>
+      <stop offset="100%" stop-color="#1f1f23"/>
+    </linearGradient>
+
+    <linearGradient id="wd-prism-glass" x1="18" y1="16" x2="41" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#f4f4f5" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <linearGradient id="wd-dispersion" x1="21" y1="33.5" x2="39" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <radialGradient id="wd-blue-glow" cx="44" cy="33" r="19" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#3b82f6" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="wd-beam-blue" x1="36" y1="33" x2="55.5" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="38%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+
+    <linearGradient id="wd-beam-top" x1="34" y1="26.5" x2="53.5" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e4e4e7" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#a1a1aa" stop-opacity="0.86"/>
+    </linearGradient>
+
+    <linearGradient id="wd-beam-bottom" x1="39.5" y1="39.5" x2="53.5" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a1a1aa" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#71717a" stop-opacity="0.82"/>
+    </linearGradient>
+
+    <clipPath id="wd-card-clip">
+      <rect x="2" y="2" width="60" height="60" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- Prism Lens Icon (exact 64x64 baseline) -->
+  <g>
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#wd-bg)"/>
+    <g clip-path="url(#wd-card-clip)">
+      <circle cx="44" cy="33" r="19" fill="url(#wd-blue-glow)"/>
+      <path d="M 8.5 36.5 L 21.2 33.5" stroke="#f4f4f5" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M 34.2 26.5 L 53.5 22.0" stroke="url(#wd-beam-top)" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M 36.8 33.0 L 55.2 33.0" stroke="url(#wd-beam-blue)" stroke-width="3.8" stroke-linecap="round"/>
+      <path d="M 39.2 39.5 L 53.5 44.0" stroke="url(#wd-beam-bottom)" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" fill="url(#wd-prism-glass)"/>
+      <path d="M 21.2 33.5 L 34.1 26.5 L 39.2 39.5 Z" fill="url(#wd-dispersion)"/>
+      <path d="M 21.6 33.4 L 36.6 33.0" stroke="#3b82f6" stroke-width="2.3" stroke-linecap="round" stroke-opacity="0.9"/>
+      <path d="M 28.4 19.2 L 19.2 44.5" stroke="#ffffff" stroke-width="0.9" stroke-linecap="round" stroke-opacity="0.22"/>
+      <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" stroke="#f4f4f5" stroke-width="3.1" stroke-linejoin="round"/>
+    </g>
+    <rect x="2" y="2" width="60" height="60" rx="14" stroke="url(#wd-border-sheen)" stroke-width="1.5"/>
+  </g>
+
+  <!-- AgentLens Wordmark -->
+  <text x="76" y="43.5"
+        font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif"
+        font-size="34"
+        letter-spacing="-1.0">
+    <tspan fill="#f4f4f5" font-weight="600">Agent</tspan><tspan fill="#3b82f6" font-weight="500">Lens</tspan>
+  </text>
+</svg>
