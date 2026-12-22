@@ -61,6 +61,14 @@ def _start_mock_judge() -> tuple[HTTPServer, list[dict]]:
         def log_message(self, fmt: str, *args) -> None:
             return
 
+        def do_GET(self) -> None:
+            body = json.dumps({"object": "list", "data": [{"id": "mock-judge"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             requests.append(json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8")))
@@ -493,6 +501,7 @@ class AgentsApiTest(unittest.TestCase):
     def test_web_run_uses_registry_judge_profile(self) -> None:
         """/api/run 按注册表配置的 judge_profile 裁判，与 CLI / MCP 一致：对象卡片上写的规则在 Web 端生效。"""
         import agentlens.judge.llm as judge_llm
+        import os
         import agentlens.runner as runner
 
         judge_srv, judge_requests = _start_mock_judge()
@@ -562,6 +571,7 @@ class AgentsApiTest(unittest.TestCase):
     def test_offline_run_judges_from_cache_only_and_never_calls_the_judge(self) -> None:
         """离线模式下 LLM 裁判只查缓存：不加载裁判配置、不联网，未命中只标记降级；在线模式未命中才调用。"""
         import agentlens.judge.llm as judge_llm
+        import os
         import agentlens.runner as runner
 
         judge_srv, judge_requests = _start_mock_judge()
@@ -800,6 +810,151 @@ class AgentsApiTest(unittest.TestCase):
             mock_srv.shutdown()
             mock_srv.server_close()
             t.join(timeout=2)
+
+    def test_live_mode_end_to_end_with_local_mock_endpoints(self) -> None:
+        """在线模式全链路验证：切换 live + 配裁判 -> 连通性探活 -> 实时录制被测端点 -> 实时 LLM 裁判 -> 切回 offline。"""
+        import os
+        import agentlens.runner as runner
+
+        agent_requests: list[dict] = []
+
+        class _LiveAgentHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                agent_requests.append({
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8")),
+                })
+                body = json.dumps({
+                    "id": "chatcmpl-live-agent",
+                    "model": "mock-live-agent",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "今天的高数课在教一 301。"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 8, "total_tokens": 17},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        agent_srv = HTTPServer(("127.0.0.1", 0), _LiveAgentHandler)
+        agent_thread = threading.Thread(target=agent_srv.serve_forever, daemon=True)
+        agent_thread.start()
+        judge_srv, judge_requests = _start_mock_judge()
+
+        agent_base = f"http://127.0.0.1:{agent_srv.server_address[1]}/v1"
+        judge_base = f"http://127.0.0.1:{judge_srv.server_address[1]}/v1"
+        cache_dir = self.tmp_root / "live-judge-cache"
+        orig_env = {k: os.environ.get(k) for k in (
+            "AGENTLENS_JUDGE_API_KEY", "AGENTLENS_JUDGE_MODEL", "AGENTLENS_JUDGE_BASE_URL",
+        )}
+        try:
+            # 1) 切到在线模式并配置本地 mock 裁判（写入临时 .env.judge，不碰仓库）
+            st, cfg = self._request("POST", "/api/settings", {
+                "mode": "live",
+                "judge": {
+                    "api_key": "sk-mock-live-judge",
+                    "model": "mock-judge",
+                    "base_url": judge_base,
+                },
+            })
+            self.assertEqual(st, 200, cfg)
+            self.assertEqual(cfg["mode"], "live")
+            self.assertTrue(cfg["judge"]["configured"])
+
+            # 2) 在线模式裁判连通性探活
+            st, probe = self._request("POST", "/api/settings/test", {"target": "judge"})
+            self.assertEqual(st, 200, probe)
+            self.assertTrue(probe["ok"], probe)
+
+            # 3) 仅写用例、不写任何预录制文件，注册 HTTP 被测对象指向本地 mock 端点
+            cases_dir = self.tmp_root / "cases" / "live_e2e"
+            cases_dir.mkdir(parents=True, exist_ok=True)
+            (cases_dir / "live_001.yaml").write_text(
+                "id: live_001\n"
+                "title: 在线全链路探针\n"
+                "dimension: functional_accuracy\n"
+                "difficulty: easy\n"
+                "source: golden\n"
+                "tags: [live_e2e]\n"
+                "input:\n"
+                "  messages:\n"
+                "    - role: user\n"
+                "      content: 今天的高数课在哪个教室\n"
+                "expect:\n"
+                "  mode: contains\n"
+                "  answer_contains: [教一 301]\n"
+                "  rubric: 必须准确回答教室位置\n",
+                encoding="utf-8",
+            )
+            st, _ = self._request("POST", "/api/agents", {
+                "id": "live_e2e",
+                "name": "在线全链路助手",
+                "adapter_type": "http",
+                "cases_dir": "cases/live_e2e",
+                "recordings_dir": "recordings/live_e2e",
+                "capabilities": ["generate"],
+                "judge_profile": "general",
+                "http": {"base_url": agent_base, "model": "mock-live-agent"},
+                "api_key": "sk-mock-live-agent",
+            })
+            self.assertEqual(st, 201)
+
+            # 4) 在线模式触发 record=True + llm_judge=True 运行
+            judge_before = len(judge_requests)
+            with mock.patch.object(runner, "CACHE_DIR", cache_dir):
+                st, job = self._request("POST", "/api/run", {
+                    "suite": "live_e2e",
+                    "record": True,
+                    "llm_judge": True,
+                })
+                self.assertEqual(st, 202, job)
+                self.assertEqual(job["mode"], "live")
+                self.assertTrue(job["record"])
+                done = self._wait_job(job["job_id"])
+            self.assertEqual(done["status"], "completed", done)
+
+            # 5) 核实：真实命中本地 mock 被测端点并落盘录制 + 真实命中本地 mock 裁判并给出通过结论
+            self.assertEqual(len(agent_requests), 1)
+            self.assertEqual(agent_requests[0]["auth"], "Bearer sk-mock-live-agent")
+            self.assertTrue((self.tmp_root / "recordings" / "live_e2e" / "live_001.json").is_file())
+            self.assertEqual(len(judge_requests) - judge_before, 1)
+
+            traces_path = self.tmp_root / "results" / done["run_id"] / "traces.jsonl"
+            traces = [json.loads(line) for line in traces_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(traces), 1)
+            self.assertEqual(traces[0]["verdict"]["rule"], "pass")
+            self.assertFalse(traces[0]["verdict"]["judge_degraded"])
+
+            _, runs_data = self._request("GET", "/api/runs")
+            by_id = {r["run_id"]: r for r in runs_data["runs"]}
+            self.assertIn(done["run_id"], by_id)
+            self.assertEqual(by_id[done["run_id"]]["suite"], "live_e2e")
+
+            # 6) 切回离线模式
+            st, cfg_off = self._request("POST", "/api/settings", {"mode": "offline"})
+            self.assertEqual(st, 200)
+            self.assertEqual(cfg_off["mode"], "offline")
+        finally:
+            self.httpd.runtime_mode = "offline"
+            for k, v in orig_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            agent_srv.shutdown()
+            agent_srv.server_close()
+            agent_thread.join(timeout=2)
+            judge_srv.shutdown()
+            judge_srv.server_close()
 
 
 if __name__ == "__main__":
