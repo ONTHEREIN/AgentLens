@@ -108,9 +108,16 @@ def _install_standalone_python(uv: str, python_dir: Path, python_spec: str = PYT
     if not exe_path.is_file():
         raise RuntimeError(f"uv 返回的 Python 路径不存在：{exe_path}")
 
-    # POSIX: <root>/bin/python3.10 -> root = exe.parent.parent
-    # Windows: <root>/python.exe -> root = exe.parent
-    src_root = exe_path.parent if os.name == "nt" else exe_path.parent.parent
+    # 通过目标解释器自身的 sys.base_prefix 解析真实的 standalone Python 根目录
+    # （即使 uv python find 命中了 .venv 的 trampoline，sys.base_prefix 仍指向真实的 python-build-standalone 目录）
+    base_prefix_proc = subprocess.run(
+        [str(exe_path), "-c", "import sys; print(sys.base_prefix)"],
+        env=uv_env,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    src_root = Path(base_prefix_proc.stdout.strip()).resolve()
     if os.name == "nt":
         if not (src_root / "Lib").is_dir() or not list(src_root.glob("python3*.dll")):
             raise RuntimeError(
