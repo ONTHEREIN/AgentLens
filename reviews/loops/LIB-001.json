@@ -7,7 +7,7 @@
   "round": 2,
   "verdict": "fixed",
   "discovered_at": "2026-12-17T16:46:59+08:00",
-  "updated_at": "2026-12-17T16:47:10+08:00",
+  "updated_at": "2026-12-17T12:48:54Z",
   "budget": {
     "max_rounds": 3,
     "max_calls": 50,
@@ -148,5 +148,10 @@
     "threshold": 13,
     "verdict": "fixed"
   },
-  "approval": null
+  "approval": {
+    "by": "rein",
+    "at": "2026-12-17T12:48:54Z",
+    "decision": "通过",
+    "note": ""
+  }
 }
