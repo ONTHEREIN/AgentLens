@@ -83,8 +83,12 @@ def _bundled_python_exe(python_dir: Path) -> Path:
 
 def _install_standalone_python(uv: str, python_dir: Path, python_spec: str = PYTHON_SPEC) -> Path:
     """用 uv 定位或安装托管的 python-build-standalone 并复制到目标目录。"""
+    # 清除 VIRTUAL_ENV 并加 --no-project，防止 Windows 下 uv python find 误命中当前 .venv\Scripts\python.exe
+    uv_env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    find_cmd = [uv, "python", "find", python_spec, "--managed-python", "--no-project"]
     probe = subprocess.run(
-        [uv, "python", "find", python_spec, "--managed-python"],
+        find_cmd,
+        env=uv_env,
         check=False,
         text=True,
         capture_output=True,
@@ -92,9 +96,10 @@ def _install_standalone_python(uv: str, python_dir: Path, python_spec: str = PYT
     if probe.returncode == 0 and probe.stdout.strip():
         exe_path = Path(probe.stdout.strip()).resolve()
     else:
-        _run([uv, "python", "install", python_spec, "--managed-python"])
+        _run([uv, "python", "install", python_spec, "--managed-python"], env=uv_env)
         proc = subprocess.run(
-            [uv, "python", "find", python_spec, "--managed-python"],
+            find_cmd,
+            env=uv_env,
             check=True,
             text=True,
             capture_output=True,
@@ -106,6 +111,14 @@ def _install_standalone_python(uv: str, python_dir: Path, python_spec: str = PYT
     # POSIX: <root>/bin/python3.10 -> root = exe.parent.parent
     # Windows: <root>/python.exe -> root = exe.parent
     src_root = exe_path.parent if os.name == "nt" else exe_path.parent.parent
+    if os.name == "nt":
+        if not (src_root / "Lib").is_dir() or not list(src_root.glob("python3*.dll")):
+            raise RuntimeError(
+                f"定位到的 Windows Python 并非完整 standalone 目录（缺少 Lib/ 或 python3*.dll）：{src_root}"
+            )
+    else:
+        if not list((src_root / "lib").glob("python3.*")):
+            raise RuntimeError(f"定位到的 POSIX Python 并非完整 standalone 目录（缺少 lib/python3.*）：{src_root}")
     print(f"复制 python-build-standalone: {src_root} -> {python_dir}", flush=True)
     shutil.copytree(src_root, python_dir, symlinks=True, ignore=_ignore_junk)
 
@@ -217,8 +230,8 @@ def _build_seed_bundle(bundled_python: Path, app_dir: Path, seed_dir: Path, *, s
     )
 
 
-def _smoke_test(bundled_python: Path, app_dir: Path) -> None:
-    env = dict(os.environ)
+def _smoke_test(bundled_python: Path, app_dir: Path, python_dir: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
     env["PYTHONPATH"] = str(app_dir)
     env["AGENTLENS_BUNDLE_DIR"] = str(app_dir)
     env["PYTHONUTF8"] = "1"
@@ -228,9 +241,13 @@ def _smoke_test(bundled_python: Path, app_dir: Path) -> None:
             str(bundled_python),
             "-c",
             (
+                "import sys; from pathlib import Path; "
                 "import sqlite3, ssl, http.server, pydantic, yaml, rich, agentlens; "
                 "from agentlens.paths import BUNDLE_DIR; "
-                "print('RUNTIME_SMOKE_OK', BUNDLE_DIR)"
+                f"expected = Path({str(python_dir.resolve())!r}).resolve(); "
+                "actual = Path(sys.base_prefix).resolve(); "
+                "assert actual == expected, f'非独立 Python 运行时: base_prefix={actual} != {expected}'; "
+                "print('RUNTIME_SMOKE_OK', BUNDLE_DIR, actual)"
             ),
         ],
         env=env,
@@ -260,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
 
     bundled_python = _install_standalone_python(uv, python_dir, python_spec=args.python_spec)
     _copy_app_bundle(app_dir)
-    _smoke_test(bundled_python, app_dir)
+    _smoke_test(bundled_python, app_dir, python_dir)
     _build_seed_bundle(bundled_python, app_dir, seed_dir, skip_replay=args.skip_replay)
 
     total_mb = sum(f.stat().st_size for f in out_dir.rglob("*") if f.is_file()) / (1024 * 1024)

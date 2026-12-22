@@ -72,7 +72,6 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: |
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app
 
       - name: Upload Windows bundles
         if: runner.os == 'Windows'
