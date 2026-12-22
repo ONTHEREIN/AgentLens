@@ -689,6 +689,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self.index_store: IndexStore | None = None
         # 用例集来源决定 /api/run 怎么取适配器：显式传入 suites 时沿用调用方给的适配器，注册表热加载时才走 registry.build_adapter
         self.suites_from_registry = suites is None
+        # 最近一次热加载时解析失败的 agents/*.yaml（已被跳过，不影响其余对象）
+        self.registry_errors: list[dict[str, str]] = []
 
         if self.suites_from_registry:
             self.reload_suites()
@@ -715,8 +717,16 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self._job_seq = 0
 
     def reload_suites(self) -> None:
-        """从 AgentRegistry 线程安全热加载用例集、用例索引与目标映射，并同步 IndexStore。"""
-        enabled = self.registry.list_agents(include_disabled=False)
+        """从 AgentRegistry 线程安全热加载用例集、用例索引与目标映射，并同步 IndexStore。
+
+        单个 agents/*.yaml 解析失败只会让那个对象缺席（记入 registry_errors），
+        不影响其余对象，也不让服务起不来。
+        """
+        enabled, errors = self.registry.scan(include_disabled=False)
+        if [e["file"] for e in errors] != [e["file"] for e in self.registry_errors]:
+            for err in errors:
+                print(f"[agentlens.web] agents/{err['file']} 解析失败，已跳过：{err['message']}", file=sys.stderr)
+        self.registry_errors = errors
         order_rank = {aid: idx for idx, aid in enumerate(_BUILTIN_ORDER)}
         enabled.sort(key=lambda s: (order_rank.get(s.id, len(_BUILTIN_ORDER)), s.id))
 
@@ -1162,13 +1172,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                     targets=self.server.targets,
                 ))
         elif path == "/api/agents":
-            specs = self.server.registry.list_agents(include_disabled=True)
+            specs, errors = self.server.registry.scan(include_disabled=True)
             order_rank = {aid: idx for idx, aid in enumerate(_BUILTIN_ORDER)}
             specs.sort(key=lambda s: (order_rank.get(s.id, len(_BUILTIN_ORDER)), s.id))
             runs = audit.list_runs(RESULTS_DIR, CHAT_DIR, self.server.suite_of, index=self._index())
             self._send_json({
                 "agents": [self._serialize_agent_entry(spec, runs) for spec in specs],
                 "capabilities": list(ALL_CAPABILITIES),
+                "errors": errors,
             })
         elif path == "/api/jobs":
             self._send_json({"jobs": self.server.list_jobs()})

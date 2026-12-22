@@ -1024,6 +1024,30 @@ class TestMCPServerE2E(unittest.TestCase):
         self.assertFalse(is_err, listed)
         self.assertEqual(listed["count"], 4)
 
+    def test_manage_agent_reports_broken_config_file_without_crashing(self) -> None:
+        """手改坏的 agents/*.yaml：list 照常返回并在 errors 里报告；定向 get / run_eval 报错并指出文件。"""
+        agents_dir = self.tmp_root / "agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        (agents_dir / "broken_bot.yaml").write_text("id: broken_bot\nname: [unclosed\n", encoding="utf-8")
+
+        listed, is_err = self._manage({"action": "list"})
+        self.assertFalse(is_err, listed)
+        self.assertEqual(listed["count"], 0)
+        self.assertEqual([e["file"] for e in listed["errors"]], ["broken_bot.yaml"])
+        self.assertIn("broken_bot.yaml", listed["errors"][0]["message"])
+
+        payload, is_err = self._manage({"action": "get", "agent_id": "broken_bot"})
+        self.assertTrue(is_err, payload)
+        self.assertIn("broken_bot.yaml", payload["error"])
+
+        payload, is_err = self.client.call_tool("agentlens_run_eval", {"adapter": "broken_bot", "path": "cases"})
+        self.assertTrue(is_err, payload)
+        self.assertIn("broken_bot.yaml", payload["error"])
+
+        # 服务进程仍然存活
+        self.assertIsNone(self.client.proc.poll())
+        self.assertEqual(self.client.request("ping")["result"], {})
+
     def test_error_handling_keeps_server_alive(self) -> None:
         # 1. 未知工具
         payload, is_err = self.client.call_tool("nonexistent_tool", {})

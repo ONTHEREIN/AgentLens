@@ -450,8 +450,16 @@ class AgentRegistry:
 
     # -- 读接口 ------------------------------------------------------
 
-    def list_agents(self, *, include_disabled: bool = False) -> list[AgentSpec]:
+    def scan(
+        self, *, include_disabled: bool = True,
+    ) -> tuple[list[AgentSpec], list[dict[str, str]]]:
+        """读取 `agents/` 下的全部配置，返回 (可用的智能体, 解析失败的文件)。
+
+        单个文件损坏只影响它自己：跳过并在第二项里报告（`file` / `id` / `message`），
+        不让一个手改坏的 YAML 拖垮列表、审计台热加载与服务启动。
+        """
         with self._lock:
+            errors: list[dict[str, str]] = []
             if not self.agents_dir.exists():
                 specs = [s.model_copy(deep=True) for s in DEFAULT_BUILTIN_SPECS]
             else:
@@ -459,12 +467,21 @@ class AgentRegistry:
                     p for p in (*self.agents_dir.glob("*.yaml"), *self.agents_dir.glob("*.yml"))
                     if p.is_file()
                 )
-                specs = [self._load_yaml_spec(p) for p in files]
+                specs = []
+                for path in files:
+                    try:
+                        specs.append(self._load_yaml_spec(path))
+                    except RegistryError as exc:
+                        errors.append({"file": path.name, "id": path.stem, "message": exc.message})
             # 回退态与落盘态统一按 id 排序：首次写入前后列表顺序不跳变
             specs.sort(key=lambda s: s.id)
-            if include_disabled:
-                return specs
-            return [s for s in specs if s.enabled]
+            if not include_disabled:
+                specs = [s for s in specs if s.enabled]
+            return specs, errors
+
+    def list_agents(self, *, include_disabled: bool = False) -> list[AgentSpec]:
+        """列出可用的智能体；解析失败的文件会被跳过，详情用 `scan()` 取。"""
+        return self.scan(include_disabled=include_disabled)[0]
 
     def get_agent(self, agent_id: str) -> AgentSpec | None:
         if not agent_id or not AGENT_ID_RE.match(agent_id):

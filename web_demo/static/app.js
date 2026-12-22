@@ -2041,7 +2041,7 @@
 
   async function settingsModal(initialTab = "general") {
     let cfg;
-    let agentsData = { agents: [] };
+    let agentsData = { agents: [], errors: [] };
     try {
       [cfg, agentsData] = await Promise.all([api("/api/settings"), api("/api/agents")]);
     } catch (e) {
@@ -2051,6 +2051,8 @@
     let mode = cfg.mode === "live" ? "live" : "offline";
     let apiTab = "judge";
     let agents = agentsData.agents || [];
+    // 解析失败并被跳过的 agents/*.yaml：只提示，不提供界面删除（坏配置只可能是手工改出来的）
+    let agentErrors = agentsData.errors || [];
     const draft = {
       judge: { base_url: cfg.judge.base_url || "", model: cfg.judge.model || "", api_key: "" },
       agent: { base_url: cfg.agent.base_url || "", model: cfg.agent.model || "", api_key: "" },
@@ -2060,16 +2062,23 @@
       cache.delete("/api/agents");
       const res = await api("/api/agents");
       agents = res.agents || [];
+      agentErrors = res.errors || [];
     };
 
     function render() {
       const modalEl = $("#modal");
+      const brokenBadge = agentErrors.length ? `<span class="badge warn" title="${agentErrors.length} 个配置文件解析失败">!</span>` : "";
       const headTabs = `<div class="seg" id="setMainTab">
         <button type="button" data-maintab="general" class="${mainTab === "general" ? "on" : ""}">运行与 API</button>
-        <button type="button" data-maintab="agents" class="${mainTab === "agents" ? "on" : ""}">被测智能体<span class="n">${agents.length}</span></button>
+        <button type="button" data-maintab="agents" class="${mainTab === "agents" ? "on" : ""}">被测智能体<span class="n">${agents.length}</span>${brokenBadge}</button>
       </div>`;
 
       if (mainTab === "agents") {
+        const broken = agentErrors.length ? `<div class="agent-errors" role="alert">
+              <strong>${agentErrors.length} 个配置文件解析失败，已跳过</strong>
+              <div class="hint">请手动修复或删除对应文件后重新打开本页；其余智能体不受影响。</div>
+              <ul>${agentErrors.map((e) => `<li><code>agents/${esc(e.file)}</code>：${esc(e.message)}</li>`).join("")}</ul>
+            </div>` : "";
         const cards = agents.map((a) => {
           const tm = ADAPTER_TYPE_META[a.adapter_type] || { label: a.adapter_type, cls: "type-builtin" };
           const caps = (a.capabilities || []).map((c) => `<span class="chip">${esc(KIND_SHORT[c] || c)}</span>`).join("");
@@ -2119,6 +2128,7 @@
                 </div>
                 <button type="button" class="btn primary sm" id="agAddBtn">+ 新增智能体</button>
               </div>
+              ${broken}
               <div class="agent-list">${cards}</div>
             </div>
           </div>

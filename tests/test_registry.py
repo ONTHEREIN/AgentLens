@@ -335,14 +335,20 @@ class TestAgentRegistryOperations(unittest.TestCase):
             self.registry.update_agent("otel_bot", {"api_key": secret})
         self.assertNotIn(secret, upd_ctx.exception.message)
 
-        # 手工编辑的 YAML 里写了明文密钥：list 的报错同样不能把密钥吐给调用方
+        # 手工编辑的 YAML 里写了明文密钥：列目录会跳过它并报告原因，报告同样不能把密钥吐给调用方
         (self.root / "agents" / "hand_bot.yaml").write_text(
             "id: hand_bot\nname: Hand\nadapter_type: http\ncases_dir: cases/hand_bot\n"
             f"api_key: {secret}\nhttp:\n  base_url: https://api.example.com/v1\n  model: m1\n",
             encoding="utf-8",
         )
+        self.assertNotIn("hand_bot", [s.id for s in self.registry.list_agents()])
+        (hand_err,) = [e for e in self.registry.scan()[1] if e["id"] == "hand_bot"]
+        self.assertNotIn(secret, hand_err["message"])
+        self.assertIn("hand_bot.yaml", hand_err["message"])
+        self.assertIn("api_key", hand_err["message"])
+        # 定向读取这个坏文件：如实报错，同样不回显
         with self.assertRaises(RegistryError) as list_ctx:
-            self.registry.list_agents()
+            self.registry.get_agent("hand_bot")
         self.assertNotIn(secret, list_ctx.exception.message)
         self.assertIn("hand_bot.yaml", list_ctx.exception.message)
 
@@ -350,6 +356,44 @@ class TestAgentRegistryOperations(unittest.TestCase):
         with self.assertRaises(RegistryError) as probe_ctx:
             self.registry.test_http_config({**http_cfg, "api_key": secret})
         self.assertNotIn(secret, probe_ctx.exception.message)
+
+    def test_broken_config_file_is_skipped_and_reported(self) -> None:
+        """单个 agents/*.yaml 损坏只影响它自己：列表不被拖垮，坏文件被单独报告，定向读取如实报错。"""
+        self.registry.create_agent(self._otel_spec("good_bot"))
+        agents_dir = self.root / "agents"
+        broken = {
+            "syntax_bot.yaml": "id: syntax_bot\nname: [unclosed\n",
+            "shape_bot.yaml": "- not\n- a\n- mapping\n",
+            "schema_bot.yaml": "id: schema_bot\nadapter_type: telport\ncases_dir: cases/schema_bot\n",
+        }
+        for name, text in broken.items():
+            (agents_dir / name).write_text(text, encoding="utf-8")
+
+        specs, errors = self.registry.scan()
+        ids = [s.id for s in specs]
+        self.assertIn("good_bot", ids)
+        self.assertFalse({stem for stem in broken} & set(ids))
+        self.assertEqual([e["file"] for e in errors], sorted(broken))
+        self.assertEqual([e["id"] for e in errors], ["schema_bot", "shape_bot", "syntax_bot"])
+        for err in errors:
+            self.assertIn(err["file"], err["message"])
+        # list_agents 只返回可用对象，不抛错
+        self.assertEqual([s.id for s in self.registry.list_agents()], ids)
+
+        # 定向读取坏文件：如实报错并指出文件
+        for agent_id in ("syntax_bot", "shape_bot", "schema_bot"):
+            with self.subTest(agent_id=agent_id):
+                with self.assertRaises(RegistryError) as ctx:
+                    self.registry.get_agent(agent_id)
+                self.assertIn(f"{agent_id}.yaml", ctx.exception.message)
+
+        # 新增同名对象不会悄悄覆盖坏文件；坏文件只能手工修复或删除（注册表读不到它的 protected 标记）
+        with self.assertRaises(RegistryError):
+            self.registry.create_agent(self._otel_spec("syntax_bot"))
+        self.assertEqual((agents_dir / "syntax_bot.yaml").read_text(encoding="utf-8"), broken["syntax_bot.yaml"])
+        with self.assertRaises(RegistryError):
+            self.registry.delete_agent("schema_bot")
+        self.assertTrue((agents_dir / "schema_bot.yaml").is_file())
 
     def test_create_http_agent_secret_isolation_and_permissions(self) -> None:
         spec = AgentSpec(

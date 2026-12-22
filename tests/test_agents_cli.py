@@ -265,6 +265,31 @@ class AgentsCliTest(unittest.TestCase):
 
     # -- 用例 ------------------------------------------------------------
 
+    def test_broken_config_file_is_skipped_with_warning(self) -> None:
+        """手改坏的 agents/*.yaml：list 照常输出并告警；show / run 指到它时给出明确错误而不是 traceback。"""
+        self.add_http_bot("good_bot", base_url="http://127.0.0.1:9/v1")
+        (self.root / "agents" / "broken_bot.yaml").write_text(
+            "id: broken_bot\nname: [unclosed\n", encoding="utf-8",
+        )
+
+        # --json：stdout 仍是只含可用对象的合法 JSON，告警走 stderr
+        code, out, err = self.agents("list", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            [a["id"] for a in json.loads(out)],
+            ["campus_copilot", "dsh", "good_bot", "library", "onegzus"],
+        )
+        self.assertIn("agents/broken_bot.yaml 解析失败", err)
+        self.assertNotIn("解析失败", out)
+
+        # 普通模式：告警跟在列表后面
+        self.assertIn("broken_bot.yaml 解析失败", self.ok(self.agents("list")))
+
+        # show / run：指出文件，退出码 2
+        self.rejected(self.agents("show", "broken_bot"), "broken_bot.yaml")
+        self.rejected(self.run_eval("--adapter", "broken_bot"), "broken_bot.yaml")
+        self.assertNotIn("Traceback", self.agents("show", "broken_bot")[2])
+
     def test_list_falls_back_to_builtins_and_json_output_is_redacted(self) -> None:
         # agents/ 不存在：回退内置 4 对象，只读命令不在磁盘上创建 agents/
         out = self.ok(self.agents("list"))

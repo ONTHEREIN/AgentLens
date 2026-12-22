@@ -169,7 +169,11 @@ def _repro_command(
 def cmd_run(args: argparse.Namespace, console: Console) -> int:
     root = Path(args.root).resolve() if getattr(args, "root", None) else ROOT
     registry = AgentRegistry(root)
-    spec = registry.get_agent(args.adapter)
+    try:
+        spec = registry.get_agent(args.adapter)
+    except RegistryError as exc:
+        console.print(f"[red]读取智能体配置失败[/red] {escape(str(exc))}")
+        return 2
 
     if spec is not None and not spec.enabled:
         console.print(f"[red]智能体已停用[/red] {spec.id}（请先执行 `agentlens agents enable {spec.id}`）")
@@ -583,26 +587,35 @@ def _parse_csv(raw: str | None) -> list[str] | None:
 
 def cmd_agents_list(args: argparse.Namespace, console: Console) -> int:
     registry = AgentRegistry(Path(args.root))
-    specs = registry.list_agents(include_disabled=args.all)
+    specs, errors = registry.scan(include_disabled=args.all)
     if args.json:
         print(json.dumps([registry.serialize_agent(s) for s in specs], ensure_ascii=False, indent=2))
-        return 0
-    if not specs:
+    elif not specs:
         console.print("[dim]暂无已注册的被测智能体[/dim]")
-        return 0
-    for s in specs:
-        status = "[green]enabled[/green]" if s.enabled else "[yellow]disabled[/yellow]"
-        prot = " · protected" if s.protected else ""
-        console.print(
-            f"  [bold]{s.id}[/bold]  {s.name}  ({s.adapter_type}{prot})  {status}  "
-            f"cases={s.cases_dir}  profile={s.judge_profile}"
-        )
+    else:
+        for s in specs:
+            status = "[green]enabled[/green]" if s.enabled else "[yellow]disabled[/yellow]"
+            prot = " · protected" if s.protected else ""
+            console.print(
+                f"  [bold]{s.id}[/bold]  {s.name}  ({s.adapter_type}{prot})  {status}  "
+                f"cases={s.cases_dir}  profile={s.judge_profile}"
+            )
+    for err in errors:
+        line = f"agents/{err['file']} 解析失败，已跳过：{err['message']}"
+        if args.json:
+            print(line, file=sys.stderr)
+        else:
+            console.print(f"[yellow]{escape(line)}[/yellow]")
     return 0
 
 
 def cmd_agents_show(args: argparse.Namespace, console: Console) -> int:
     registry = AgentRegistry(Path(args.root))
-    spec = registry.get_agent(args.id)
+    try:
+        spec = registry.get_agent(args.id)
+    except RegistryError as exc:
+        console.print(f"[red]读取智能体配置失败[/red] {escape(str(exc))}")
+        return 2
     if spec is None:
         console.print(f"[red]未找到智能体[/red] {args.id}")
         return 2

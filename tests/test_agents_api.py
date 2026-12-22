@@ -652,6 +652,60 @@ class AgentsApiTest(unittest.TestCase):
             judge_srv.shutdown()
             judge_srv.server_close()
 
+    def test_broken_config_file_never_breaks_startup_or_listing(self) -> None:
+        """手改坏的 agents/*.yaml：服务照常启动与热加载；列表接口返回 200 并在 errors 里报告。"""
+        broken = self.tmp_root / "agents" / "broken_bot.yaml"
+        broken.write_text("id: broken_bot\nname: [unclosed\n", encoding="utf-8")
+
+        # 启动路径（以注册表热加载构造服务端）不受影响，坏文件对应的对象只是缺席
+        second = web_server.AgentLensHTTPServer(
+            ("127.0.0.1", 0), None,
+            loops_dir=self.tmp_root / "reviews" / "loops-startup",
+            judge_env=self.tmp_root / ".env.judge", agent_env=self.tmp_root / ".env.agent",
+            auth_db=self.tmp_root / "auth-startup.db", index_db=self.tmp_root / "index-startup.db",
+            registry=self.registry,
+        )
+        try:
+            self.assertNotIn("broken_bot", second.suites)
+            self.assertEqual([e["file"] for e in second.registry_errors], ["broken_bot.yaml"])
+        finally:
+            second.server_close()
+
+        # 任意一次增删改都会触发热加载：同样不受影响
+        self._write_replay_fixture("probe_bot", "probe_bot：你好")
+        st, _ = self._request("POST", "/api/agents", {
+            "id": "probe_bot",
+            "name": "热加载探针",
+            "adapter_type": "http",
+            "cases_dir": "cases/probe_bot",
+            "recordings_dir": "recordings/probe_bot",
+            "capabilities": ["generate"],
+            "http": {"base_url": "http://127.0.0.1:9/v1", "model": "gpt-4.1-mini"},
+        })
+        self.assertEqual(st, 201)
+        self.assertNotIn("broken_bot", self.httpd.suites)
+        self.assertEqual([e["file"] for e in self.httpd.registry_errors], ["broken_bot.yaml"])
+
+        st, listed = self._request("GET", "/api/agents")
+        self.assertEqual(st, 200)
+        self.assertEqual([e["file"] for e in listed["errors"]], ["broken_bot.yaml"])
+        self.assertIn("broken_bot.yaml", listed["errors"][0]["message"])
+        agent_ids = [a["id"] for a in listed["agents"]]
+        self.assertNotIn("broken_bot", agent_ids)
+        self.assertIn("probe_bot", agent_ids)
+        st, _ = self._request("GET", "/api/overview")
+        self.assertEqual(st, 200)
+
+        # 修好文件后：错误消失，对象出现
+        broken.write_text(
+            "id: broken_bot\nname: 修好了\nadapter_type: otel\ncases_dir: cases/campus_copilot\n",
+            encoding="utf-8",
+        )
+        st, listed = self._request("GET", "/api/agents")
+        self.assertEqual(st, 200)
+        self.assertEqual(listed["errors"], [])
+        self.assertIn("broken_bot", [a["id"] for a in listed["agents"]])
+
     def test_protected_delete_blocked_and_safe_cleanup(self) -> None:
         # protected 对象禁删
         st, data = self._request("DELETE", "/api/agents/campus_copilot", {})

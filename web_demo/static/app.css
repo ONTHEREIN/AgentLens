@@ -465,6 +465,9 @@ textarea { width: 100%; min-height: 64px; border: 1px solid var(--border); borde
 .btn.danger { color: var(--fail); border-color: var(--fail); background: var(--bg); }
 .btn.danger:hover:not(:disabled) { background: var(--fail-soft); }
 .btn.danger:disabled { opacity: .45; cursor: not-allowed; }
+.agent-errors { border: 1px solid var(--fail); border-left-width: 3px; border-radius: var(--radius); background: var(--fail-soft); padding: 10px 12px; display: grid; gap: 6px; margin-bottom: 10px; font-size: 12.5px; }
+.agent-errors ul { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
+.agent-errors code { word-break: break-all; }
 .agent-list { display: grid; gap: 10px; }
 .agent-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; display: grid; gap: 8px; background: var(--bg); }
 .agent-card.disabled { opacity: .68; background: var(--bg-subtle); }

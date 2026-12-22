@@ -983,10 +983,11 @@ class AgentLensMCPServer:
         delete_results: bool = False,
     ) -> dict[str, Any]:
         if action == "list":
-            specs = self.registry.list_agents(include_disabled=True)
+            specs, errors = self.registry.scan(include_disabled=True)
             return {
                 "count": len(specs),
                 "agents": [self.registry.serialize_agent(s) for s in specs],
+                "errors": errors,
             }
 
         if action == "get":
