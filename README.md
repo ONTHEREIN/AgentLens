@@ -232,4 +232,4 @@ AgentLens/
 | M4 能交付 | 11/9–11/12 | ✅ HTML 报告 · compare 门禁 · 缺陷清单 13 条 · D-012 修复验收 |
 | M5 材料化 | 11/12–11/15 | ✅ 审计台重设计 · 两类外部智能体接入示例（`library` + `dsh`）· 作品介绍文档 |
 | M6 封板与平台演进 | 12/15–12/18 | ✅ 提交包组装校验 · 账号与 RBAC · 通用故障注入/裁判 · OTel 导入 · SQLite 索引 · Agent 注册表 · MCP Server |
-| M7 跨平台桌面端 | 12/22 | 🚧 Tauri v2 壳 + 内置 Python 运行时 + 双平台 CI（macOS `.dmg` 已编通，Windows 收尾联调中） |
+| M7 跨平台桌面端 | 12/22 | ✅ Tauri v2 壳 + 内置 Python 运行时 + 双平台 CI（macOS `.dmg` 与 Windows `.msi`/`.exe` 均已出包） |
