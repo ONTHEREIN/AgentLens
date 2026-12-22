@@ -4,8 +4,7 @@
 「用的是哪个 profile」看两处可观测结果：mock 端点收到的提示词里有没有 campus 独有的时间上下文
 规则，以及写出的缓存记录里的 profile 字段。
 
-Web 端（/api/run）的同名断言在 tests/test_agents_api.py 里，钉为 expectedFailure：server.py 的
-execute_run 没有把注册表 judge_profile 传给 runner.run。
+Web 端（/api/run）的同名断言在 tests/test_agents_api.py 里。
 """
 
 from __future__ import annotations

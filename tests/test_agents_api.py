@@ -495,48 +495,25 @@ class AgentsApiTest(unittest.TestCase):
         self.assertTrue((self.tmp_root / "cases" / "replay_bot").is_dir())
         self.assertTrue((self.tmp_root / "recordings" / "replay_bot").is_dir())
 
-    @unittest.expectedFailure
     def test_web_run_uses_registry_judge_profile(self) -> None:
-        """已知缺陷（2026-12-22 验证时发现，修复点在 web_demo/server.py，不归本会话改）：
-        /api/run 调 runner.run() 时没有带入注册表的 judge_profile，固定用默认 campus。
-        CLI（tests/test_agents_judge_profile.py）与 MCP 都会带入注册表的值，于是同一个对象从
-        Web 跑和从 CLI / MCP 跑，LLM 裁判用的 Profile 不一致；对象卡片上显示的「裁判 general」在
-        Web 端并不生效。修好后删除本装饰器。
-        """
+        """/api/run 按注册表配置的 judge_profile 裁判，与 CLI / MCP 一致：对象卡片上写的规则在 Web 端生效。"""
         import agentlens.judge.llm as judge_llm
         import agentlens.runner as runner
 
-        captured: list[dict] = []
-
-        class _JudgeHandler(BaseHTTPRequestHandler):
-            def log_message(self, fmt: str, *args) -> None:
-                return
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                captured.append(json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8")))
-                body = json.dumps({
-                    "id": "chatcmpl-judge-mock",
-                    "model": "mock-judge",
-                    "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                        "role": "assistant",
-                        "content": json.dumps({"faithful": True, "score": 5, "issues": []}),
-                    }}],
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        judge_srv = HTTPServer(("127.0.0.1", 0), _JudgeHandler)
-        judge_thread = threading.Thread(target=judge_srv.serve_forever, daemon=True)
-        judge_thread.start()
+        judge_srv, judge_requests = _start_mock_judge()
         cache_dir = self.tmp_root / "judge-cache"
         config = judge_llm.JudgeConfig(
             api_key="sk-mock-judge", model="mock-judge",
             base_url=f"http://127.0.0.1:{judge_srv.server_address[1]}/v1",
         )
+
+        def _run_and_traces() -> list[dict]:
+            st, job = self._request("POST", "/api/run", {"suite": "judge_bot", "llm_judge": True})
+            self.assertEqual(st, 202, job)
+            job = self._wait_job(job["job_id"])
+            self.assertEqual(job["status"], "completed", job)
+            path = self.tmp_root / "results" / job["run_id"] / "traces.jsonl"
+            return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         try:
             # 用例要先于注册存在：reload_suites() 在新增时读取用例目录
             self._write_replay_fixture("judge_bot", "judge_bot：今天的高数课在哪个教室")
@@ -555,24 +532,37 @@ class AgentsApiTest(unittest.TestCase):
             _, listed = self._request("GET", "/api/agents")
             self.assertEqual({a["id"]: a for a in listed["agents"]}["judge_bot"]["judge_profile"], "general")
 
-            # 裁判配置指向本地 mock，缓存目录指向临时目录：不触网、不写仓库 judgements/
+            # 在线模式（未命中缓存才调用裁判）：裁判配置指向本地 mock，缓存目录指向临时目录，
+            # 不触网、不写仓库 judgements/
+            self.httpd.runtime_mode = "live"
             with (
                 mock.patch.object(runner, "CACHE_DIR", cache_dir),
                 mock.patch.object(judge_llm.JudgeConfig, "load", return_value=config),
             ):
-                st, job = self._request("POST", "/api/run", {"suite": "judge_bot", "llm_judge": True})
-                self.assertEqual(st, 202, job)
-                job = self._wait_job(job["job_id"])
-                self.assertEqual(job["status"], "completed", job)
+                _run_and_traces()
 
-            self.assertEqual(len(captured), 1, "LLM 裁判应恰好被调用一次")
-            self.assertIn("judge_bot：今天的高数课在哪个教室", captured[0]["messages"][1]["content"])
+            self.assertEqual(len(judge_requests), 1, "LLM 裁判应恰好被调用一次")
+            self.assertIn("judge_bot：今天的高数课在哪个教室", judge_requests[0]["messages"][1]["content"])
+            self.assertNotIn("时间上下文以材料中的", judge_requests[0]["messages"][1]["content"], "不应带上 campus 独有规则")
             (record,) = [json.loads(p.read_text(encoding="utf-8")) for p in cache_dir.glob("*.json")]
             self.assertEqual(record["profile"], "general")
+
+            # 回到离线模式：按同一 profile 命中刚写入的缓存——不加载裁判配置、不联网、不降级
+            self.httpd.runtime_mode = "offline"
+            with (
+                mock.patch.object(runner, "CACHE_DIR", cache_dir),
+                mock.patch.object(
+                    judge_llm.JudgeConfig, "load",
+                    side_effect=AssertionError("离线模式不得加载裁判配置"),
+                ),
+            ):
+                traces = _run_and_traces()
+            self.assertEqual(len(judge_requests), 1)
+            self.assertFalse(any(t["verdict"]["judge_degraded"] for t in traces))
         finally:
+            self.httpd.runtime_mode = "offline"
             judge_srv.shutdown()
             judge_srv.server_close()
-            judge_thread.join(timeout=2)
 
     def test_offline_run_judges_from_cache_only_and_never_calls_the_judge(self) -> None:
         """离线模式下 LLM 裁判只查缓存：不加载裁判配置、不联网，未命中只标记降级；在线模式未命中才调用。"""

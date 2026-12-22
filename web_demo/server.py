@@ -561,6 +561,7 @@ def execute_run(
     llm_judge: bool,
     name: str | None = None,
     *,
+    judge_profile: str = "campus",
     judge_cache_only: bool = False,
     on_progress: Callable[[int, int, str, bool], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -571,13 +572,13 @@ def execute_run(
         with RUN_LOCK:
             result = run(
                 chosen, adapter, out_dir=RESULTS_DIR, seed=42, llm_judge=llm_judge, name=name,
-                judge_cache_only=judge_cache_only,
+                judge_profile=judge_profile, judge_cache_only=judge_cache_only,
                 on_progress=on_progress, cancel_event=cancel_event,
             )
     else:
         result = run(
             chosen, adapter, out_dir=RESULTS_DIR, seed=42, llm_judge=llm_judge, name=name,
-            judge_cache_only=judge_cache_only,
+            judge_profile=judge_profile, judge_cache_only=judge_cache_only,
             on_progress=on_progress, cancel_event=cancel_event,
         )
     return {"run_id": result.run_id}
@@ -593,6 +594,7 @@ def _run_job_worker(
     llm_judge: bool,
     name: str | None,
     judge_cache_only: bool = False,
+    judge_profile: str = "campus",
 ) -> None:
     with RUN_LOCK:
         if cancel_event.is_set():
@@ -622,6 +624,7 @@ def _run_job_worker(
                 selected,
                 llm_judge=llm_judge,
                 name=name,
+                judge_profile=judge_profile,
                 judge_cache_only=judge_cache_only,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
@@ -1584,6 +1587,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         llm_judge = bool(payload.get("llm_judge", True))
         # 离线模式下「快速离线体检」承诺零联网：LLM 裁判只查本地缓存，未命中只标记降级
         judge_cache_only = self.server.runtime_mode != "live"
+        # 注册表里配置的裁判规则（显式传入 suites 的旧式服务端没有这一项，沿用 campus）
+        judge_profile = suite_meta.get("judge_profile") or "campus"
         agent_id = suite_meta.get("agent_id") or suite_meta.get("target") or suite
         try:
             if self.server.suites_from_registry and self.server.registry.get_agent(agent_id) is not None:
@@ -1614,7 +1619,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         )
         worker = threading.Thread(
             target=_run_job_worker,
-            args=(self.server, job["job_id"], cancel_event, suite_cases, adapter, selected, llm_judge, name, judge_cache_only),
+            args=(self.server, job["job_id"], cancel_event, suite_cases, adapter, selected, llm_judge, name, judge_cache_only, judge_profile),
             daemon=True,
         )
         worker.start()
