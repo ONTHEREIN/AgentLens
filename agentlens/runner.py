@@ -200,6 +200,7 @@ def run(
     llm_judge: bool = False,
     judge_profile: str = "campus",
     judges: list[str] | None = None,
+    judge_cache_only: bool = False,
     name: str | None = None,
     on_progress: Callable[[int, int, str, bool], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -207,7 +208,8 @@ def run(
     run_id = new_run_id()
     with _run_dir_guard(out_dir, run_id) as run_dir:
         result = RunResult(run_id=run_id, out_dir=run_dir, name=(name or "").strip() or None)
-        judge_config = JudgeConfig.load() if llm_judge else None
+        # judge_cache_only：LLM 裁判只命中 judgements/ 缓存，未命中不联网，只标记 judge_degraded
+        judge_config = JudgeConfig.load() if (llm_judge and not judge_cache_only) else None
         active_plugins = _resolve_judge_plugins(judge_profile, judges) if llm_judge else []
         total = len(cases) * repeat
         done = 0

@@ -1,4 +1,4 @@
-"""注册表 judge_profile 与 LLM 裁判的联动（CLI / MCP），全程离线。
+"""注册表 judge_profile 与 LLM 裁判的联动（CLI / MCP），以及「只查缓存」模式，全程离线。
 
 裁判模型用本地 mock 端点替代（不触网），裁判缓存目录指向临时目录（不写仓库 judgements/）。
 「用的是哪个 profile」看两处可观测结果：mock 端点收到的提示词里有没有 campus 独有的时间上下文
@@ -188,8 +188,28 @@ class RegistryJudgeProfileTest(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
             code = cli_main(argv)
+        self.last_output = buf.getvalue()
         self.assertEqual(code, 0, buf.getvalue())
         return code
+
+    def _latest_run_traces(self) -> list[dict[str, Any]]:
+        """最近一次运行落盘的 trace（结果目录与 CLI / MCP 的输出目录相同）。"""
+        files = sorted((self.root / "results").glob("*/traces.jsonl"), key=lambda p: p.stat().st_mtime_ns)
+        self.assertTrue(files, "还没有任何运行落盘")
+        lines = files[-1].read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines if line.strip()]
+
+    @contextlib.contextmanager
+    def _cache_only_guard(self) -> Iterator[None]:
+        """缓存目录指向临时目录；裁判配置一旦被加载就直接报错，用来证明「只查缓存」不联网。"""
+        with (
+            mock.patch.object(runner, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(
+                judge_llm.JudgeConfig, "load",
+                side_effect=AssertionError("只查缓存模式不得加载裁判配置"),
+            ),
+        ):
+            yield
 
     # -- 用例 ------------------------------------------------------------
 
@@ -265,6 +285,59 @@ class RegistryJudgeProfileTest(unittest.TestCase):
             requests_before = len(self.judge.requests)
             server.tool_run_eval(adapter="general_bot", llm_judge=False)
             self.assertEqual(len(self.judge.requests), requests_before)
+
+    # -- 只查缓存 ---------------------------------------------------------
+
+    def test_cli_judge_cache_only_never_loads_config_nor_calls_endpoint(self) -> None:
+        self._add_agent("general_bot", profile="general")
+
+        # 缓存为空 + 只查缓存：不加载裁判配置、不请求端点、不写缓存，条目只标记降级
+        with self._cache_only_guard():
+            self._cli_run("general_bot", "--llm-judge", "--judge-cache-only")
+        self.assertEqual(self.judge.requests, [])
+        self.assertEqual(self._cache_records(), [])
+        self.assertIn("LLM 裁判降级 1 条", self.last_output)
+        self.assertIn("只查缓存模式", self.last_output)
+        self.assertIn("--judge-cache-only", self.last_output)  # 复现命令保留该参数
+        (trace,) = self._latest_run_traces()
+        self.assertTrue(trace["verdict"]["judge_degraded"])
+        self.assertEqual([c for c in trace["verdict"]["checks"] if c["check"] == "llm_faithfulness"], [])
+
+        with self._offline_judge():
+            # 不带该参数：未命中即请求裁判模型并写出缓存
+            self._cli_run("general_bot", "--llm-judge")
+            self.assertEqual(len(self.judge.requests), 1)
+            self.assertNotIn("LLM 裁判降级", self.last_output)
+            self.assertNotIn("--judge-cache-only", self.last_output)
+            (trace,) = self._latest_run_traces()
+            self.assertFalse(trace["verdict"]["judge_degraded"])
+            self.assertEqual(len([c for c in trace["verdict"]["checks"] if c["check"] == "llm_faithfulness"]), 1)
+
+        # 再以只查缓存模式重跑：命中刚写出的缓存，不联网也不降级
+        with self._cache_only_guard():
+            self._cli_run("general_bot", "--llm-judge", "--judge-cache-only")
+        self.assertEqual(len(self.judge.requests), 1)
+        self.assertNotIn("LLM 裁判降级", self.last_output)
+        self.assertEqual(len(self._cache_records()), 1)
+        (trace,) = self._latest_run_traces()
+        self.assertFalse(trace["verdict"]["judge_degraded"])
+
+    def test_mcp_judge_cache_only_never_loads_config_nor_calls_endpoint(self) -> None:
+        self._add_agent("general_bot", profile="general")
+        server = AgentLensMCPServer(root=self.root, index_db=self.root / ".local" / "index.db")
+
+        with self._cache_only_guard():
+            server.tool_run_eval(adapter="general_bot", llm_judge=True, judge_cache_only=True)
+        self.assertEqual(self.judge.requests, [])
+        self.assertEqual(self._cache_records(), [])
+        (trace,) = self._latest_run_traces()
+        self.assertTrue(trace["verdict"]["judge_degraded"])
+
+        # 默认不带该参数：行为不变，未命中即请求裁判模型
+        with self._offline_judge():
+            server.tool_run_eval(adapter="general_bot", llm_judge=True)
+        self.assertEqual(len(self.judge.requests), 1)
+        self.assertEqual(len(self._cache_records()), 1)
 
 
 if __name__ == "__main__":

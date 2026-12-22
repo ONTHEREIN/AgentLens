@@ -53,6 +53,36 @@ class _MockOpenAIHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def _start_mock_judge() -> tuple[HTTPServer, list[dict]]:
+    """本地最小裁判端点（OpenAI 兼容）：记录收到的请求体，固定回复「忠实，5 分」。不触网。"""
+    requests: list[dict] = []
+
+    class _JudgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            requests.append(json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8")))
+            body = json.dumps({
+                "id": "chatcmpl-judge-mock",
+                "model": "mock-judge",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant",
+                    "content": json.dumps({"faithful": True, "score": 5, "issues": []}),
+                }}],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _JudgeHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, requests
+
+
 class AgentsApiTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -543,6 +573,84 @@ class AgentsApiTest(unittest.TestCase):
             judge_srv.shutdown()
             judge_srv.server_close()
             judge_thread.join(timeout=2)
+
+    def test_offline_run_judges_from_cache_only_and_never_calls_the_judge(self) -> None:
+        """离线模式下 LLM 裁判只查缓存：不加载裁判配置、不联网，未命中只标记降级；在线模式未命中才调用。"""
+        import agentlens.judge.llm as judge_llm
+        import agentlens.runner as runner
+
+        judge_srv, judge_requests = _start_mock_judge()
+        cache_dir = self.tmp_root / "judge-cache"
+        config = judge_llm.JudgeConfig(
+            api_key="sk-mock-judge", model="mock-judge",
+            base_url=f"http://127.0.0.1:{judge_srv.server_address[1]}/v1",
+        )
+
+        def _run_and_traces() -> tuple[dict, list[dict]]:
+            st, job = self._request("POST", "/api/run", {"suite": "cache_bot", "llm_judge": True})
+            self.assertEqual(st, 202, job)
+            job = self._wait_job(job["job_id"])
+            self.assertEqual(job["status"], "completed", job)
+            lines = (self.tmp_root / "results" / job["run_id"] / "traces.jsonl").read_text(encoding="utf-8").splitlines()
+            return job, [json.loads(line) for line in lines if line.strip()]
+
+        try:
+            self._write_replay_fixture("cache_bot", "cache_bot：今天的高数课在哪个教室")
+            st, _ = self._request("POST", "/api/agents", {
+                "id": "cache_bot",
+                "name": "离线裁判探针",
+                "adapter_type": "http",
+                "cases_dir": "cases/cache_bot",
+                "recordings_dir": "recordings/cache_bot",
+                "capabilities": ["generate"],
+                "judge_profile": "general",
+                "http": {"base_url": "http://127.0.0.1:9/v1", "model": "gpt-4.1-mini"},
+            })
+            self.assertEqual(st, 201)
+
+            # 离线模式（默认）+ 缓存为空：裁判配置一旦被加载就直接报错，证明「零联网」不靠运气
+            with (
+                mock.patch.object(runner, "CACHE_DIR", cache_dir),
+                mock.patch.object(
+                    judge_llm.JudgeConfig, "load",
+                    side_effect=AssertionError("离线模式不得加载裁判配置"),
+                ),
+            ):
+                job, traces = _run_and_traces()
+                # 按需裁判（追踪详情）在离线模式下同样不加载配置
+                st, _ = self._request("GET", f"/api/trace?run={job['run_id']}&case={traces[0]['case_id']}")
+                self.assertEqual(st, 200)
+            self.assertEqual(judge_requests, [])
+            self.assertEqual(list(cache_dir.glob("*.json")), [])
+            self.assertTrue(traces and all(t["verdict"]["judge_degraded"] for t in traces))
+
+            # 在线模式：未命中缓存才调用裁判模型，并写出缓存
+            self.httpd.runtime_mode = "live"
+            with (
+                mock.patch.object(runner, "CACHE_DIR", cache_dir),
+                mock.patch.object(judge_llm.JudgeConfig, "load", return_value=config),
+            ):
+                _, traces = _run_and_traces()
+            self.assertEqual(len(judge_requests), 1)
+            self.assertEqual(len(list(cache_dir.glob("*.json"))), 1)
+            self.assertFalse(any(t["verdict"]["judge_degraded"] for t in traces))
+
+            # 回到离线模式：命中刚写入的缓存，既不联网也不降级
+            self.httpd.runtime_mode = "offline"
+            with (
+                mock.patch.object(runner, "CACHE_DIR", cache_dir),
+                mock.patch.object(
+                    judge_llm.JudgeConfig, "load",
+                    side_effect=AssertionError("离线模式不得加载裁判配置"),
+                ),
+            ):
+                _, traces = _run_and_traces()
+            self.assertEqual(len(judge_requests), 1)
+            self.assertFalse(any(t["verdict"]["judge_degraded"] for t in traces))
+        finally:
+            self.httpd.runtime_mode = "offline"
+            judge_srv.shutdown()
+            judge_srv.server_close()
 
     def test_protected_delete_blocked_and_safe_cleanup(self) -> None:
         # protected 对象禁删

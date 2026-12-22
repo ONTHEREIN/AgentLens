@@ -138,6 +138,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "default": None,
                         "description": "LLM 裁判 Domain Profile 名称或 YAML 路径（省略时优先使用注册表配置，回退 campus）。LLM judge profile.",
                     },
+                    "judge_cache_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "LLM 裁判只命中 judgements/ 缓存，未命中不联网、只标记降级（配合 llm_judge，离线 / CI 用）。Judge from cache only; never call the API.",
+                    },
                     "record_dir": {
                         "type": ["string", "null"],
                         "default": None,
@@ -627,6 +632,7 @@ class AgentLensMCPServer:
         name: str | None = None,
         llm_judge: bool = False,
         judge_profile: str | None = None,
+        judge_cache_only: bool = False,
         record_dir: str | None = None,
         html: bool = False,
     ) -> dict[str, Any]:
@@ -680,6 +686,7 @@ class AgentLensMCPServer:
             repeat=repeat,
             llm_judge=llm_judge,
             judge_profile=resolved_profile,
+            judge_cache_only=bool(judge_cache_only),
             name=name,
         )
 

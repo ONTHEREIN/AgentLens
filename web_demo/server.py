@@ -561,6 +561,7 @@ def execute_run(
     llm_judge: bool,
     name: str | None = None,
     *,
+    judge_cache_only: bool = False,
     on_progress: Callable[[int, int, str, bool], None] | None = None,
     cancel_event: threading.Event | None = None,
     acquire_lock: bool = True,
@@ -570,11 +571,13 @@ def execute_run(
         with RUN_LOCK:
             result = run(
                 chosen, adapter, out_dir=RESULTS_DIR, seed=42, llm_judge=llm_judge, name=name,
+                judge_cache_only=judge_cache_only,
                 on_progress=on_progress, cancel_event=cancel_event,
             )
     else:
         result = run(
             chosen, adapter, out_dir=RESULTS_DIR, seed=42, llm_judge=llm_judge, name=name,
+            judge_cache_only=judge_cache_only,
             on_progress=on_progress, cancel_event=cancel_event,
         )
     return {"run_id": result.run_id}
@@ -589,6 +592,7 @@ def _run_job_worker(
     selected: list[str],
     llm_judge: bool,
     name: str | None,
+    judge_cache_only: bool = False,
 ) -> None:
     with RUN_LOCK:
         if cancel_event.is_set():
@@ -618,6 +622,7 @@ def _run_job_worker(
                 selected,
                 llm_judge=llm_judge,
                 name=name,
+                judge_cache_only=judge_cache_only,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
                 acquire_lock=False,
@@ -779,6 +784,10 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                 store.sync()
             except Exception:
                 pass
+
+    def judge_config(self) -> JudgeConfig | None:
+        """离线模式下裁判只查缓存：不加载配置，未命中即标记降级，保证离线运行不联网。"""
+        return JudgeConfig.load() if self.runtime_mode == "live" else None
 
     def server_close(self) -> None:
         try:
@@ -1002,7 +1011,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return None
         chat = audit.chat_file(CHAT_DIR, run_id)
         if chat is not None:
-            return audit.chat_detail(chat, JudgeConfig.load())
+            return audit.chat_detail(chat, self.server.judge_config())
         run_dir = self._run_dir(run_id)
         return None if run_dir is None else audit.run_detail(run_dir, self.server.case_index, self.server.suite_of)
 
@@ -1219,7 +1228,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_json({"conversations": audit.conversations(CHAT_DIR)})
         elif path.startswith("/api/chats/"):
             cid = path.removeprefix("/api/chats/")
-            detail = audit.conversation_detail(CHAT_DIR, cid, JudgeConfig.load()) if RUN_ID.match(cid) else None
+            detail = audit.conversation_detail(CHAT_DIR, cid, self.server.judge_config()) if RUN_ID.match(cid) else None
             if detail is None:
                 self._send_error_json("会话不存在", 404)
                 return
@@ -1233,7 +1242,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             query = parse_qs(url.query)
             run_id, case_id = ((query.get(k) or [""])[0] for k in ("run", "case"))
             row = audit.trace_row(
-                RESULTS_DIR, CHAT_DIR, run_id, case_id, self.server.case_index, JudgeConfig.load(),
+                RESULTS_DIR, CHAT_DIR, run_id, case_id, self.server.case_index, self.server.judge_config(),
                 index=self._index(),
             ) if RUN_ID.match(run_id) and case_id else None
             if row is None:
@@ -1562,6 +1571,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
         live_record = self.server.runtime_mode == "live" and bool(payload.get("record", False))
         llm_judge = bool(payload.get("llm_judge", True))
+        # 离线模式下「快速离线体检」承诺零联网：LLM 裁判只查本地缓存，未命中只标记降级
+        judge_cache_only = self.server.runtime_mode != "live"
         agent_id = suite_meta.get("agent_id") or suite_meta.get("target") or suite
         try:
             if self.server.suites_from_registry and self.server.registry.get_agent(agent_id) is not None:
@@ -1592,7 +1603,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         )
         worker = threading.Thread(
             target=_run_job_worker,
-            args=(self.server, job["job_id"], cancel_event, suite_cases, adapter, selected, llm_judge, name),
+            args=(self.server, job["job_id"], cancel_event, suite_cases, adapter, selected, llm_judge, name, judge_cache_only),
             daemon=True,
         )
         worker.start()

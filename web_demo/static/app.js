@@ -1909,7 +1909,7 @@
         <div style="display:grid;gap:10px;margin-top:10px">
           <label>用例集<select class="select" id="nrSuite">${S.catalog.suites.map((s) => `<option value="${s.id}" ${s.id === defSuite ? "selected" : ""}>${esc(s.short)} · ${s.cases} 条${s.injected ? "（测裁判）" : ""}</option>`).join("")}</select></label>
           <label>名称<input class="search" id="nrName" placeholder="可选（如 v3），命名后计入正式结论" maxlength="32"></label>
-          <label class="check"><input type="checkbox" id="nrLlm" ${S.catalog.judge_configured ? "checked" : "disabled"}> LLM 忠实度裁判${S.catalog.judge_configured ? (isLive ? "（优先缓存，未命中时调用在线 API）" : "（离线优先命中本地缓存）") : "（未配置 API，可在设置中接入）"}</label>
+          <label class="check"><input type="checkbox" id="nrLlm" ${S.catalog.judge_configured ? "checked" : "disabled"}> LLM 忠实度裁判${S.catalog.judge_configured ? (isLive ? "（优先缓存，未命中时调用在线 API）" : "（离线只查本地缓存，未命中的条目标记为降级）") : "（未配置 API，可在设置中接入）"}</label>
           ${isLive ? `<label class="check" id="nrRecWrap"><input type="checkbox" id="nrRecord"> 实时调用被测智能体 API 重新录制</label>` : ""}
         </div>
       </details>
@@ -1936,7 +1936,9 @@
         return;
       }
       if (!isLive) {
-        hint.textContent = `共 ${n} 条用例；当前为离线回放模式，仅回放本地录制，不调用被测模型。`;
+        hint.textContent = llmOn
+          ? `共 ${n} 条用例；离线回放模式不调用被测模型，LLM 裁判只查本地缓存，未命中的条目仅有规则轨结论（标记为降级）。`
+          : `共 ${n} 条用例；当前为离线回放模式，仅回放本地录制，不调用被测模型。`;
       } else if (recOn && llmOn) {
         hint.textContent = `共 ${n} 条用例；在线模式将实时调用被测智能体 API 重新录制，且未命中缓存时调用 LLM 裁判 API（产生外部调用成本）。`;
       } else if (recOn) {

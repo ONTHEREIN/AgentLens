@@ -155,6 +155,8 @@ def _repro_command(
         parts += ["--sample", str(args.sample)]
     if args.llm_judge:
         parts.append("--llm-judge")
+        if getattr(args, "judge_cache_only", False):
+            parts.append("--judge-cache-only")
         profile = resolved_profile or getattr(args, "judge_profile", None) or "campus"
         if profile and profile != "campus":
             parts += ["--judge-profile", profile]
@@ -235,6 +237,7 @@ def cmd_run(args: argparse.Namespace, console: Console) -> int:
     result = run(
         cases, adapter, out_dir=Path(args.out), repeat=args.repeat, seed=args.seed,
         llm_judge=args.llm_judge, judge_profile=judge_profile, judges=judges_list,
+        judge_cache_only=args.judge_cache_only,
         name=args.name,
     )
 
@@ -250,7 +253,8 @@ def cmd_run(args: argparse.Namespace, console: Console) -> int:
     )
     degraded = sum(1 for _, t in result.pairs if t.verdict.judge_degraded)
     if degraded:
-        console.print(f"[yellow]LLM 裁判降级 {degraded} 条[/yellow]：无缓存且未配置 .env.judge，这些条目只有规则轨结论")
+        reason = "只查缓存模式，未命中 judgements/ 缓存" if args.judge_cache_only else "无缓存且未配置 .env.judge"
+        console.print(f"[yellow]LLM 裁判降级 {degraded} 条[/yellow]：{reason}，这些条目只有规则轨结论")
     console.print(f"[dim]落盘：{result.out_dir}/traces.jsonl · summary.json[/dim]")
 
     if args.html:
@@ -789,6 +793,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--judges", default=None,
         help="启用的裁判插件名（逗号分隔，默认 llm_faithfulness）",
+    )
+    p_run.add_argument(
+        "--judge-cache-only", action="store_true",
+        help="LLM 裁判只命中 judgements/ 缓存，未命中不联网、只标记降级（配合 --llm-judge，离线 / CI 用）",
     )
     p_run.add_argument("--baseline", default=None, metavar="RUN", help="跑完对这次基线做门禁（退出码 1 = 拦截）")
     _gate_args(p_run)
