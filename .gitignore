@@ -17,3 +17,8 @@ dist/
 
 # 讲解视频工程（整目录不入库：源工程、素材、构建产物都不进 git；成片单独交付）
 video/
+
+# 桌面端构建缓存与动态组装的 Python 运行时资源
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/resources/

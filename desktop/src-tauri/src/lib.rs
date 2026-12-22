@@ -1,0 +1,647 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use tauri::menu::PredefinedMenuItem;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
+use uuid::Uuid;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const STARTUP_TIMEOUT_SECS: u64 = 20;
+
+const MENU_SWITCH_WORKSPACE: &str = "switch_workspace";
+const MENU_OPEN_WORKSPACE: &str = "open_workspace";
+const MENU_DEFAULT_WORKSPACE: &str = "default_workspace";
+const MENU_RESET_DEMO: &str = "reset_demo";
+const MENU_RELOAD_PAGE: &str = "reload_page";
+const MENU_OPEN_LOGS: &str = "open_logs";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DesktopSettings {
+    workspace_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StartupStatePayload {
+    status: String,
+    error: Option<String>,
+    logs: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadySignal {
+    host: String,
+    port: u16,
+}
+
+struct RunningBackend {
+    child: Child,
+    port: u16,
+    shutdown_token: String,
+}
+
+struct BackendManager {
+    running: Mutex<Option<RunningBackend>>,
+    status: Mutex<StartupStatePayload>,
+}
+
+impl Default for BackendManager {
+    fn default() -> Self {
+        Self {
+            running: Mutex::new(None),
+            status: Mutex::new(StartupStatePayload {
+                status: "正在启动本地审计服务并初始化工作区…".to_string(),
+                error: None,
+                logs: None,
+                url: None,
+            }),
+        }
+    }
+}
+
+fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("无法获取配置目录：{e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    Ok(dir.join("settings.json"))
+}
+
+fn load_settings(app: &AppHandle) -> DesktopSettings {
+    settings_file(app)
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(app: &AppHandle, settings: &DesktopSettings) -> Result<(), String> {
+    let path = settings_file(app)?;
+    let content = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("序列化配置失败：{e}"))?;
+    fs::write(path, content).map_err(|e| format!("写入配置失败：{e}"))
+}
+
+fn default_workspace_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录：{e}"))?;
+    Ok(base.join("workspace"))
+}
+
+fn active_workspace_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let settings = load_settings(app);
+    if let Some(custom) = settings.workspace_dir {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return Ok(p);
+        }
+    }
+    default_workspace_dir(app)
+}
+
+fn log_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|e| format!("无法获取日志目录：{e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建日志目录：{e}"))?;
+    Ok(dir)
+}
+
+fn log_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(log_dir(app)?.join("server.log"))
+}
+
+fn rotate_log_if_needed(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let backup = path.with_extension("log.1");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(path, backup);
+        }
+    }
+}
+
+fn append_log_line(path: &Path, line: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn tail_log(path: &Path, max_lines: usize) -> String {
+    let Ok(content) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+fn resolve_resources_root(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let bundled = res_dir.join("resources");
+        if bundled.join("app").is_dir() && bundled.join("python").is_dir() {
+            return Ok(bundled);
+        }
+        if res_dir.join("app").is_dir() && res_dir.join("python").is_dir() {
+            return Ok(res_dir);
+        }
+    }
+    let dev_res = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+    if dev_res.join("app").is_dir() && dev_res.join("python").is_dir() {
+        return Ok(dev_res);
+    }
+    Err("未找到内置 Python 运行时资源目录，请先运行 scripts/prepare_desktop_runtime.py".to_string())
+}
+
+fn resolve_python_exe(resources_root: &Path) -> Result<PathBuf, String> {
+    let py_root = resources_root.join("python");
+    #[cfg(target_os = "windows")]
+    let candidates = [py_root.join("python.exe")];
+    #[cfg(not(target_os = "windows"))]
+    let candidates = [
+        py_root.join("bin").join("python3"),
+        py_root.join("bin").join("python"),
+    ];
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    Err(format!("内置 Python 可执行文件缺失：{}", py_root.display()))
+}
+
+fn build_local_http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| format!("创建本地 HTTP 客户端失败：{e}"))
+}
+
+fn set_status(app: &AppHandle, status: &str, error: Option<String>, logs: Option<String>, url: Option<String>) {
+    let payload = StartupStatePayload {
+        status: status.to_string(),
+        error: error.clone(),
+        logs: logs.clone(),
+        url,
+    };
+    if let Some(state) = app.try_state::<BackendManager>() {
+        if let Ok(mut guard) = state.status.lock() {
+            *guard = payload.clone();
+        }
+    }
+    if let Some(err_msg) = error {
+        let _ = app.emit(
+            "backend-error",
+            serde_json::json!({
+                "message": err_msg,
+                "logs": logs.unwrap_or_default(),
+            }),
+        );
+    } else {
+        let _ = app.emit("backend-status", status);
+    }
+}
+
+fn stop_backend(app: &AppHandle) {
+    let Some(manager) = app.try_state::<BackendManager>() else {
+        return;
+    };
+    let taken = {
+        let Ok(mut guard) = manager.running.lock() else {
+            return;
+        };
+        guard.take()
+    };
+    let Some(mut backend) = taken else {
+        return;
+    };
+
+    if let Ok(client) = build_local_http_client(2) {
+        let shutdown_url = format!("http://127.0.0.1:{}/api/internal/shutdown", backend.port);
+        let _ = client
+            .post(&shutdown_url)
+            .header("X-AgentLens-Shutdown-Token", &backend.shutdown_token)
+            .send();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match backend.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(80)),
+            Err(_) => break,
+        }
+    }
+
+    let _ = backend.child.kill();
+    let _ = backend.child.wait();
+}
+
+fn start_backend_blocking(app: &AppHandle, workspace: PathBuf) -> Result<String, String> {
+    stop_backend(app);
+
+    let resources_root = resolve_resources_root(app)?;
+    let python_exe = resolve_python_exe(&resources_root)?;
+    let app_dir = resources_root.join("app");
+    let seed_dir = resources_root.join("seed");
+    let server_py = app_dir.join("web_demo").join("server.py");
+    if !server_py.is_file() {
+        return Err(format!("服务端入口缺失：{}", server_py.display()));
+    }
+
+    fs::create_dir_all(&workspace).map_err(|e| format!("无法创建工作区目录：{e}"))?;
+    let log_path = log_file_path(app)?;
+    rotate_log_if_needed(&log_path);
+    append_log_line(
+        &log_path,
+        &format!("--- 启动 AgentLens 后端 (workspace={}) ---", workspace.display()),
+    );
+
+    let shutdown_token = Uuid::new_v4().to_string();
+    let mut cmd = Command::new(&python_exe);
+    cmd.arg("-u")
+        .arg(&server_py)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("0")
+        .arg("--init-workspace")
+        .arg("--seed-dir")
+        .arg(&seed_dir)
+        .current_dir(&app_dir)
+        .env("AGENTLENS_BUNDLE_DIR", &app_dir)
+        .env("AGENTLENS_DATA_DIR", &workspace)
+        .env("AGENTLENS_SHUTDOWN_TOKEN", &shutdown_token)
+        .env("PYTHONPATH", &app_dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONNOUSERSITE", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("拉起内置 Python 服务失败：{e}"))?;
+
+    let ready_slot: Arc<Mutex<Option<ReadySignal>>> = Arc::new(Mutex::new(None));
+
+    if let Some(stdout) = child.stdout.take() {
+        let log_copy = log_path.clone();
+        let ready_copy = Arc::clone(&ready_slot);
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                append_log_line(&log_copy, &format!("[stdout] {line}"));
+                if let Some(json_part) = line.strip_prefix("AGENTLENS_READY ") {
+                    if let Ok(sig) = serde_json::from_str::<ReadySignal>(json_part.trim()) {
+                        if let Ok(mut guard) = ready_copy.lock() {
+                            *guard = Some(sig);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(stderr) = child.stderr.take() {
+        let log_copy = log_path.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                append_log_line(&log_copy, &format!("[stderr] {line}"));
+            }
+        });
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
+    let mut ready_signal: Option<ReadySignal> = None;
+    while Instant::now() < deadline {
+        if let Ok(mut guard) = ready_slot.lock() {
+            if guard.is_some() {
+                ready_signal = guard.take();
+                break;
+            }
+        }
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            return Err(format!("本地审计服务异常退出（状态码：{exit_status}）"));
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    let Some(sig) = ready_signal else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("等待本地审计服务就绪超时（>{STARTUP_TIMEOUT_SECS}s）"));
+    };
+
+    let url = format!("http://{}:{}", sig.host, sig.port);
+    let health_url = format!("{url}/api/health");
+    let client = build_local_http_client(3)?;
+    let mut healthy = false;
+    for _ in 0..15 {
+        if let Ok(resp) = client.get(&health_url).send() {
+            if resp.status().is_success() {
+                healthy = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    if !healthy {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("本地审计服务健康检查 /api/health 未通过".to_string());
+    }
+
+    if let Some(manager) = app.try_state::<BackendManager>() {
+        if let Ok(mut guard) = manager.running.lock() {
+            *guard = Some(RunningBackend {
+                child,
+                port: sig.port,
+                shutdown_token,
+            });
+        }
+    }
+
+    Ok(url)
+}
+
+fn reset_default_demo_blocking(app: &AppHandle) -> Result<PathBuf, String> {
+    stop_backend(app);
+
+    let resources_root = resolve_resources_root(app)?;
+    let python_exe = resolve_python_exe(&resources_root)?;
+    let app_dir = resources_root.join("app");
+    let seed_dir = resources_root.join("seed");
+    let server_py = app_dir.join("web_demo").join("server.py");
+    let workspace = default_workspace_dir(app)?;
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.arg(&server_py)
+        .arg("--reset-demo")
+        .arg("--seed-dir")
+        .arg(&seed_dir)
+        .current_dir(&app_dir)
+        .env("AGENTLENS_BUNDLE_DIR", &app_dir)
+        .env("AGENTLENS_DATA_DIR", &workspace)
+        .env("PYTHONPATH", &app_dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONNOUSERSITE", "1");
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("执行重置命令失败：{e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("重置演示数据失败：{err}"));
+    }
+
+    let _ = save_settings(app, &DesktopSettings { workspace_dir: None });
+    Ok(workspace)
+}
+
+fn launch_backend_async(app: AppHandle, workspace: PathBuf) {
+    set_status(&app, "正在启动本地审计服务并初始化工作区…", None, None, None);
+    thread::spawn(move || match start_backend_blocking(&app, workspace) {
+        Ok(url) => {
+            set_status(&app, "服务已就绪，正在载入审计台…", None, None, Some(url.clone()));
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(parsed) = Url::parse(&url) {
+                    let _ = window.navigate(parsed);
+                }
+            }
+        }
+        Err(err) => {
+            let logs = log_file_path(&app)
+                .map(|p| tail_log(&p, 35))
+                .unwrap_or_default();
+            set_status(&app, "启动失败", Some(err), Some(logs), None);
+        }
+    });
+}
+
+#[tauri::command]
+fn get_startup_state(state: State<'_, BackendManager>) -> StartupStatePayload {
+    state
+        .status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or(StartupStatePayload {
+            status: "正在启动…".to_string(),
+            error: None,
+            logs: None,
+            url: None,
+        })
+}
+
+#[tauri::command]
+fn retry_backend(app: AppHandle) {
+    if let Ok(ws) = active_workspace_dir(&app) {
+        launch_backend_async(app, ws);
+    }
+}
+
+#[tauri::command]
+fn open_logs_dir(app: AppHandle) -> Result<(), String> {
+    let dir = log_dir(&app)?;
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("无法打开日志目录：{e}"))
+}
+
+fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let switch_ws = MenuItemBuilder::with_id(MENU_SWITCH_WORKSPACE, "切换工作区目录…").build(app)?;
+    let open_ws = MenuItemBuilder::with_id(MENU_OPEN_WORKSPACE, "打开当前工作区文件夹").build(app)?;
+    let default_ws = MenuItemBuilder::with_id(MENU_DEFAULT_WORKSPACE, "切回默认演示工作区").build(app)?;
+    let reset_demo = MenuItemBuilder::with_id(MENU_RESET_DEMO, "重置演示数据…").build(app)?;
+
+    let workspace_menu = SubmenuBuilder::new(app, "工作区")
+        .item(&switch_ws)
+        .item(&open_ws)
+        .separator()
+        .item(&default_ws)
+        .item(&reset_demo)
+        .build()?;
+
+    let reload_page = MenuItemBuilder::with_id(MENU_RELOAD_PAGE, "刷新页面")
+        .accelerator("CmdOrCtrl+R")
+        .build(app)?;
+    let open_logs = MenuItemBuilder::with_id(MENU_OPEN_LOGS, "打开日志目录").build(app)?;
+
+    let view_menu = SubmenuBuilder::new(app, "视图")
+        .item(&reload_page)
+        .item(&open_logs)
+        .build()?;
+
+    #[allow(unused_mut)]
+    let mut builder = MenuBuilder::new(app);
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = SubmenuBuilder::new(app, "AgentLens")
+            .item(&PredefinedMenuItem::about(app, None, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::hide(app, None)?)
+            .item(&PredefinedMenuItem::hide_others(app, None)?)
+            .item(&PredefinedMenuItem::show_all(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::quit(app, None)?)
+            .build()?;
+        let edit_menu = SubmenuBuilder::new(app, "编辑")
+            .item(&PredefinedMenuItem::undo(app, None)?)
+            .item(&PredefinedMenuItem::redo(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::cut(app, None)?)
+            .item(&PredefinedMenuItem::copy(app, None)?)
+            .item(&PredefinedMenuItem::paste(app, None)?)
+            .item(&PredefinedMenuItem::select_all(app, None)?)
+            .build()?;
+        builder = builder.item(&app_menu).item(&edit_menu);
+    }
+
+    builder.item(&workspace_menu).item(&view_menu).build()
+}
+
+fn handle_menu_event(app: &AppHandle, id: &str) {
+    match id {
+        MENU_SWITCH_WORKSPACE => {
+            let app_clone = app.clone();
+            app.dialog().file().pick_folder(move |picked| {
+                if let Some(folder) = picked {
+                    if let Ok(path) = folder.into_path() {
+                        let _ = save_settings(
+                            &app_clone,
+                            &DesktopSettings {
+                                workspace_dir: Some(path.to_string_lossy().to_string()),
+                            },
+                        );
+                        launch_backend_async(app_clone, path);
+                    }
+                }
+            });
+        }
+        MENU_OPEN_WORKSPACE => {
+            if let Ok(ws) = active_workspace_dir(app) {
+                let _ = fs::create_dir_all(&ws);
+                let _ = app
+                    .opener()
+                    .open_path(ws.to_string_lossy().to_string(), None::<&str>);
+            }
+        }
+        MENU_DEFAULT_WORKSPACE => {
+            if let Ok(ws) = default_workspace_dir(app) {
+                let _ = save_settings(app, &DesktopSettings { workspace_dir: None });
+                launch_backend_async(app.clone(), ws);
+            }
+        }
+        MENU_RESET_DEMO => {
+            let app_clone = app.clone();
+            app.dialog()
+                .message("将恢复默认演示工作区中的用例、录制缓存与基线运行结果；已创建的本地账号与 .env 密钥将被保留。确定继续吗？")
+                .title("重置演示数据")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "确认重置".to_string(),
+                    "取消".to_string(),
+                ))
+                .show(move |confirmed| {
+                    if !confirmed {
+                        return;
+                    }
+                    let app_bg = app_clone.clone();
+                    thread::spawn(move || match reset_default_demo_blocking(&app_bg) {
+                        Ok(ws) => launch_backend_async(app_bg, ws),
+                        Err(err) => {
+                            let logs = log_file_path(&app_bg)
+                                .map(|p| tail_log(&p, 35))
+                                .unwrap_or_default();
+                            set_status(&app_bg, "重置失败", Some(err), Some(logs), None);
+                        }
+                    });
+                });
+        }
+        MENU_RELOAD_PAGE => {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(manager) = app.try_state::<BackendManager>() {
+                    let url = manager
+                        .status
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.url.clone());
+                    if let Some(u) = url {
+                        if let Ok(parsed) = Url::parse(&u) {
+                            let _ = window.navigate(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        MENU_OPEN_LOGS => {
+            let _ = open_logs_dir(app.clone());
+        }
+        _ => {}
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .manage(BackendManager::default())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            get_startup_state,
+            retry_backend,
+            open_logs_dir
+        ])
+        .setup(|app| {
+            let handle = app.handle();
+            let menu = build_app_menu(handle)?;
+            app.set_menu(menu)?;
+
+            let ws = active_workspace_dir(handle).unwrap_or_else(|_| PathBuf::from("."));
+            launch_backend_async(handle.clone(), ws);
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            handle_menu_event(app, event.id().as_ref());
+        })
+        .build(tauri::generate_context!())
+        .expect("构建 AgentLens 桌面应用失败");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            stop_backend(app_handle);
+        }
+    });
+}
