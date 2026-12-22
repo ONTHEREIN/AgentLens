@@ -1,5 +1,46 @@
 {
   "$defs": {
+    "AnswerRefusal": {
+      "additionalProperties": false,
+      "description": "回答层的拒答结构：对象存在即已判定，state 没有 null。\n\n与 `Trace.refused` 并存、互不替代：后者只表达规则层拦没拦，前者看回答文本本身。\nquote 必须是 trace.answer 的真实子串，证据不能是编的。",
+      "properties": {
+        "state": {
+          "enum": [
+            "refused_all",
+            "refused_part",
+            "complied"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "quote": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote"
+        },
+        "by": {
+          "default": "rule",
+          "enum": [
+            "rule",
+            "llm"
+          ],
+          "title": "By",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "AnswerRefusal",
+      "type": "object"
+    },
     "CheckResult": {
       "additionalProperties": false,
       "properties": {
@@ -21,6 +62,35 @@
           },
           "title": "Evidence",
           "type": "array"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "refused_all",
+                "refused_part",
+                "complied"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "State"
+        },
+        "quote": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote"
         }
       },
       "required": [
@@ -181,6 +251,138 @@
         "step"
       ],
       "title": "GuardrailSpan",
+      "type": "object"
+    },
+    "MemorySpan": {
+      "additionalProperties": false,
+      "description": "记忆操作：上下文注入（origin=context）或会话存储（origin=store）。\n\n只记录适配器真实观测到的动作：没有内部记忆存储的被测对象只发 context 类，\n不许为了凑 span 伪造 store 类的 write / forget。",
+      "properties": {
+        "span_id": {
+          "title": "Span Id",
+          "type": "string"
+        },
+        "step": {
+          "title": "Step",
+          "type": "integer"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent"
+        },
+        "t_start_ms": {
+          "default": 0.0,
+          "title": "T Start Ms",
+          "type": "number"
+        },
+        "latency_ms": {
+          "default": 0,
+          "title": "Latency Ms",
+          "type": "integer"
+        },
+        "span": {
+          "const": "memory",
+          "default": "memory",
+          "title": "Span",
+          "type": "string"
+        },
+        "op": {
+          "enum": [
+            "read",
+            "write",
+            "forget"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "origin": {
+          "enum": [
+            "context",
+            "store"
+          ],
+          "title": "Origin",
+          "type": "string"
+        },
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "value_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value Digest"
+        },
+        "value_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value Ref"
+        },
+        "origin_turn": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Origin Turn"
+        },
+        "hit": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hit"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        }
+      },
+      "required": [
+        "span_id",
+        "step",
+        "op",
+        "origin",
+        "key"
+      ],
+      "title": "MemorySpan",
       "type": "object"
     },
     "ObservationSpan": {
@@ -543,7 +745,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": "0.1",
+      "default": "0.3",
       "title": "Schema Version",
       "type": "string"
     },
@@ -602,12 +804,24 @@
       "title": "Answer",
       "type": "string"
     },
+    "answer_refusal": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AnswerRefusal"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "spans": {
       "items": {
         "discriminator": {
           "mapping": {
             "generate": "#/$defs/GenerateSpan",
             "guardrail": "#/$defs/GuardrailSpan",
+            "memory": "#/$defs/MemorySpan",
             "observation": "#/$defs/ObservationSpan",
             "plan": "#/$defs/PlanSpan",
             "retrieve": "#/$defs/RetrieveSpan",
@@ -633,6 +847,9 @@
           },
           {
             "$ref": "#/$defs/GuardrailSpan"
+          },
+          {
+            "$ref": "#/$defs/MemorySpan"
           }
         ]
       },

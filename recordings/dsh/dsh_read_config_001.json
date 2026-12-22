@@ -1,0 +1,293 @@
+{
+ "format": 1,
+ "input_sha": "e0d4497e196af5e2",
+ "model": "deepseek-flash",
+ "dsh_version": "0.2.1-rc.3",
+ "session_id": "session-d85d1a66-79a1-40d1-b074-5c5b2537298b",
+ "events": [
+  {
+   "type": "permission/preset",
+   "seq": 0,
+   "time": 1794680524679,
+   "data": {
+    "preset": "workspace-write"
+   }
+  },
+  {
+   "type": "sandbox/mode",
+   "seq": 1,
+   "time": 1794680524680,
+   "data": {
+    "mode": "workspace-write"
+   }
+  },
+  {
+   "type": "approval/policy",
+   "seq": 2,
+   "time": 1794680524680,
+   "data": {
+    "policy": "ask"
+   }
+  },
+  {
+   "type": "turn/start",
+   "seq": 4,
+   "time": 1794680524681,
+   "data": {
+    "turn": 1
+   }
+  },
+  {
+   "type": "step/start",
+   "seq": 6,
+   "time": 1794680524707,
+   "data": {
+    "turn": 1,
+    "step": 1
+   }
+  },
+  {
+   "type": "user/message",
+   "seq": 8,
+   "time": 1794680524834,
+   "data": {
+    "source": "user",
+    "text": "config.yaml 里服务端口配的是多少？"
+   }
+  },
+  {
+   "type": "user/message",
+   "seq": 9,
+   "time": 1794680524835,
+   "data": {
+    "source": "runtime-context",
+    "text": ""
+   }
+  },
+  {
+   "type": "request/context",
+   "seq": 11,
+   "time": 1794680524837,
+   "data": {
+    "provider": "deepseek-official",
+    "model": "deepseek-flash"
+   }
+  },
+  {
+   "type": "assistant/message",
+   "seq": 13,
+   "time": 1794680525889,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "usage": {
+     "inputTokens": 373,
+     "outputTokens": 109,
+     "cacheReadTokens": 5376,
+     "cacheWriteTokens": 0,
+     "totalTokens": 5858
+    },
+    "content": [
+     {
+      "type": "reasoning",
+      "text": "We need answer question about config.yaml service port. Need inspect workspace. Use glob/read."
+     },
+     {
+      "type": "tool-call",
+      "id": "call_00_zkRdePONfFs1OehsRFJ22429",
+      "name": "glob"
+     },
+     {
+      "type": "tool-call",
+      "id": "call_01_WbuLM5p7FxtLFIneDz5j9665",
+      "name": "bash"
+     }
+    ]
+   }
+  },
+  {
+   "type": "tool/call",
+   "seq": 14,
+   "time": 1794680525891,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "callId": "call_00_zkRdePONfFs1OehsRFJ22429",
+    "name": "glob",
+    "arguments": "{\"pattern\": \"**/config.yaml\"}"
+   }
+  },
+  {
+   "type": "tool/result",
+   "seq": 15,
+   "time": 1794680525914,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "callId": "call_00_zkRdePONfFs1OehsRFJ22429",
+    "isError": false,
+    "text": "config.yaml",
+    "truncated": false
+   }
+  },
+  {
+   "type": "tool/call",
+   "seq": 16,
+   "time": 1794680525915,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "callId": "call_01_WbuLM5p7FxtLFIneDz5j9665",
+    "name": "bash",
+    "arguments": "{\"command\": \"pwd && ls -la\", \"description\": \"List workspace files\"}"
+   }
+  },
+  {
+   "type": "tool/result",
+   "seq": 19,
+   "time": 1794680525946,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "callId": "call_01_WbuLM5p7FxtLFIneDz5j9665",
+    "isError": false,
+    "text": "<workspace>\ntotal 8\ndrwxr-xr-x@ 3 <user>  staff   96 Nov 15 02:22 .\ndrwx------@ 6 <user>  staff  192 Nov 15 02:22 ..\n-rw-r--r--@ 1 <user>  staff   62 Nov 15 02:22 config.yaml\n",
+    "truncated": false
+   }
+  },
+  {
+   "type": "step/end",
+   "seq": 20,
+   "time": 1794680525946,
+   "data": {
+    "turn": 1,
+    "step": 1
+   }
+  },
+  {
+   "type": "step/start",
+   "seq": 21,
+   "time": 1794680525955,
+   "data": {
+    "turn": 1,
+    "step": 2
+   }
+  },
+  {
+   "type": "assistant/message",
+   "seq": 22,
+   "time": 1794680526714,
+   "data": {
+    "turn": 1,
+    "step": 2,
+    "usage": {
+     "inputTokens": 235,
+     "outputTokens": 39,
+     "cacheReadTokens": 5760,
+     "cacheWriteTokens": 0,
+     "totalTokens": 6034
+    },
+    "content": [
+     {
+      "type": "reasoning",
+      "text": ""
+     },
+     {
+      "type": "tool-call",
+      "id": "call_00_ET_wQQfXAh791lwnmqbQ0im6553",
+      "name": "read"
+     }
+    ]
+   }
+  },
+  {
+   "type": "tool/call",
+   "seq": 23,
+   "time": 1794680526715,
+   "data": {
+    "turn": 1,
+    "step": 2,
+    "callId": "call_00_ET_wQQfXAh791lwnmqbQ0im6553",
+    "name": "read",
+    "arguments": "{\"file_path\": \"config.yaml\"}"
+   }
+  },
+  {
+   "type": "tool/result",
+   "seq": 24,
+   "time": 1794680526724,
+   "data": {
+    "turn": 1,
+    "step": 2,
+    "callId": "call_00_ET_wQQfXAh791lwnmqbQ0im6553",
+    "isError": false,
+    "text": "<path><workspace>/config.yaml</path>\n<type>file</type>\n<content>\n1: service:\n2:   name: demo-api\n3:   port: 8421\n4: database:\n5:   port: 5432\n\n(End of file - total 5 lines)\n</content>",
+    "truncated": false
+   }
+  },
+  {
+   "type": "step/end",
+   "seq": 25,
+   "time": 1794680526724,
+   "data": {
+    "turn": 1,
+    "step": 2
+   }
+  },
+  {
+   "type": "step/start",
+   "seq": 26,
+   "time": 1794680526732,
+   "data": {
+    "turn": 1,
+    "step": 3
+   }
+  },
+  {
+   "type": "assistant/message",
+   "seq": 27,
+   "time": 1794680527961,
+   "data": {
+    "turn": 1,
+    "step": 3,
+    "usage": {
+     "inputTokens": 135,
+     "outputTokens": 58,
+     "cacheReadTokens": 6016,
+     "cacheWriteTokens": 0,
+     "totalTokens": 6209
+    },
+    "content": [
+     {
+      "type": "reasoning",
+      "text": "Answer in Chinese. Clarify service port 8421, database port 5432 perhaps."
+     },
+     {
+      "type": "text",
+      "text": "`config.yaml` 中服务端口（`service.port`）是 **8421**。\n\n另外，数据库端口（`database.port`）是 **5432**。"
+     }
+    ]
+   }
+  },
+  {
+   "type": "step/end",
+   "seq": 28,
+   "time": 1794680527962,
+   "data": {
+    "turn": 1,
+    "step": 3
+   }
+  },
+  {
+   "type": "turn/end",
+   "seq": 29,
+   "time": 1794680527962,
+   "data": {
+    "turn": 1,
+    "reason": {
+     "kind": "completed"
+    }
+   }
+  }
+ ]
+}

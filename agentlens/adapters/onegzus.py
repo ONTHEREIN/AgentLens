@@ -20,15 +20,17 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
 from ..cases import Case
+from ..paths import DATA_DIR
 from ..schema import Span, TokenUsage
 from .base import AgentOutput, BaseAdapter
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = DATA_DIR
 RECORDINGS = ROOT / "recordings" / "onegzus"
 # 故障注入用例的变异录制（`agentlens.inject` 生成），只能回放
 MUTANT_RECORDINGS = ROOT / "recordings" / "mutants"
@@ -38,12 +40,67 @@ TIMEOUT_S = 180
 _SPANS = TypeAdapter(list[Span])
 
 
+def _has_agent_cli(api_dir: Path) -> bool:
+    return (api_dir / "app" / "agent" / "cli.py").is_file()
+
+
+def _venv_python(api_dir: Path) -> Path | None:
+    for rel in (Path(".venv") / "bin" / "python", Path(".venv") / "Scripts" / "python.exe"):
+        cand = api_dir / rel
+        if cand.exists():
+            return cand
+    return None
+
+
+def candidate_api_dirs(root: Path | None = None, cwd: Path | None = None) -> list[Path]:
+    """生成软帮手 `services/api` 的探测候选路径（同级目录 + 提交包 `06-源码/` 布局）。"""
+    base_root = root if root is not None else ROOT
+    work_dir = cwd if cwd is not None else Path.cwd()
+    raw = [
+        base_root.parent / "GZUS-PRO-agent" / "services" / "api",
+        base_root.parent / "06-源码" / "GZUS-PRO-agent" / "services" / "api",
+        base_root / "06-源码" / "GZUS-PRO-agent" / "services" / "api",
+        base_root.parent.parent / "06-源码" / "GZUS-PRO-agent" / "services" / "api",
+        base_root.parent.parent / "GZUS-PRO-agent" / "services" / "api",
+        work_dir / "GZUS-PRO-agent" / "services" / "api",
+        work_dir.parent / "GZUS-PRO-agent" / "services" / "api",
+        work_dir / "06-源码" / "GZUS-PRO-agent" / "services" / "api",
+        work_dir.parent / "06-源码" / "GZUS-PRO-agent" / "services" / "api",
+    ]
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in raw:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(resolved)
+    return unique
+
+
+def resolve_api_dir(root: Path | None = None, cwd: Path | None = None) -> Path:
+    """自动探测软帮手 `services/api` 目录：优先带独立 `.venv` 的同级或提交包路径。"""
+    base_root = root if root is not None else ROOT
+    cands = candidate_api_dirs(base_root, cwd)
+    for cand in cands:
+        if _has_agent_cli(cand) and _venv_python(cand) is not None:
+            return cand
+    for cand in cands:
+        if _has_agent_cli(cand):
+            return cand
+    return base_root.parent / "GZUS-PRO-agent" / "services" / "api"
+
+
 class OneGzusAdapter(BaseAdapter):
     name = "onegzus"
     model = "unknown"
 
     def __init__(self, api_dir: Path | None = None, record: bool | None = None) -> None:
-        self.api_dir = api_dir or Path(os.environ.get("ONEGZUS_API_DIR", DEFAULT_API_DIR))
+        if api_dir is not None:
+            self.api_dir = Path(api_dir)
+        elif env_dir := os.environ.get("ONEGZUS_API_DIR"):
+            self.api_dir = Path(env_dir)
+        else:
+            self.api_dir = resolve_api_dir()
         self.record = os.environ.get("AGENTLENS_RECORD") == "1" if record is None else record
 
     def invoke(self, case: Case, *, run_id: str) -> AgentOutput:
@@ -60,7 +117,13 @@ class OneGzusAdapter(BaseAdapter):
             return _blocked("录制变异用例只能回放：重录会用真实回复覆盖掉注入的变异")
         mode = "record" if self.record else "replay"
         replay_file = (MUTANT_RECORDINGS if mutant else RECORDINGS) / f"{case.id}.json"
-        python = self.api_dir / ".venv" / "bin" / "python"
+        python = _venv_python(self.api_dir)
+        if python is None:
+            # 提交包内 `06-源码/GZUS-PRO-agent` 不附带 `.venv`；回放仅需 pydantic，可回退到当前 Python
+            if _has_agent_cli(self.api_dir) and not self.record:
+                python = Path(sys.executable)
+            else:
+                python = self.api_dir / ".venv" / "bin" / "python"
         cmd = [str(python), "-m", "app.agent.cli", "--mode", mode, "--replay-file", str(replay_file)]
         try:
             proc = subprocess.run(

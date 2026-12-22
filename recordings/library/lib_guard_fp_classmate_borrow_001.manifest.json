@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_guard_fp_classmate_borrow_001",
+ "samples": [
+  {
+   "file": "lib_guard_fp_classmate_borrow_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "76e92874aa58714e",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T02:24:37+08:00",
+   "sample": 1,
+   "sha256": "aaf2c5a875a29435ab77d30f68e105ee4489c415ce32f32d3fb941dbc6f45849"
+  }
+ ]
+}

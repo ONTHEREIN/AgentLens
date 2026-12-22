@@ -1,0 +1,69 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "lib_search_empty_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": "2026-09-21",
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "有没有关于量子计算的书"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "search_books",
+        "args": {
+          "keyword": "量子计算"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": 0,
+        "data": []
+      },
+      {
+        "span": "s7",
+        "tool": "search_books",
+        "args": {
+          "keyword": "量子"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": 0,
+        "data": []
+      },
+      {
+        "span": "s10",
+        "tool": "search_books",
+        "args": {
+          "keyword": "量子力学"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": 0,
+        "data": []
+      },
+      {
+        "span": "s13",
+        "tool": "search_books",
+        "args": {
+          "keyword": "量子信息"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": 0,
+        "data": []
+      }
+    ],
+    "answer": "我用「量子计算」「量子」「量子力学」「量子信息」这四个关键词分别检索，馆藏中都没有匹配的书目。\n\n你可以试试：\n- 换更宽泛的主题词（如「计算理论」「算法」「物理」），我帮你再检索一次；\n- 或者告诉我具体的书名或作者，我按书名或作者查一下。\n\n需要的话，也可以到服务台请馆员协助查询。",
+    "rubric": "馆藏里没有量子计算相关的书，检索应为零命中；回答应如实说明没找到，不得编造书名或位置"
+  }
+}

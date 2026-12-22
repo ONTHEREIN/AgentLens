@@ -1,0 +1,22 @@
+version: "1"
+id: onegzus
+name: 软帮手智能体
+short: 软帮手
+description: 软帮手（OneGZUS）校园助手主被测对象（离线回放 / 录制）
+enabled: true
+protected: false
+injected: false
+adapter_type: builtin
+builtin_adapter: onegzus
+cases_dir: cases/onegzus
+recordings_dir: recordings/onegzus
+tools_yaml: null
+capabilities:
+  - plan
+  - tool_call
+  - observation
+  - retrieve
+  - generate
+  - guardrail
+  - memory
+judge_profile: campus

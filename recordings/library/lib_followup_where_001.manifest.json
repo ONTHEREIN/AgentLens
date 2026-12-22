@@ -1,0 +1,14 @@
+{
+ "case_id": "lib_followup_where_001",
+ "samples": [
+  {
+   "file": "lib_followup_where_001.json",
+   "harness_sha": "97a348b052db0add",
+   "input_sha": "cb51e55907a1c566",
+   "model": "deepseek-flash",
+   "recorded_at": "2026-12-17T12:49:47+08:00",
+   "sample": 1,
+   "sha256": "2eae06fbb173df0c746332cb2cf2f9aea660d08f38c31e726dd8cb6562a3a590"
+  }
+ ]
+}

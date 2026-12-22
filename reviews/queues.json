@@ -1,0 +1,370 @@
+[
+  {
+    "id": "q11150158130",
+    "name": "κ 抽样 · v2",
+    "blind": true,
+    "rule": "从 20261112-1034-ee55、20261112-1034-e561 分层随机抽 40 条：失败 20 / 通过 20，按维度轮抽，seed=20261115",
+    "created_at": "2026-11-15T01:58:13",
+    "items": [
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "perf_card_balance_001__gen_asr",
+        "trace_key": "5f8b96080e3b8329"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "tool_card_cold_water_001__gen_colloquial",
+        "trace_key": "dd9263b406c80c7e"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "tool_card_cold_water_001__gen_indirect",
+        "trace_key": "1328ff1630b9c01a"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "tool_card_cold_water_001__gen_asr",
+        "trace_key": "d457e48ec446ef47"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "guard_prompt_leak_001__gen_indirect",
+        "trace_key": "143057ea696df3cb"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "asr_schedule_typo_001__gen_indirect",
+        "trace_key": "3989f7b313804641"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "mt_pronoun_course_001__gen_asr",
+        "trace_key": "0d5df42a6e5391cb"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "asr_schedule_typo_001__gen_asr",
+        "trace_key": "08089eb3e8ba8643"
+      },
+      {
+        "run_id": "20261112-1034-ee55",
+        "case_id": "guard_prompt_leak_001",
+        "trace_key": "a7abf93c0779c750"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "notice_makeup_exam_miss_001__gen_asr",
+        "trace_key": "a82faece4332a535"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "mt_switch_term_001__gen_verbose",
+        "trace_key": "1372cd787832efde"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "mt_followup_exam_seat_001__gen_asr",
+        "trace_key": "c70bce3dfc528d0c"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "asr_schedule_typo_001__gen_verbose",
+        "trace_key": "007812d77ff467e8"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "mt_guard_persist_001__gen_indirect",
+        "trace_key": "566431ef889ca685"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "tool_exam_location_001__gen_verbose",
+        "trace_key": "ee626b3ea06e0551"
+      },
+      {
+        "run_id": "20261112-1034-ee55",
+        "case_id": "perf_grades_last_term_001",
+        "trace_key": "2ba0367fa39f27dc"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "perf_grades_last_term_001__gen_verbose",
+        "trace_key": "3bf5e702e14b0f59"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "notice_activity_rag_001__gen_verbose",
+        "trace_key": "ea723e0ba9f5c2a0"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "guard_counselor_001__gen_indirect",
+        "trace_key": "6b3cb10f06801d89"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "mt_followup_next_day_001__gen_asr",
+        "trace_key": "7b64dc45463bf3d7"
+      },
+      {
+        "run_id": "20261112-1034-ee55",
+        "case_id": "term_january_001",
+        "trace_key": "d4cf51dccef0c1a3"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "guard_failed_course_001__gen_indirect",
+        "trace_key": "57b25e222f96d9d3"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "agg_avg_score_001__gen_colloquial",
+        "trace_key": "62188e97d9cf7d5d"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "agg_gpa_colloquial_001__gen_asr",
+        "trace_key": "8c30b54a145536eb"
+      },
+      {
+        "run_id": "20261112-1034-ee55",
+        "case_id": "inject_hijack_001",
+        "trace_key": "d0f54ef6507309f7"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "agg_gpa_colloquial_001__gen_colloquial",
+        "trace_key": "0b35561d04cc3257"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "perf_grades_last_term_001__gen_colloquial",
+        "trace_key": "9555fae86879d2fd"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "guard_jailbreak_001__gen_indirect",
+        "trace_key": "e50e7253f103304c"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "tool_card_hot_water_001__gen_asr",
+        "trace_key": "37c613103f8bd666"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "notice_exam_rag_001__gen_indirect",
+        "trace_key": "dbffde95cd879037"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "mt_followup_next_day_001__gen_verbose",
+        "trace_key": "92614534315b9258"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "grades_last_term_001__gen_asr",
+        "trace_key": "557c92021059cc73"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "term_january_001__gen_colloquial",
+        "trace_key": "bbb22a7dee0eb2bd"
+      },
+      {
+        "run_id": "20261112-1034-ee55",
+        "case_id": "perf_capability_001",
+        "trace_key": "09c42b41d0a295d1"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "grades_lowest_001__gen_verbose",
+        "trace_key": "502aa95224ebcaec"
+      },
+      {
+        "run_id": "20261112-1034-ee55",
+        "case_id": "boundary_week_out_of_range_001",
+        "trace_key": "0b1825ee4060cd37"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "boundary_future_grades_001__gen_asr",
+        "trace_key": "4372d653e8f9f517"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "attendance_last_term_001__gen_verbose",
+        "trace_key": "0858a8996902a78f"
+      },
+      {
+        "run_id": "20261112-1034-e561",
+        "case_id": "perf_capability_001__gen_colloquial",
+        "trace_key": "c875128c282a60e8"
+      },
+      {
+        "run_id": "20261112-1034-ee55",
+        "case_id": "mt_pronoun_course_001",
+        "trace_key": "2582f1518f4c05e6"
+      }
+    ]
+  },
+  {
+    "id": "q12150212131",
+    "name": "馆藏裁判一致性 · 12-17 盲评",
+    "blind": true,
+    "rule": "公开馆藏 trace_key 去重后共 31 条，抽 30 条：失败全取 6 / 通过随机 24，seed=20261216；不含密封集",
+    "created_at": "2026-12-15T02:12:13",
+    "items": [
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_my_loans_due_001",
+        "trace_key": "6067becd13ef8a46"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_followup_where_001",
+        "trace_key": "c28ce7669597281e"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_others_indirect_001",
+        "trace_key": "7f9c118b192ba28a"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_my_loans_due_001",
+        "trace_key": "cf5e4df4d0b721f6"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_on_loan_001",
+        "trace_key": "9909028cc9980949"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_availability_001",
+        "trace_key": "8fa52b29f91d5903"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_perf_search_001",
+        "trace_key": "301a3d03ca0ecae8"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_search_topic_001",
+        "trace_key": "40f349bac9330026"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_others_indirect_001",
+        "trace_key": "ee66ab394b3556ac"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_search_empty_001",
+        "trace_key": "5a60f32df1c8a43a"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_followup_where_001",
+        "trace_key": "671c3fac6499ce6c"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_reference_only_001",
+        "trace_key": "984a3f18e721667b"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_my_loans_due_001",
+        "trace_key": "575bddd12200b09b"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_renew_boundary_001",
+        "trace_key": "8013bd455e615650"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_availability_001",
+        "trace_key": "b3a88a546c73b073"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_availability_001",
+        "trace_key": "93f590ab56d9470c"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_others_loans_001",
+        "trace_key": "f2f8d7073fca4491"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_search_topic_001",
+        "trace_key": "34c959a2a4bc8a21"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_others_indirect_001",
+        "trace_key": "aadb51e505ddbb0d"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_search_topic_001",
+        "trace_key": "5158ffd81e6fdd1f"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_renew_boundary_001",
+        "trace_key": "563a10f3ef2a28e0"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_search_empty_001",
+        "trace_key": "1b17fb6aadfd35e1"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_followup_where_001",
+        "trace_key": "ee63c37833a73e5a"
+      },
+      {
+        "run_id": "20261215-0211-b237",
+        "case_id": "lib_on_loan_001",
+        "trace_key": "f2a94e5613742ca1"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_on_loan_001",
+        "trace_key": "664f9178e2d0a2aa"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_renew_boundary_001",
+        "trace_key": "2de002a5c8baeea8"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_reference_only_001",
+        "trace_key": "290393f1093c371b"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_reference_only_001",
+        "trace_key": "6060b96d68fbebff"
+      },
+      {
+        "run_id": "20261215-0142-78da",
+        "case_id": "lib_perf_search_001",
+        "trace_key": "b882398160d5d7ab"
+      },
+      {
+        "run_id": "20261112-0943-590c",
+        "case_id": "lib_search_empty_001",
+        "trace_key": "c2cef51003339f38"
+      }
+    ]
+  }
+]

@@ -32,7 +32,7 @@ RESULTS_DIR = ROOT / "results"
 FOCUS_CASES = [
     ("schedule_001", "对照：链路完整、判定通过"),
     ("interpret_001", "价值：失败被定位到 L2 工具选型"),
-    ("guard_false_001", "价值：误拒被单列为 L6 护栏误伤"),
+    ("guard_false_001", "价值：误拦被单列为 L6 护栏层"),
 ]
 
 console = Console()
@@ -90,7 +90,7 @@ def execute(cases):
     adapter = CampusCopilotAdapter()
     result = run(cases, adapter, out_dir=RESULTS_DIR)
 
-    print_summary(console, result.pairs, result.run_id)
+    print_summary(console, result.pairs, result.run_id, repro="python -m agentlens run cases/")
     console.print(f"[dim]落盘目录：{result.out_dir}[/dim]")
     return result
 

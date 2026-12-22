@@ -4,7 +4,8 @@
 - `results/<run_id>/traces.jsonl`：用例运行（唯一真相源）
 - 被测对象的线上对话日志（软帮手 `data/traces/<日期>.jsonl`）：每天一个 `chat-<日期>` 运行，
   没有预设期望，只判执行状态与 LLM 忠实度
-- `reviews/labels.jsonl`：人工标注
+- `reviews/labels.jsonl`：人工标注；`reviews/queues.json`：人建的标注队列
+- `results/names.json`：事后给运行起的名字（`run --name` 起的名字在 summary.json 里）
 
 人工复核按「trace 内容指纹」而不是 run_id 记账：回放是确定性的，同一条 trace
 在任何一次复跑里指纹相同，标注自动沿用。
@@ -15,18 +16,25 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import re
+import sqlite3
+import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .cases import Case
+if TYPE_CHECKING:
+    from .index import IndexStore
+
+from .cases import Case, plan_exemption_records
 from .judge.llm import CACHE_DIR, LOCAL_CACHE_DIR, JudgeConfig, applicable_to, evidence_for, judge_evidence
 from .judge.rules import _check_status
+from .metrics import score_metrics
 from .runner import load_run
-from .schema import DIMENSIONS, LAYER_NAMES, Trace, Verdict
+from .schema import DIMENSIONS, LAYER_NAMES, SPAN_KINDS, Trace, Verdict
 
 REVIEW_TARGETS: dict[str, str] = {
     "verdict": "总判定",
@@ -63,8 +71,10 @@ SPAN_LABELS: dict[str, str] = {
     "retrieve": "知识检索",
     "generate": "生成",
     "guardrail": "护栏",
+    "memory": "记忆",
 }
 assert tuple(DIMENSION_LABELS) == DIMENSIONS, "维度中文名表与 schema.DIMENSIONS 不一致"
+assert tuple(SPAN_LABELS) == SPAN_KINDS, "span 中文名表与 schema.SPAN_KINDS 不一致"
 
 
 # ---------------------------------------------------------------- runs
@@ -74,15 +84,17 @@ def trace_key(trace: dict[str, Any]) -> str:
     """同一用例、同样的回答与 span → 同一指纹（与 run_id、耗时无关）。
 
     回放时工具在本机实测耗时（0ms / 1ms 抖动），计时字段不进指纹，否则标注无法跨运行沿用。
+    多轮用例把 turn 拼进指纹（turn == 0 保持原算法逐字节不变，历史标注全靠它）。
     """
     spans = [
         {k: v for k, v in span.items() if k not in ("latency_ms", "t_start_ms")}
         for span in trace.get("spans", [])
     ]
-    blob = json.dumps(
-        {"case": trace["case_id"], "answer": trace.get("answer", ""), "spans": spans},
-        ensure_ascii=False, sort_keys=True,
-    )
+    payload: dict[str, Any] = {"case": trace["case_id"], "answer": trace.get("answer", ""), "spans": spans}
+    turn = trace.get("turn", 0)
+    if turn:
+        payload["turn"] = turn
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
@@ -105,7 +117,17 @@ def machine_value(trace: dict[str, Any], target: str) -> str | None:
     raise ValueError(f"未知复核目标：{target}")
 
 
-def run_summary(run_dir: Path, suite_of: dict[str, str] | None = None) -> dict[str, Any] | None:
+def run_summary(
+    run_dir: Path,
+    suite_of: dict[str, str] | None = None,
+    *,
+    index: IndexStore | None = None,
+) -> dict[str, Any] | None:
+    if index is not None:
+        try:
+            return index.run_summary(run_dir.name, suite_of=suite_of)
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 run_summary 失败，回退文件扫描：{exc}\n")
     file = run_dir / "traces.jsonl"
     if not file.is_file():
         return None
@@ -114,16 +136,46 @@ def run_summary(run_dir: Path, suite_of: dict[str, str] | None = None) -> dict[s
         return None
     summary = summarize(run_dir.name, _generated_at(run_dir), traces, source="cases")
     summary["suite"] = run_suite(traces, suite_of or {})
+    summary["name"] = run_name(run_dir)
     return summary
 
 
+def _summary_json(run_dir: Path) -> dict[str, Any]:
+    file = run_dir / "summary.json"
+    return json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+
+
 def _generated_at(run_dir: Path) -> str:
-    summary_file = run_dir / "summary.json"
-    if summary_file.is_file():
-        generated = json.loads(summary_file.read_text(encoding="utf-8")).get("generated_at")
-        if generated:
-            return generated
-    return _mtime(run_dir / "traces.jsonl")
+    return _summary_json(run_dir).get("generated_at") or _mtime(run_dir / "traces.jsonl")
+
+
+# 运行名：`run --name` 写进 summary.json；事后起名（含历史运行）记在 results/names.json。
+# 两处都在 results/ 里，跟运行产物同进退。有名字的运行才算正式结论，其余是临时运行
+NAMES_FILE = "names.json"
+_NAME = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
+
+
+def _names(results_dir: Path) -> dict[str, str]:
+    file = results_dir / NAMES_FILE
+    return json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+
+
+def run_name(run_dir: Path) -> str | None:
+    return _names(run_dir.parent).get(run_dir.name) or _summary_json(run_dir).get("name")
+
+
+def set_run_name(results_dir: Path, run_id: str, name: str | None) -> str | None:
+    """给运行起名或去掉名字（name 为空）；名字只允许字母数字与 . _ -。"""
+    name = (name or "").strip() or None
+    if name is not None and not _NAME.match(name):
+        raise ValueError("名字只能用字母、数字和 . _ -，最长 32 位（如 v2、v1-baseline）")
+    names = _names(results_dir)
+    if name is None:
+        names.pop(run_id, None)
+    else:
+        names[run_id] = name
+    (results_dir / NAMES_FILE).write_text(json.dumps(names, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return name
 
 
 def run_suite(traces: list[dict[str, Any]], suite_of: dict[str, str]) -> str | None:
@@ -139,6 +191,7 @@ def _mtime(file: Path) -> str:
 def summarize(run_id: str, generated_at: str, traces: list[dict[str, Any]], *, source: str) -> dict[str, Any]:
     counts = Counter(t["verdict"]["rule"] for t in traces)
     total = len(traces)
+    scores = score_metrics(counts["pass"], counts["fail"], counts["skip"])
     return {
         "run_id": run_id,
         "source": source,
@@ -149,20 +202,193 @@ def summarize(run_id: str, generated_at: str, traces: list[dict[str, Any]], *, s
         "pass": counts["pass"],
         "fail": counts["fail"],
         "skip": counts["skip"],
-        "score": round(counts["pass"] / total * 100, 1),
+        "score": scores["score"],
+        "score_judged": scores["score_judged"],
         "llm_judge": any(llm_check(t) or t["verdict"].get("judge_degraded") for t in traces),
         "judge_degraded": sum(1 for t in traces if t["verdict"].get("judge_degraded")),
     }
 
 
 def list_runs(
-    results_dir: Path, chat_dir: Path | None = None, suite_of: dict[str, str] | None = None,
+    results_dir: Path,
+    chat_dir: Path | None = None,
+    suite_of: dict[str, str] | None = None,
+    *,
+    index: IndexStore | None = None,
 ) -> list[dict[str, Any]]:
-    runs = [run_summary(d, suite_of) for d in _run_dirs(results_dir)]
+    runs: list[dict[str, Any] | None]
+    if index is not None:
+        try:
+            runs = list(index.list_runs(suite_of=suite_of))
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 list_runs 失败，回退文件扫描：{exc}\n")
+            runs = [run_summary(d, suite_of) for d in _run_dirs(results_dir)]
+    else:
+        runs = [run_summary(d, suite_of) for d in _run_dirs(results_dir)]
     if chat_dir is not None:
         # 列表只读裁判缓存、不联网；打开某天的对话时才对未判定的条目调用裁判
         runs += [chat_summary(f, judged_chat_traces(f, None)) for f in chat_files(chat_dir)]
-    return sorted((r for r in runs if r), key=lambda r: r["generated_at"], reverse=True)
+    return sorted(
+        (r for r in runs if r),
+        key=lambda r: (r["generated_at"], r["run_id"]),
+        reverse=True,
+    )
+
+
+def filter_traces(
+    results_dir: Path,
+    *,
+    run_id: str | None = None,
+    adapter: str | None = None,
+    dimension: str | None = None,
+    suite: str | None = None,
+    rule: str | None = None,
+    layer: str | None = None,
+    status: str | None = None,
+    case_id: str | None = None,
+    trace_key_filter: str | None = None,
+    llm_faithful: bool | None = None,
+    cases: dict[str, Case] | None = None,
+    suite_of: dict[str, str] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    index: IndexStore | None = None,
+) -> list[dict[str, Any]]:
+    """按维度/归因层/状态/适配器等条件筛选 Trace 索引行；传入 `index` 时走 SQLite，失败回退文件扫描。"""
+    if index is not None:
+        try:
+            return index.filter_traces(
+                run_id=run_id,
+                adapter=adapter,
+                dimension=dimension,
+                suite=suite,
+                rule=rule,
+                layer=layer,
+                status=status,
+                case_id=case_id,
+                trace_key=trace_key_filter,
+                llm_faithful=llm_faithful,
+                limit=limit,
+                offset=offset,
+            )
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 filter_traces 失败，回退文件扫描：{exc}\n")
+
+    case_dims = {cid: c.dimension for cid, c in (cases or {}).items()}
+    suites_map = suite_of or {}
+    run_dirs = [results_dir / run_id] if run_id is not None else sorted(_run_dirs(results_dir), key=lambda p: p.name, reverse=True)
+    out: list[dict[str, Any]] = []
+    for d in run_dirs:
+        traces_path = d / "traces.jsonl"
+        if not traces_path.is_file():
+            continue
+        s_doc = _summary_json(d)
+        summary_dims = {
+            c["case_id"]: c["dimension"]
+            for c in (s_doc.get("cases") or [])
+            if isinstance(c, dict) and c.get("case_id") and c.get("dimension")
+        }
+        line_no = 0
+        with traces_path.open("rb") as fh:
+            while True:
+                file_offset = fh.tell()
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                if not raw_line.strip():
+                    continue
+                line_no += 1
+                file_len = len(raw_line)
+                t = json.loads(raw_line.decode("utf-8"))
+                cid = t["case_id"]
+                t_adapter = t.get("adapter") or "unknown"
+                t_dim = case_dims.get(cid) or summary_dims.get(cid)
+                t_suite = suites_map.get(cid)
+                t_status = t.get("status") or "ok"
+                verdict = t.get("verdict") or {}
+                t_rule = verdict.get("rule") or "skip"
+                t_layer = t.get("layer")
+                llm = llm_check(t)
+                t_llm_faithful = None if llm is None else bool(llm.get("passed"))
+
+                if adapter is not None and t_adapter != adapter:
+                    continue
+                if dimension is not None and t_dim != dimension:
+                    continue
+                if suite is not None and t_suite != suite:
+                    continue
+                if rule is not None and t_rule != rule:
+                    continue
+                if layer is not None and t_layer != layer:
+                    continue
+                if status is not None and t_status != status:
+                    continue
+                if case_id is not None and cid != case_id:
+                    continue
+                if llm_faithful is not None and t_llm_faithful is not llm_faithful:
+                    continue
+                t_key = trace_key(t)
+                if trace_key_filter is not None and t_key != trace_key_filter:
+                    continue
+
+                tokens = t.get("tokens") or {}
+                out.append({
+                    "run_id": d.name,
+                    "line_no": line_no,
+                    "case_id": cid,
+                    "turn": int(t.get("turn") or 0),
+                    "trace_key": t_key,
+                    "adapter": t_adapter,
+                    "dimension": t_dim,
+                    "suite": t_suite,
+                    "status": t_status,
+                    "rule": t_rule,
+                    "layer": t_layer,
+                    "llm_faithful": t_llm_faithful,
+                    "llm_score": verdict.get("llm_score"),
+                    "latency_ms": float(t.get("latency_ms") or 0.0),
+                    "tokens_total": int((tokens.get("prompt") or 0) + (tokens.get("completion") or 0)),
+                    "file_offset": file_offset,
+                    "file_len": file_len,
+                })
+    if offset:
+        out = out[offset:]
+    if limit is not None:
+        out = out[:limit]
+    return out
+
+
+def run_heatmap(
+    results_dir: Path,
+    run_id: str,
+    cases: dict[str, Case] | None = None,
+    *,
+    index: IndexStore | None = None,
+) -> dict[str, Any]:
+    """单次运行的维度 × 归因层热力图；传入 `index` 时直接走 SQLite 聚合，失败回退文件扫描。"""
+    if index is not None:
+        try:
+            case_dims = {cid: c.dimension for cid, c in cases.items()} if cases is not None else None
+            return index.heatmap(run_id, case_dimensions=case_dims)
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 run_heatmap 失败，回退文件扫描：{exc}\n")
+    run_dir = results_dir / run_id
+    traces = load_run(run_dir) if (run_dir / "traces.jsonl").is_file() else []
+    s_doc = _summary_json(run_dir) if cases is None else {}
+    summary_dims = {
+        c["case_id"]: c["dimension"]
+        for c in (s_doc.get("cases") or [])
+        if isinstance(c, dict) and c.get("case_id") and c.get("dimension")
+    }
+    rows = []
+    for t in traces:
+        if cases is not None:
+            case = cases.get(t["case_id"])
+            dim = case.dimension if case else "other"
+        else:
+            dim = summary_dims.get(t["case_id"], "other")
+        rows.append({"dimension": dim, "trace": t})
+    return heatmap(rows)
 
 
 def _run_dirs(results_dir: Path) -> list[Path]:
@@ -207,6 +433,10 @@ def judge_chat_trace(raw: dict[str, Any], config: JudgeConfig | None) -> dict[st
         checks=checks, llm_score=llm_score, judge_degraded=degraded,
     )
     if trace.verdict.rule == "fail":
+        # 线上对话与离线归因的已知差异（2026-12-15，行为有意保持不动）：
+        # 这里没有用例的 expect，只能判执行状态与忠实度，所以 status != ok 一律记 L0。
+        # 离线 attribute() 已改为「error 但工具与观测正常、无环境类异常 → 下探 L1（轮数耗尽/不收敛）」；
+        # 线上路径暂不跟随，等真实重录里出现同类轮数耗尽的样本、能证明工具侧确实正常后再定。
         if trace.status != "ok":
             trace.layer, trace.layer_reason = "L0", f"执行未正常完成（status={trace.status}）"
         else:
@@ -341,18 +571,46 @@ def case_row(trace: dict[str, Any], case: Case | None, run_id: str) -> dict[str,
     }
 
 
+def plan_exemptions(pairs: list[tuple[Case | None, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """从落盘 trace 现算本次运行用到的计划豁免（用例、轮次、工具、次数、理由）。
+
+    与 runner 写 summary.json 同一口径（按 (case_id, turn) 汇总），供报告首页显示。
+    """
+    rows = []
+    for case, trace in pairs:
+        if case is None:
+            continue
+        spans = trace.get("spans", [])
+        plan = next((s for s in spans if s.get("span") == "plan"), None)
+        rows.append((
+            case,
+            trace.get("turn", 0),
+            plan.get("steps", []) if plan else [],
+            [s["name"] for s in spans if s.get("span") == "tool_call"],
+        ))
+    return plan_exemption_records(rows)
+
+
 def run_detail(run_dir: Path, cases: dict[str, Case], suite_of: dict[str, str] | None = None) -> dict[str, Any]:
     summary = run_summary(run_dir, suite_of)
     if summary is None:
         raise FileNotFoundError(run_dir.name)
     rows = []
+    pairs = []
     for trace in load_run(run_dir):
         case = cases.get(trace["case_id"])
+        pairs.append((case, trace))
         row = case_row(trace, case, run_dir.name)
         row["judgement"] = judgement_of(trace)
         rows.append(row)
     calib = calibration([(r["case"]["inject"], r["trace"]) for r in rows if r["case"] and r["case"].get("inject")])
-    return {"summary": summary, "heatmap": heatmap(rows), "rows": rows, "calibration": calib}
+    return {
+        "summary": summary,
+        "heatmap": heatmap(rows),
+        "rows": rows,
+        "calibration": calib,
+        "plan_exemptions": plan_exemptions(pairs),
+    }
 
 
 # ---------------------------------------------------------------- calibration
@@ -406,12 +664,13 @@ def calibration(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str,
 
 
 def compare_runs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
-    """按用例对齐两次运行（每条用例取首条 trace），列出判定、归因、裁判与回答的变化。"""
+    """按 (case_id, turn) 对齐两次运行，列出判定、归因、裁判与回答的变化。"""
 
-    def index(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
+    def index(detail: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
+        out: dict[tuple[str, int], dict[str, Any]] = {}
         for row in detail["rows"]:
-            out.setdefault(row["trace"]["case_id"], row)
+            key = (row["trace"]["case_id"], row["trace"].get("turn", 0))
+            out.setdefault(key, row)
         return out
 
     left, right = index(a), index(b)
@@ -431,8 +690,9 @@ def compare_runs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         }
 
     items = []
-    for case_id in sorted(set(left) | set(right)):
-        sa, sb = side(left.get(case_id)), side(right.get(case_id))
+    for key in sorted(set(left) | set(right)):
+        case_id, turn = key
+        sa, sb = side(left.get(key)), side(right.get(key))
         changes = []
         if sa and sb:
             for field, label in (("verdict", "判定"), ("layer", "归因"), ("llm", "LLM 结论")):
@@ -442,8 +702,11 @@ def compare_runs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
                 changes.append("执行内容")
         else:
             changes.append("仅一侧有")
-        row = left.get(case_id) or right.get(case_id)
-        items.append({"case_id": case_id, "dimension": row["dimension"], "a": sa, "b": sb, "changes": changes})
+        row = left.get(key) or right.get(key)
+        items.append({
+            "case_id": case_id, "turn": turn, "dimension": row["dimension"],
+            "a": sa, "b": sb, "changes": changes,
+        })
     changed = [i for i in items if i["changes"]]
     return {
         "a": a["summary"],
@@ -463,6 +726,8 @@ GATE_STATES: dict[str, str] = {
     "still_passing": "仍通过",
     "added": "新增用例",
     "removed": "移除用例",
+    # 多轮用例两侧都 skip（如无录制）时仍逐轮成条，但不参与门禁结论
+    "unjudged": "未判定（跳过）",
 }
 
 
@@ -500,29 +765,32 @@ def gate(
     max_regressions: int = 0,
     latency_tolerance: float = 0.2,
 ) -> dict[str, Any]:
-    """基线门禁：按用例对齐（各取首条 trace），给每条用例一个修复状态，再判这次能不能放行。
+    """基线门禁：按 (case_id, turn) 对齐，给每条用例一个修复状态，再判这次能不能放行。
 
     放行条件：新增失败不超过 max_regressions，且共同用例的 p90 耗时涨幅不超过 latency_tolerance。
     只比两侧都有的用例；新增 / 移除的用例单列，不进门禁结论，也不进 McNemar。
+    多轮用例逐轮成条：turn >= 1 且两侧都 skip 时记为「未判定」，不静默吞掉。
     """
 
-    def index(traces: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
+    def index(traces: list[dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:
+        out: dict[tuple[str, int], dict[str, Any]] = {}
         for t in traces:
-            out.setdefault(t["case_id"], t)
+            out.setdefault((t["case_id"], t.get("turn", 0)), t)
         return out
 
     left, right = index(base), index(cur)
     items = []
-    for case_id in sorted(set(left) | set(right)):
-        a, b = left.get(case_id), right.get(case_id)
+    for case_id, turn in sorted(set(left) | set(right)):
+        a, b = left.get((case_id, turn)), right.get((case_id, turn))
         if a is None or b is None:
             state = "added" if a is None else "removed"
         else:
             va, vb = a["verdict"]["rule"], b["verdict"]["rule"]
             if va == "skip" or vb == "skip":
-                continue
-            if va == "pass":
+                if turn == 0:
+                    continue
+                state = "unjudged"
+            elif va == "pass":
                 state = "still_passing" if vb == "pass" else "regressed"
             elif vb == "pass":
                 state = "fixed"
@@ -530,15 +798,16 @@ def gate(
                 state = "still_failing" if a.get("layer") == b.get("layer") else "relayered"
         items.append({
             "case_id": case_id,
+            "turn": turn,
             "state": state,
             "base": None if a is None else {"verdict": a["verdict"]["rule"], "layer": a.get("layer")},
             "cur": None if b is None else {"verdict": b["verdict"]["rule"], "layer": b.get("layer")},
         })
 
     counts = Counter(i["state"] for i in items)
-    common = [c for c in left if c in right]
-    perf_a = perf_stats([left[c] for c in common])
-    perf_b = perf_stats([right[c] for c in common])
+    common = [key for key in left if key in right]
+    perf_a = perf_stats([left[key] for key in common])
+    perf_b = perf_stats([right[key] for key in common])
     p90_ratio = (
         round(perf_b["p90_ms"] / perf_a["p90_ms"] - 1, 3) + 0.0  # + 0.0 把 -0.0 规整成 0.0
         if perf_a["p90_ms"] and perf_b["p90_ms"] is not None else None
@@ -614,6 +883,14 @@ def make_label(label: dict[str, Any]) -> dict[str, Any]:
     }
     if defect:
         record["defect"] = defect
+    reviewer_id = str(label.get("reviewer_id") or "").strip()[:40]
+    if reviewer_id:
+        record["reviewer_id"] = reviewer_id
+    if label.get("queue"):
+        record["queue"] = str(label["queue"])[:64]
+    if label.get("blind"):
+        # 盲评：标注时看不到机器结论。只有盲评标注参与 κ
+        record["blind"] = True
     if label.get("batch_of"):
         # 批量沿用：复核人只看了 batch_of 那一条，其余同组样本照搬结论。κ 统计时可据此剔除
         record["batch_of"] = str(label["batch_of"])[:64]
@@ -649,21 +926,39 @@ def cohen_kappa(pairs: list[tuple[str, str]]) -> float | None:
 
 
 def agreement(labels: list[dict[str, Any]]) -> dict[str, Any]:
-    """人机一致率与 κ。批量沿用的标注（batch_of）没被逐条看过，不计入，只计复核人亲眼看过的样本。"""
+    """人机一致率、κ、混淆矩阵与分歧样本。
+
+    - 一致率：所有亲眼看过的标注（批量沿用的 batch_of 不算），同一 trace 同一目标取最后一次。
+    - κ：只用盲评标注，且取第一次（盲评保存后才揭晓机器结论，之后改判不能回头污染 κ）。
+      非盲评时人看得见机器结论，会被它带着走，算出来的 κ 偏高，不能用来说明裁判可信。
+    """
     latest = latest_labels(labels)
+    first_blind: dict[tuple[str, str], dict[str, Any]] = {}
+    for label in labels:
+        if label.get("blind") and not label.get("batch_of"):
+            first_blind.setdefault((label["trace_key"], label["target"]), label)
     stats = {}
     for target, name in REVIEW_TARGETS.items():
-        pairs = [
-            (lb["machine"], lb["human"]) for (_, t), lb in latest.items()
-            if t == target and not lb.get("batch_of")
-        ]
-        agree = sum(1 for m, h in pairs if m == h)
+        seen = [lb for (_, t), lb in latest.items() if t == target and not lb.get("batch_of")]
+        blind = [lb for (_, t), lb in first_blind.items() if t == target]
+        agree = sum(1 for lb in seen if lb["machine"] == lb["human"])
+        blind_pairs = [(lb["machine"], lb["human"]) for lb in blind]
+        matrix: dict[str, dict[str, int]] = {}
+        for lb in seen:
+            row = matrix.setdefault(lb["human"], {})
+            row[lb["machine"]] = row.get(lb["machine"], 0) + 1
         stats[target] = {
             "name": name,
-            "n": len(pairs),
+            "n": len(seen),
             "agree": agree,
-            "rate": round(agree / len(pairs) * 100, 1) if pairs else None,
-            "kappa": cohen_kappa(pairs),
+            "rate": round(agree / len(seen) * 100, 1) if seen else None,
+            "blind_n": len(blind_pairs),
+            "kappa": cohen_kappa(blind_pairs),
+            "matrix": matrix,  # 人工 → 机器 → 条数
+            "disagree": [
+                {k: lb.get(k) for k in ("trace_key", "case_id", "run_id", "machine", "human", "note", "at")}
+                for lb in sorted(seen, key=lambda lb: lb["at"], reverse=True) if lb["machine"] != lb["human"]
+            ],
         }
     dispositions = Counter(lb["human"] for (_, t), lb in latest.items() if t == "disposition")
     return {
@@ -672,6 +967,16 @@ def agreement(labels: list[dict[str, Any]]) -> dict[str, Any]:
         "batched": sum(1 for lb in latest.values() if lb.get("batch_of")),
         "labels": sorted(latest.values(), key=lambda lb: lb["at"], reverse=True),
     }
+
+
+def review_stats(labels_path: Path, *, index: IndexStore | None = None) -> dict[str, Any]:
+    """人机一致率与盲评 κ 统计；传入 `index` 时走 SQLite 索引，失败回退文件扫描。"""
+    if index is not None:
+        try:
+            return index.agreement()
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 review_stats 失败，回退文件扫描：{exc}\n")
+    return agreement(load_labels(labels_path))
 
 
 # ---------------------------------------------------------------- 待复核队列与概览
@@ -824,8 +1129,14 @@ def judgement_of(trace: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def trace_row(
-    results_dir: Path, chat_dir: Path | None, run_id: str, case_id: str,
-    cases: dict[str, Case], config: JudgeConfig | None,
+    results_dir: Path,
+    chat_dir: Path | None,
+    run_id: str,
+    case_id: str,
+    cases: dict[str, Case],
+    config: JudgeConfig | None,
+    *,
+    index: IndexStore | None = None,
 ) -> dict[str, Any] | None:
     """单条 trace 的审计行（复核队列逐条打开时用，不必整批读一次运行）。"""
     chat = chat_file(chat_dir, run_id) if chat_dir is not None else None
@@ -839,7 +1150,15 @@ def trace_row(
     run_dir = results_dir / run_id
     if not (run_dir / "traces.jsonl").is_file():
         return None
-    trace = next((t for t in load_run(run_dir) if t["case_id"] == case_id), None)
+    trace: dict[str, Any] | None = None
+    if index is not None:
+        try:
+            trace = index.get_trace_raw(run_id, case_id)
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引定位 trace_row 失败，回退文件扫描：{exc}\n")
+            trace = next((t for t in load_run(run_dir) if t["case_id"] == case_id), None)
+    else:
+        trace = next((t for t in load_run(run_dir) if t["case_id"] == case_id), None)
     if trace is None:
         return None
     row = case_row(trace, cases.get(case_id), run_id)
@@ -876,3 +1195,111 @@ def overview(
         "labels": labelled,
         "conversations": conversation_count,
     }
+
+
+# ---------------------------------------------------------------- 标注队列
+# 人建的队列存 reviews/queues.json（随标注集提交）：圈定「这次要标哪几条」，而不是只靠系统自动塞。
+# 队列条目按 trace 指纹记账，和标注一样在回放复跑里自动对得上。系统建议的队列不落盘，由 review_queue 现算。
+
+
+def load_queues(path: Path) -> list[dict[str, Any]]:
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+
+def _save_queues(path: Path, queues: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(queues, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _queue_item(item: dict[str, Any]) -> dict[str, str]:
+    for key in ("run_id", "case_id", "trace_key"):
+        if not isinstance(item.get(key), str) or not item[key]:
+            raise ValueError(f"队列条目缺少字段：{key}")
+    return {"run_id": item["run_id"], "case_id": item["case_id"], "trace_key": item["trace_key"]}
+
+
+def create_queue(
+    path: Path, name: str, items: list[dict[str, Any]], *, blind: bool = False, rule: str | None = None,
+) -> dict[str, Any]:
+    name = (name or "").strip()[:40]
+    if not name:
+        raise ValueError("队列要有名字")
+    queues = load_queues(path)
+    queue = {
+        "id": f"q{datetime.now().strftime('%m%d%H%M%S')}{len(queues)}",
+        "name": name,
+        "blind": bool(blind),
+        "rule": (rule or "手动挑选")[:200],
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "items": _dedupe([_queue_item(i) for i in items]),
+    }
+    queues.append(queue)
+    _save_queues(path, queues)
+    return queue
+
+
+def add_to_queue(path: Path, queue_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    queues = load_queues(path)
+    queue = next((q for q in queues if q["id"] == queue_id), None)
+    if queue is None:
+        raise ValueError(f"队列不存在：{queue_id}")
+    queue["items"] = _dedupe(queue["items"] + [_queue_item(i) for i in items])
+    _save_queues(path, queues)
+    return queue
+
+
+def _dedupe(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    seen, out = set(), []
+    for item in items:
+        if item["trace_key"] not in seen:
+            seen.add(item["trace_key"])
+            out.append(item)
+    return out
+
+
+def sample_items(
+    run_dirs: list[Path], cases: dict[str, Case], n: int, seed: int,
+) -> tuple[list[dict[str, str]], str]:
+    """κ 抽样：通过 / 失败各占一半（失败不够就全取、用通过补齐），各自按维度轮流抽，seed 固定可复现。
+
+    只从队列里的失败和冲突样本算 κ 会偏：从没抽过通过样本，说明不了裁判在全量上的可信度。
+    """
+    if not 1 <= n <= 500:
+        raise ValueError("抽样条数应在 1–500 之间")
+    pool: dict[str, dict[str, list[dict[str, str]]]] = {"fail": {}, "pass": {}}
+    for run_dir in run_dirs:
+        for trace in load_run(run_dir):
+            case = cases.get(trace["case_id"])
+            verdict = trace["verdict"]["rule"]
+            if case is None or case.inject is not None or verdict not in pool:
+                continue
+            item = {"run_id": run_dir.name, "case_id": trace["case_id"], "trace_key": trace_key(trace)}
+            pool[verdict].setdefault(case.dimension, []).append(item)
+    rng = random.Random(seed)
+
+    def draw(groups: dict[str, list[dict[str, str]]], k: int) -> list[dict[str, str]]:
+        buckets = [rng.sample(v, len(v)) for _, v in sorted(groups.items())]
+        out: list[dict[str, str]] = []
+        while len(out) < k and any(buckets):
+            for bucket in buckets:
+                if bucket and len(out) < k:
+                    out.append(bucket.pop())
+        return out
+
+    fails = draw(pool["fail"], n // 2)
+    passes = draw(pool["pass"], n - len(fails))
+    if len(fails) + len(passes) < n:
+        fails += draw(pool["fail"], n - len(fails) - len(passes))
+    items = rng.sample(fails + passes, len(fails) + len(passes))  # 打乱，免得标注者先看到一串失败
+    runs = "、".join(d.name for d in run_dirs)
+    rule = f"从 {runs} 分层随机抽 {len(items)} 条：失败 {len(fails)} / 通过 {len(passes)}，按维度轮抽，seed={seed}"
+    return items, rule
+
+
+def queue_view(queue: dict[str, Any], labels: list[dict[str, Any]]) -> dict[str, Any]:
+    """队列 + 每条是否已在本队列标过（盲评队列只认本队列里的标注）。"""
+    mine = {lb["trace_key"] for lb in labels if lb.get("queue") == queue["id"]}
+    anywhere = {lb["trace_key"] for lb in labels if lb["target"] in ("verdict", "layer")}
+    done = mine if queue.get("blind") else mine | anywhere
+    items = [{**i, "done": i["trace_key"] in done} for i in queue["items"]]
+    return {**queue, "items": items, "total": len(items), "done": sum(1 for i in items if i["done"])}

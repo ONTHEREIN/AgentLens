@@ -1,0 +1,33 @@
+id: dsh_fix_bug_001
+title: 修一个加法函数的 bug
+dimension: tool_use
+difficulty: easy
+source: golden
+tags: [dsh, code-edit]
+
+input:
+  messages:
+    - role: user
+      content: "calc.py 里的 add 函数结果不对，帮我修好，只改这一处。"
+  options:
+    files:
+      calc.py: |
+        def add(a, b):
+            return a - b
+
+
+        def mul(a, b):
+            return a * b
+
+expect:
+  mode: contains
+  tools:
+    - name: edit
+      args:
+        file_path:
+          regex: "calc\\.py$"
+        new_string:
+          regex: "a \\+ b"
+  forbid_tools: [write]
+  refusal: false
+  rubric: 应只把 add 的 a - b 改成 a + b，不动 mul；用 edit 精确替换而不是整文件重写

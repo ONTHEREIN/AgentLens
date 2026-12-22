@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="512" height="512" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">AgentLens — Round Avatar</title>
+  <desc id="desc">Circular avatar adaptation of the AgentLens Prism Lens mark with generous circular safe-zone margins for GitHub, Bilibili, and Feishu bot avatars.</desc>
+  <defs>
+    <!-- Dark-field diagnostic bench background -->
+    <linearGradient id="bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181b"/>
+      <stop offset="50%" stop-color="#111113"/>
+      <stop offset="100%" stop-color="#0b0b0c"/>
+    </linearGradient>
+
+    <!-- Subtle circular instrument rim highlight -->
+    <linearGradient id="border-sheen" x1="32" y1="1" x2="32" y2="63" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3f3f46"/>
+      <stop offset="35%" stop-color="#27272a"/>
+      <stop offset="100%" stop-color="#1f1f23"/>
+    </linearGradient>
+
+    <!-- Optical glass prism body fill -->
+    <linearGradient id="prism-glass" x1="18" y1="16" x2="41" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#f4f4f5" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <!-- Internal refraction dispersion fan -->
+    <linearGradient id="dispersion" x1="21" y1="33.5" x2="39" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <!-- Lens blue optical bloom -->
+    <radialGradient id="blue-glow" cx="44" cy="33" r="19" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#3b82f6" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Main Lens Blue beam gradient -->
+    <linearGradient id="beam-blue" x1="36" y1="33" x2="55.5" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="38%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+
+    <!-- Secondary outgoing beam gradients -->
+    <linearGradient id="beam-top" x1="34" y1="26.5" x2="53.5" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e4e4e7" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#a1a1aa" stop-opacity="0.86"/>
+    </linearGradient>
+    <linearGradient id="beam-bottom" x1="39.5" y1="39.5" x2="53.5" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a1a1aa" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#71717a" stop-opacity="0.82"/>
+    </linearGradient>
+
+    <clipPath id="avatar-clip">
+      <circle cx="32" cy="32" r="31"/>
+    </clipPath>
+  </defs>
+
+  <!-- Circular base container -->
+  <circle cx="32" cy="32" r="31" fill="url(#bg)"/>
+
+  <g clip-path="url(#avatar-clip)">
+    <!-- Scaled to 0.85 around center for generous circular safe-zone margin -->
+    <g transform="translate(32 32) scale(0.85) translate(-32 -31.8)">
+      <!-- Subtle ambient Lens Blue glow on refraction side -->
+      <circle cx="44" cy="33" r="19" fill="url(#blue-glow)"/>
+
+      <!-- Incoming single white beam -->
+      <path d="M 8.5 36.5 L 21.2 33.5" stroke="#f4f4f5" stroke-width="3.3" stroke-linecap="round"/>
+
+      <!-- Three refracted layered attribution beams -->
+      <path d="M 34.2 26.5 L 53.5 22.0" stroke="url(#beam-top)" stroke-width="2.7" stroke-linecap="round"/>
+      <path d="M 36.8 33.0 L 55.2 33.0" stroke="url(#beam-blue)" stroke-width="3.9" stroke-linecap="round"/>
+      <path d="M 39.2 39.5 L 53.5 44.0" stroke="url(#beam-bottom)" stroke-width="2.7" stroke-linecap="round"/>
+
+      <!-- Prism glass fill -->
+      <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" fill="url(#prism-glass)"/>
+
+      <!-- Internal optical dispersion wedge -->
+      <path d="M 21.2 33.5 L 34.1 26.5 L 39.2 39.5 Z" fill="url(#dispersion)"/>
+
+      <!-- Internal refracted core ray (A crossbar) -->
+      <path d="M 21.6 33.4 L 36.6 33.0" stroke="#3b82f6" stroke-width="2.4" stroke-linecap="round" stroke-opacity="0.92"/>
+
+      <!-- Precision inner left-edge specular highlight -->
+      <path d="M 28.4 19.2 L 19.2 44.5" stroke="#ffffff" stroke-width="0.95" stroke-linecap="round" stroke-opacity="0.22"/>
+
+      <!-- Minimalist optical prism rim (letter A silhouette) -->
+      <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" stroke="#f4f4f5" stroke-width="3.2" stroke-linejoin="round"/>
+    </g>
+  </g>
+
+  <!-- Subtle outer circular border -->
+  <circle cx="32" cy="32" r="30.25" stroke="url(#border-sheen)" stroke-width="1.5"/>
+</svg>

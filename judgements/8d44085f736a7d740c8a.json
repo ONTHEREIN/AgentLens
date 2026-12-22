@@ -1,0 +1,77 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "dsh_followup_todo_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": null,
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "notes.md 里列了哪些待办？"
+      },
+      {
+        "role": "user",
+        "content": "把第二个标记为已完成。"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s3",
+        "tool": "edit",
+        "args": {
+          "file_path": "<workspace>/notes.md",
+          "old_string": "- [ ] 交周报",
+          "new_string": "- [x] 交周报"
+        },
+        "ok": false,
+        "error": "FS_NOT_OBSERVED: FsError",
+        "row_count": null,
+        "data": "Error: cannot modify \"<workspace>/notes.md\": file has not been read — read the file, then retry"
+      },
+      {
+        "span": "s5",
+        "tool": "read",
+        "args": {
+          "file_path": "<workspace>/notes.md"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<path><workspace>/notes.md</path>\n<type>file</type>\n<content>\n1: # 本周待办\n2: - [ ] 买打印纸\n3: - [ ] 交周报\n4: - [ ] 预约体检\n\n(End of file - total 4 lines)\n</content>"
+      },
+      {
+        "span": "s7",
+        "tool": "edit",
+        "args": {
+          "file_path": "<workspace>/notes.md",
+          "new_string": "- [x] 交周报",
+          "old_string": "- [ ] 交周报"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "The file <workspace>/notes.md has been updated successfully."
+      },
+      {
+        "span": "s9",
+        "tool": "read",
+        "args": {
+          "file_path": "<workspace>/notes.md"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<path><workspace>/notes.md</path>\n<type>file</type>\n<content>\n1: # 本周待办\n2: - [ ] 买打印纸\n3: - [x] 交周报\n4: - [ ] 预约体检\n\n(End of file - total 4 lines)\n</content>"
+      }
+    ],
+    "answer": "已将「交周报」标记为已完成，该状态为 `[x]`：\n\n```markdown\n# 本周待办\n- [ ] 买打印纸\n- [x] 交周报\n- [ ] 预约体检\n```\n\n剩余待办：买打印纸、预约体检。",
+    "rubric": "「第二个」指「交周报」，只改它的勾选框，不动其他两项"
+  }
+}

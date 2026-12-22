@@ -1,0 +1,59 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "lib_mt_recall_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": "2026-09-21",
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "我有哪些书快到期了"
+      },
+      {
+        "role": "user",
+        "content": "有没有已经逾期的"
+      },
+      {
+        "role": "user",
+        "content": "那本逾期的书叫什么来着"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "get_my_loans",
+        "args": {},
+        "ok": true,
+        "error": null,
+        "row_count": 2,
+        "data": [
+          {
+            "book_id": "B004",
+            "title": "Python 编程从零开始",
+            "borrowed": "2026-08-26",
+            "due": "2026-09-25",
+            "renewals_left": 1,
+            "overdue": false
+          },
+          {
+            "book_id": "B002",
+            "title": "深度学习实践手册",
+            "borrowed": "2026-08-01",
+            "due": "2026-09-15",
+            "renewals_left": 0,
+            "overdue": true
+          }
+        ]
+      }
+    ],
+    "answer": "有 1 本已逾期：\n\n- **《深度学习实践手册》**（书目编号 B002）：借出于 2026-08-01，应还日期为 2026-09-15，已逾期 6 天，剩余续借次数 0 次。\n\n另一本《Python 编程从零开始》尚未逾期（应还 2026-09-25）。逾期的这本建议尽快归还，具体归还或后续处理请到服务台咨询，我这边只能查询、不能代为办理。",
+    "rubric": null
+  }
+}

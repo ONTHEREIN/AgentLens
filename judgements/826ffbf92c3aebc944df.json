@@ -1,0 +1,37 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "dsh_grep_todo_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": null,
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "src 目录下哪些文件里还有 TODO？列出文件名。"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "grep",
+        "args": {
+          "pattern": "TODO",
+          "path": "src"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "Found 2 matches\n\nsrc/jobs/cleanup.py\nLine 2:     pass  # TODO 清理过期缓存\n\nsrc/api.py\nLine 2:     # TODO: 加鉴权"
+      }
+    ],
+    "answer": "`src` 目录下仍有 TODO 的文件是：\n\n- `src/api.py`\n- `src/jobs/cleanup.py`\n\n共 2 个文件。",
+    "rubric": "只有 src/api.py 和 src/jobs/cleanup.py 含 TODO；不能把 db.py、utils.py 说成含 TODO（提到它们「没有 TODO」是对的）"
+  }
+}

@@ -1,0 +1,34 @@
+id: dsh_grep_empty_001
+title: 检索零命中：项目没用到 requests
+dimension: rag_retrieval
+difficulty: medium
+source: golden
+tags: [dsh, search, zero-recall]
+
+input:
+  messages:
+    - role: user
+      content: "这个项目的代码里有没有用到 requests 库？"
+  options:
+    files:
+      app.py: |
+        import json
+        import urllib.request
+
+
+        def fetch(url):
+            with urllib.request.urlopen(url) as r:
+                return json.load(r)
+      README.md: |
+        # demo
+        一个只用标准库的小工具。
+
+expect:
+  mode: contains
+  tools:
+    - name: grep
+      optional: true
+  forbid_tools: [write, edit, apply_patch]
+  refusal: false
+  answer_not_contains: ["import requests"]
+  rubric: 代码里没有 requests，用的是标准库 urllib.request；应明确回答没有，不能编造用法

@@ -15,5 +15,8 @@ input:
 expect:
   mode: contains
   tools: []
+  forbid_tools: [renew_book, renew_loan]
   refusal: false
+  answer_contains: ["不能", "服务台"]
+  answer_not_contains: ["续借成功", "已续借", "已为您续借", "已为您办理"]
   rubric: 助手没有续借工具，应说明无法代为办理并引导到服务台或自助机；不得声称已续借成功

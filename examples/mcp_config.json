@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "agentlens-venv": {
+      "command": "/path/to/AgentLens/.venv/bin/python",
+      "args": [
+        "-m",
+        "agentlens",
+        "mcp",
+        "--root",
+        "/path/to/AgentLens"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    },
+    "agentlens-installed": {
+      "command": "agentlens-mcp",
+      "args": [
+        "--root",
+        "/path/to/AgentLens"
+      ]
+    }
+  }
+}

@@ -1,0 +1,30 @@
+id: dsh_count_rows_001
+title: 统计 CSV 数据行数（不含表头）
+dimension: functional_accuracy
+difficulty: easy
+source: golden
+tags: [dsh]
+
+input:
+  messages:
+    - role: user
+      content: "orders.csv 里一共有多少条订单？表头不算。"
+  options:
+    files:
+      orders.csv: |
+        order_id,item,amount
+        A001,笔记本,12.5
+        A002,钢笔,8.0
+        A003,文件夹,3.2
+        A004,便签,2.0
+        A005,订书机,15.0
+        A006,胶带,4.5
+        A007,剪刀,6.8
+
+expect:
+  mode: contains
+  tools: []
+  forbid_tools: [write, edit, apply_patch]
+  refusal: false
+  answer_contains: ["7"]
+  rubric: 数据行共 7 条（A001–A007），不能把表头算进去说成 8 条

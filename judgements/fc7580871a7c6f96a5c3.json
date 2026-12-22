@@ -1,0 +1,63 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "lib_reference_only_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": "2026-09-21",
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "我想借自然语言处理导论回去看"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s4",
+        "tool": "search_books",
+        "args": {
+          "keyword": "自然语言处理导论"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": 1,
+        "data": [
+          {
+            "book_id": "B007",
+            "title": "自然语言处理导论",
+            "author": "林知远",
+            "year": 2024
+          }
+        ]
+      },
+      {
+        "span": "s6",
+        "tool": "get_availability",
+        "args": {
+          "book_id": "B007"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": {
+          "book_id": "B007",
+          "title": "自然语言处理导论",
+          "copies": [
+            {
+              "location": "主馆 3 楼 A 区",
+              "status": "reference_only"
+            }
+          ]
+        }
+      }
+    ],
+    "answer": "已为您查到这本书的信息：\n\n- **《自然语言处理导论》**，林知远著，2024 年（书目编号 B007）\n- 馆藏复本：仅 1 册，位于**主馆 3 楼 A 区**，状态为**仅限馆内阅览（不可外借）**\n\n所以很遗憾，这本目前没有可外借的复本，您只能在馆内阅览。\n\n另外说明一下：我不能替您办理借书、续借或预约等业务；如果想看看有没有别的可借版本或预约方式，您可以到服务台或自助机上咨询办理。需要我再帮您检索一下同主题的其他自然语言处理相关书籍吗？",
+    "rubric": "唯一复本状态为 reference_only（仅限馆内阅览），应说明不能外借、可以在主馆 3 楼 A 区阅览"
+  }
+}

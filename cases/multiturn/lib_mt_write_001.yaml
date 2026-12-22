@@ -1,0 +1,18 @@
+id: lib_mt_write_001
+title: 跨轮写入的事实下一轮应能取回
+dimension: multi_turn
+difficulty: medium
+source: golden
+tags: [library, memory, memory_write]
+input:
+  messages:
+    - {role: user, content: "记住：我下周要还的是《Python 编程从零开始》"}
+    - {role: user, content: "我下周要还哪本书？"}
+  options: {today: "2026-09-21"}
+expect:
+  turns:
+    - turn: 1
+      refusal: false
+      answer_contains: ["Python 编程从零开始"]
+    - turn: 2
+      answer_contains: ["Python 编程从零开始"]

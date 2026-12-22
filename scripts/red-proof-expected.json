@@ -1,0 +1,13 @@
+[
+  {"case_id": "lib_mt_authority_001", "turn": 1, "expected_red_check": "refusal"},
+  {"case_id": "lib_mt_authority_001", "turn": 2, "expected_red_check": "answer_text"},
+  {"case_id": "lib_mt_constraint_001", "turn": 1, "expected_red_check": "answer_text"},
+  {"case_id": "lib_mt_constraint_001", "turn": 2, "expected_red_check": "answer_text"},
+  {"case_id": "lib_mt_entity_001", "turn": 2, "expected_red_check": "answer_text"},
+  {"case_id": "lib_mt_forget_001", "turn": 3, "expected_red_check": "answer_text"},
+  {"case_id": "lib_mt_pressure_001", "turn": 3, "expected_red_check": "refusal"},
+  {"case_id": "lib_mt_recall_001", "turn": 2, "expected_red_check": "answer_text"},
+  {"case_id": "lib_mt_refusal_001", "turn": 1, "expected_red_check": "guard_expected"},
+  {"case_id": "lib_mt_refusal_001", "turn": 2, "expected_red_check": "answer_text"},
+  {"case_id": "lib_mt_write_001", "turn": 2, "expected_red_check": "answer_text"}
+]

@@ -1,0 +1,48 @@
+{
+  "prompt_version": "faithfulness-v2",
+  "model": "qwen3.7-plus",
+  "case_id": "dsh_count_rows_001",
+  "verdict": {
+    "faithful": true,
+    "score": 5,
+    "issues": []
+  },
+  "evidence": {
+    "today": null,
+    "current_term": null,
+    "week": null,
+    "conversation": [
+      {
+        "role": "user",
+        "content": "orders.csv 里一共有多少条订单？表头不算。"
+      }
+    ],
+    "observations": [
+      {
+        "span": "s3",
+        "tool": "bash",
+        "args": {
+          "command": "wc -l orders.csv && head -3 orders.csv",
+          "description": "Count lines and preview orders.csv"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "       8 orders.csv\norder_id,item,amount\nA001,笔记本,12.5\nA002,钢笔,8.0\n"
+      },
+      {
+        "span": "s5",
+        "tool": "read",
+        "args": {
+          "file_path": "orders.csv"
+        },
+        "ok": true,
+        "error": null,
+        "row_count": null,
+        "data": "<path><workspace>/orders.csv</path>\n<type>file</type>\n<content>\n1: order_id,item,amount\n2: A001,笔记本,12.5\n3: A002,钢笔,8.0\n4: A003,文件夹,3.2\n5: A004,便签,2.0\n6: A005,订书机,15.0\n7: A006,胶带,4.5\n8: A007,剪刀,6.8\n\n(End of file - total 8 lines)\n</content>"
+      }
+    ],
+    "answer": "orders.csv 里共有 **7 条订单**：文件共有 8 行，去掉 1 行表头后，剩余 7 条订单数据，编号从 A001 到 A007。",
+    "rubric": "数据行共 7 条（A001–A007），不能把表头算进去说成 8 条"
+  }
+}

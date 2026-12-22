@@ -3,8 +3,9 @@ __pycache__/
 .venv/
 .DS_Store
 
-# 本地运行产物与其他工具的会话记录
+# 本地运行产物与其他工具的会话记录；results/.cleanup.log 是失败清理的运行痕迹（本地保留）
 results/
+.local/
 .workbuddy/
 .env*
 
@@ -13,3 +14,11 @@ judgements/local/
 
 # 提交包产物（scripts/pack_submission.py 生成）
 dist/
+
+# 讲解视频工程（整目录不入库：源工程、素材、构建产物都不进 git；成片单独交付）
+video/
+
+# 桌面端构建缓存与动态组装的 Python 运行时资源
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/resources/

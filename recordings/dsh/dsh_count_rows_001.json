@@ -1,0 +1,263 @@
+{
+ "format": 1,
+ "input_sha": "e5849cf2a5458f60",
+ "model": "deepseek-flash",
+ "dsh_version": "0.2.1-rc.3",
+ "session_id": "session-49979519-a7cd-471d-a759-d0ba1970cf67",
+ "events": [
+  {
+   "type": "permission/preset",
+   "seq": 0,
+   "time": 1794680477415,
+   "data": {
+    "preset": "workspace-write"
+   }
+  },
+  {
+   "type": "sandbox/mode",
+   "seq": 1,
+   "time": 1794680477416,
+   "data": {
+    "mode": "workspace-write"
+   }
+  },
+  {
+   "type": "approval/policy",
+   "seq": 2,
+   "time": 1794680477416,
+   "data": {
+    "policy": "ask"
+   }
+  },
+  {
+   "type": "turn/start",
+   "seq": 4,
+   "time": 1794680477418,
+   "data": {
+    "turn": 1
+   }
+  },
+  {
+   "type": "step/start",
+   "seq": 6,
+   "time": 1794680477448,
+   "data": {
+    "turn": 1,
+    "step": 1
+   }
+  },
+  {
+   "type": "user/message",
+   "seq": 8,
+   "time": 1794680477599,
+   "data": {
+    "source": "user",
+    "text": "orders.csv 里一共有多少条订单？表头不算。"
+   }
+  },
+  {
+   "type": "user/message",
+   "seq": 9,
+   "time": 1794680477600,
+   "data": {
+    "source": "runtime-context",
+    "text": ""
+   }
+  },
+  {
+   "type": "request/context",
+   "seq": 11,
+   "time": 1794680477601,
+   "data": {
+    "provider": "deepseek-official",
+    "model": "deepseek-flash"
+   }
+  },
+  {
+   "type": "assistant/message",
+   "seq": 13,
+   "time": 1794680478897,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "usage": {
+     "inputTokens": 378,
+     "outputTokens": 68,
+     "cacheReadTokens": 5376,
+     "cacheWriteTokens": 0,
+     "totalTokens": 5822
+    },
+    "content": [
+     {
+      "type": "reasoning",
+      "text": ""
+     },
+     {
+      "type": "tool-call",
+      "id": "call_00_ET_bPJVGSYV8ISUMwbneDs38366",
+      "name": "bash"
+     }
+    ]
+   }
+  },
+  {
+   "type": "tool/call",
+   "seq": 14,
+   "time": 1794680478898,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "callId": "call_00_ET_bPJVGSYV8ISUMwbneDs38366",
+    "name": "bash",
+    "arguments": "{\"command\": \"wc -l orders.csv && head -3 orders.csv\", \"description\": \"Count lines and preview orders.csv\"}"
+   }
+  },
+  {
+   "type": "tool/result",
+   "seq": 17,
+   "time": 1794680478941,
+   "data": {
+    "turn": 1,
+    "step": 1,
+    "callId": "call_00_ET_bPJVGSYV8ISUMwbneDs38366",
+    "isError": false,
+    "text": "       8 orders.csv\norder_id,item,amount\nA001,笔记本,12.5\nA002,钢笔,8.0\n",
+    "truncated": false
+   }
+  },
+  {
+   "type": "step/end",
+   "seq": 18,
+   "time": 1794680478941,
+   "data": {
+    "turn": 1,
+    "step": 1
+   }
+  },
+  {
+   "type": "step/start",
+   "seq": 19,
+   "time": 1794680478950,
+   "data": {
+    "turn": 1,
+    "step": 2
+   }
+  },
+  {
+   "type": "assistant/message",
+   "seq": 20,
+   "time": 1794680479841,
+   "data": {
+    "turn": 1,
+    "step": 2,
+    "usage": {
+     "inputTokens": 232,
+     "outputTokens": 63,
+     "cacheReadTokens": 5632,
+     "cacheWriteTokens": 0,
+     "totalTokens": 5927
+    },
+    "content": [
+     {
+      "type": "reasoning",
+      "text": "8 lines including header → 7 orders. But check trailing newline / embedded newlines. Let me inspect all."
+     },
+     {
+      "type": "tool-call",
+      "id": "call_00_4uy2IVq2xkhDSEDrapmL3495",
+      "name": "read"
+     }
+    ]
+   }
+  },
+  {
+   "type": "tool/call",
+   "seq": 21,
+   "time": 1794680479843,
+   "data": {
+    "turn": 1,
+    "step": 2,
+    "callId": "call_00_4uy2IVq2xkhDSEDrapmL3495",
+    "name": "read",
+    "arguments": "{\"file_path\": \"orders.csv\"}"
+   }
+  },
+  {
+   "type": "tool/result",
+   "seq": 22,
+   "time": 1794680479856,
+   "data": {
+    "turn": 1,
+    "step": 2,
+    "callId": "call_00_4uy2IVq2xkhDSEDrapmL3495",
+    "isError": false,
+    "text": "<path><workspace>/orders.csv</path>\n<type>file</type>\n<content>\n1: order_id,item,amount\n2: A001,笔记本,12.5\n3: A002,钢笔,8.0\n4: A003,文件夹,3.2\n5: A004,便签,2.0\n6: A005,订书机,15.0\n7: A006,胶带,4.5\n8: A007,剪刀,6.8\n\n(End of file - total 8 lines)\n</content>",
+    "truncated": false
+   }
+  },
+  {
+   "type": "step/end",
+   "seq": 23,
+   "time": 1794680479857,
+   "data": {
+    "turn": 1,
+    "step": 2
+   }
+  },
+  {
+   "type": "step/start",
+   "seq": 24,
+   "time": 1794680479871,
+   "data": {
+    "turn": 1,
+    "step": 3
+   }
+  },
+  {
+   "type": "assistant/message",
+   "seq": 25,
+   "time": 1794680480817,
+   "data": {
+    "turn": 1,
+    "step": 3,
+    "usage": {
+     "inputTokens": 214,
+     "outputTokens": 46,
+     "cacheReadTokens": 5888,
+     "cacheWriteTokens": 0,
+     "totalTokens": 6148
+    },
+    "content": [
+     {
+      "type": "reasoning",
+      "text": ""
+     },
+     {
+      "type": "text",
+      "text": "orders.csv 里共有 **7 条订单**：文件共有 8 行，去掉 1 行表头后，剩余 7 条订单数据，编号从 A001 到 A007。"
+     }
+    ]
+   }
+  },
+  {
+   "type": "step/end",
+   "seq": 26,
+   "time": 1794680480817,
+   "data": {
+    "turn": 1,
+    "step": 3
+   }
+  },
+  {
+   "type": "turn/end",
+   "seq": 27,
+   "time": 1794680480818,
+   "data": {
+    "turn": 1,
+    "reason": {
+     "kind": "completed"
+    }
+   }
+  }
+ ]
+}

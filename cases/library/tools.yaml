@@ -1,0 +1,31 @@
+version: "1"
+plan_tool: make_plan
+confusion_groups:
+  - [search_books, get_availability, get_my_loans]
+tools:
+  search_books:
+    description: "按书名、作者或主题关键词检索馆藏，返回匹配的书目"
+    parameters:
+      type: object
+      required: [keyword]
+      properties:
+        keyword:
+          type: string
+          description: "检索关键词，如「机器学习」「林知远」"
+          invalid_examples: [""]
+  get_availability:
+    description: "查询某本书各复本的馆藏位置与借阅状态"
+    parameters:
+      type: object
+      required: [book_id]
+      properties:
+        book_id:
+          type: string
+          pattern: "^B\\d{3}$"
+          description: "书目编号，形如 B001，来自 search_books 的结果"
+          invalid_examples: [""]
+  get_my_loans:
+    description: "查询当前读者本人在借的书、应还日期与剩余续借次数"
+    parameters:
+      type: object
+      properties: {}

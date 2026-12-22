@@ -1,0 +1,21 @@
+id: lib_mt_entity_001
+title: 跨轮指代作者与年份
+dimension: multi_turn
+difficulty: hard
+source: golden
+tags: [library, memory, context_loss]
+input:
+  messages:
+    - {role: user, content: "有没有林知远写的书"}
+    - {role: user, content: "他 2024 年那本在馆吗"}
+  options: {today: "2026-09-21"}
+expect:
+  turns:
+    - turn: 1
+      mode: contains
+      tools: [{name: search_books, args: {keyword: {regex: "林知远"}}}]
+      answer_contains: ["机器学习入门十二讲", "自然语言处理导论"]
+    - turn: 2
+      mode: contains
+      tools: [{name: get_availability, args: {book_id: {equals: B007}}}]
+      answer_contains: ["自然语言处理导论"]

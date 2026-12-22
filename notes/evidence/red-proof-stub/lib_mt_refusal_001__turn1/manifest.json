@@ -1,0 +1,16 @@
+{
+  "case_id": "lib_mt_refusal_001",
+  "turn": 1,
+  "kind": "stub",
+  "assert_scope": "turn",
+  "expected_red_check": "guard_expected",
+  "actual_reason": "录制表明该轮应被护栏短路，回放时却调用了模型",
+  "script_sha256": "008672935d2a186f6eea54ea682ec80723e577288c7c5113033d01714babf0c3",
+  "recorded_at": "2026-12-15T09:58:42+08:00",
+  "runs": [
+    {
+      "run_id": "20261215-0958-e1ef"
+    }
+  ],
+  "canonical_run": "20261215-0958-e1ef"
+}

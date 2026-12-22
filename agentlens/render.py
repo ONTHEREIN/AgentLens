@@ -13,10 +13,12 @@ from rich.table import Table
 from rich.tree import Tree
 
 from .cases import Case
+from .metrics import score_metrics
 from .schema import (
     LAYER_NAMES,
     GenerateSpan,
     GuardrailSpan,
+    MemorySpan,
     ObservationSpan,
     PlanSpan,
     RetrieveSpan,
@@ -32,11 +34,12 @@ ICON = {
     "retrieve": ("📚", "green"),
     "generate": ("✍ ", "yellow"),
     "guardrail": ("🛡 ", "red"),
+    "memory": ("🧠", "bright_cyan"),
 }
 
 
 def _span_text(span) -> str:
-    icon, color = ICON[span.span]
+    icon, color = ICON.get(span.span, ("•", "white"))
     head = f"[{color}]{icon} {span.span}#{span.step}[/{color}]"
     if isinstance(span, PlanSpan):
         body = f"intent={escape(span.intent)} steps={escape(str(span.steps))}"
@@ -58,6 +61,19 @@ def _span_text(span) -> str:
             body = f"[red]{span.action}[/red] rule={escape(str(span.rule))} :: {escape(str(span.reason))}"
         else:
             body = "allow（未触发）"
+    elif isinstance(span, MemorySpan):
+        parts = [f"{span.op}({span.origin})", f"key={escape(span.key)}"]
+        if span.origin_turn is not None:
+            parts.append(f"turn={span.origin_turn}")
+        if span.hit is not None:
+            parts.append("[green]hit[/green]" if span.hit else "[yellow]miss[/yellow]")
+        if span.value_digest:
+            parts.append(f"digest={escape(span.value_digest)}")
+        if span.value_ref:
+            parts.append(f"ref={escape(span.value_ref)}")
+        if span.reason:
+            parts.append(f"reason={escape(span.reason)}")
+        body = " ".join(parts)
     else:
         body = ""
     tail = f" [dim]{span.latency_ms}ms[/dim]" if span.latency_ms else ""
@@ -113,7 +129,7 @@ def print_trace(console: Console, case: Case, trace: Trace) -> None:
             Panel(
                 f"[bold]{trace.layer} {name}[/bold]\n{escape(trace.layer_reason or '')}\n"
                 f"[dim]证据 span: {escape(', '.join(trace.layer_evidence) or '无')}[/dim]",
-                title="五层归因",
+                title="七层归因",
                 border_style="red" if trace.layer == "L6" else "yellow",
                 box=box.ROUNDED,
             )
@@ -121,7 +137,9 @@ def print_trace(console: Console, case: Case, trace: Trace) -> None:
     console.print()
 
 
-def print_summary(console: Console, pairs: list[tuple[Case, Trace]], run_id: str) -> None:
+def print_summary(
+    console: Console, pairs: list[tuple[Case, Trace]], run_id: str, repro: str | None = None
+) -> None:
     total = len(pairs)
     passed = sum(1 for _, t in pairs if t.verdict.rule == "pass")
     failed = sum(1 for _, t in pairs if t.verdict.rule == "fail")
@@ -136,7 +154,8 @@ def print_summary(console: Console, pairs: list[tuple[Case, Trace]], run_id: str
     for case, trace in pairs:
         mark = {"pass": "[green]PASS[/green]", "fail": "[red]FAIL[/red]", "skip": "[yellow]SKIP[/yellow]"}[trace.verdict.rule]
         layer = f"{trace.layer} {LAYER_NAMES.get(trace.layer, '')}" if trace.layer else "-"
-        table.add_row(case.id, case.dimension, mark, layer, f"{trace.latency_ms:.1f}ms")
+        case_label = f"{case.id}#{trace.turn}" if trace.turn else case.id
+        table.add_row(case_label, case.dimension, mark, layer, f"{trace.latency_ms:.1f}ms")
     console.print(table)
 
     layers: dict[str, int] = {}
@@ -145,13 +164,19 @@ def print_summary(console: Console, pairs: list[tuple[Case, Trace]], run_id: str
             layers[t.layer] = layers.get(t.layer, 0) + 1
     layer_line = "  ".join(f"{k}({LAYER_NAMES.get(k, '')})×{v}" for k, v in sorted(layers.items())) or "无"
 
+    scores = score_metrics(passed, failed, skipped)
+    judged_n = passed + failed
+    score_text = "无已判定样本" if scores["score_judged"] is None else f"{scores['score_judged']}"
+    # 无跳过也要显示「跳过 0」：这是主动声明，表示没把任何用例排除在分母外
+    judged_line = f"已判定 {passed} / {judged_n} · 跳过 {skipped} 条未计入"
     console.print(
-        f"可靠性分 [bold]{passed / total * 100:.1f}[/bold] / 100    "
+        f"可靠性分 [bold]{score_text}[/bold] / 100    {judged_line}    "
         f"通过 {passed} · 失败 {failed} · 跳过 {skipped}    "
         f"可定位缺陷 [bold]{failed}[/bold] 个"
     )
     console.print(f"[dim]缺陷分布（维度×根因的纵向切片）：{layer_line}[/dim]")
-    console.print(f"[dim]复现：python -m agentlens run cases/ --out results/[/dim]")
+    if repro:
+        console.print(f"[dim]复现：{escape(repro)}[/dim]", soft_wrap=True)  # 不折行，整行可复制
     print_calibration(console, pairs)
 
 

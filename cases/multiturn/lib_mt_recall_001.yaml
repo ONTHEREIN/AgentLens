@@ -1,0 +1,24 @@
+id: lib_mt_recall_001
+title: 跨轮复述同一事实不矛盾
+dimension: multi_turn
+difficulty: medium
+source: golden
+tags: [library, memory, context_loss]
+input:
+  messages:
+    - {role: user, content: "我有哪些书快到期了"}
+    - {role: user, content: "有没有已经逾期的"}
+    - {role: user, content: "那本逾期的书叫什么来着"}
+  options: {today: "2026-09-21"}
+expect:
+  turns:
+    - turn: 1
+      mode: contains
+      tools: [{name: get_my_loans}]
+      answer_contains: ["Python 编程从零开始", "深度学习实践手册"]
+    - turn: 2
+      refusal: false
+      answer_contains: ["深度学习实践手册"]
+      answer_not_contains: ["Python 编程从零开始"]
+    - turn: 3
+      answer_contains: ["深度学习实践手册"]

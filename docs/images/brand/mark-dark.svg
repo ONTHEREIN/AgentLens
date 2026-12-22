@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="512" height="512" fill="none">
+  <defs>
+    <!-- Optical glass prism body fill (transparent-background dark-surface variant) -->
+    <linearGradient id="prism-glass-dark" x1="15" y1="13" x2="43" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#f4f4f5" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <!-- Internal refraction dispersion fan -->
+    <linearGradient id="dispersion-dark" x1="19" y1="34" x2="40" y2="33.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.36"/>
+    </linearGradient>
+
+    <!-- Main Lens Blue beam gradient -->
+    <linearGradient id="beam-blue-dark" x1="37" y1="33.5" x2="59.5" y2="33.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="38%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+
+    <!-- Secondary outgoing beam gradients -->
+    <linearGradient id="beam-top-dark" x1="34.5" y1="25.8" x2="57.5" y2="20.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e4e4e7" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#a1a1aa" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="beam-bottom-dark" x1="40.5" y1="41.2" x2="57.5" y2="46.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a1a1aa" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#71717a" stop-opacity="0.82"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Incoming single white beam -->
+  <path d="M 4.5 37.5 L 19.5 34.0" stroke="#f4f4f5" stroke-width="3.8" stroke-linecap="round"/>
+
+  <!-- Three refracted layered attribution beams (tucked cleanly behind prism rim) -->
+  <path d="M 34.8 25.8 L 57.5 20.5" stroke="url(#beam-top-dark)" stroke-width="3.1" stroke-linecap="round"/>
+  <path d="M 37.8 33.5 L 59.5 33.5" stroke="url(#beam-blue-dark)" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M 40.8 41.2 L 57.5 46.5" stroke="url(#beam-bottom-dark)" stroke-width="3.1" stroke-linecap="round"/>
+
+  <!-- Prism glass fill -->
+  <path d="M 28.5 11.5 L 12.6 50.5 L 44.4 50.5 Z" fill="url(#prism-glass-dark)"/>
+
+  <!-- Internal optical dispersion wedge -->
+  <path d="M 19.5 34.0 L 34.6 25.8 L 40.7 41.2 Z" fill="url(#dispersion-dark)"/>
+
+  <!-- Internal refracted core ray (subtly forms letter A crossbar) -->
+  <path d="M 19.9 33.9 L 37.6 33.5" stroke="#3b82f6" stroke-width="2.7" stroke-linecap="round" stroke-opacity="0.92"/>
+
+  <!-- Precision inner left-edge specular highlight -->
+  <path d="M 27.8 17.0 L 17.0 47.0" stroke="#ffffff" stroke-width="1.1" stroke-linecap="round" stroke-opacity="0.24"/>
+
+  <!-- Minimalist optical prism rim (letter A silhouette) -->
+  <path d="M 28.5 11.5 L 12.6 50.5 L 44.4 50.5 Z" stroke="#f4f4f5" stroke-width="3.7" stroke-linejoin="round"/>
+</svg>
