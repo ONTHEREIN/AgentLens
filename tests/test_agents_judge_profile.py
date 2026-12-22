@@ -23,6 +23,7 @@ from unittest import mock
 
 import agentlens.judge.llm as judge_llm
 import agentlens.runner as runner
+from agentlens.cases import load_cases
 from agentlens.cli import main as cli_main
 from agentlens.mcp_server import AgentLensMCPServer
 from agentlens.registry import AgentRegistry
@@ -338,6 +339,51 @@ class RegistryJudgeProfileTest(unittest.TestCase):
             server.tool_run_eval(adapter="general_bot", llm_judge=True)
         self.assertEqual(len(self.judge.requests), 1)
         self.assertEqual(len(self._cache_records()), 1)
+
+
+class BuiltinJudgeCacheHitTest(unittest.TestCase):
+    """内置对象配置的 judge_profile 必须命中仓库里的历史裁判缓存。
+
+    547 条 judgements/ 全部在 campus 命名空间。library / dsh 若配置成 general，开 LLM 裁判时历史
+    缓存全部未命中：会真实调用裁判模型、向 judgements/ 写入新文件，裁决标准也会变。
+    本测试用只查缓存模式回放，全程离线，对 judgements/ 只读。
+    """
+
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+
+    def _replay_cache_only(self, agent_id: str) -> tuple[int, int]:
+        """回放该对象的全部用例并统计 (用上 LLM 裁判的条数, 降级条数)。"""
+        registry = AgentRegistry(self.REPO_ROOT)
+        spec = registry.get_agent(agent_id)
+        self.assertIsNotNone(spec, f"{agent_id} 未注册")
+        assert spec is not None
+        if not (self.REPO_ROOT / spec.recordings_dir or "").is_dir():
+            self.skipTest(f"仓库缺少 {agent_id} 的录制数据")
+        cache_dir = judge_llm.CACHE_DIR
+        before = {p.name for p in cache_dir.glob("*.json")}
+        with tempfile.TemporaryDirectory(prefix="agentlens_cache_hit_") as tmp:
+            result = runner.run(
+                load_cases(self.REPO_ROOT / spec.cases_dir),
+                registry.build_adapter(agent_id),
+                out_dir=Path(tmp),
+                llm_judge=True,
+                judge_profile=spec.judge_profile,
+                judge_cache_only=True,
+            )
+        self.assertEqual({p.name for p in cache_dir.glob("*.json")}, before, "只查缓存模式不得写入 judgements/")
+        judged = sum(1 for _, t in result.pairs if any(c.check == "llm_faithfulness" for c in t.verdict.checks))
+        degraded = sum(1 for _, t in result.pairs if t.verdict.judge_degraded)
+        return judged, degraded
+
+    def test_library_and_dsh_hit_historical_judgements(self) -> None:
+        if not (self.REPO_ROOT / "judgements").is_dir():
+            self.skipTest("仓库缺少历史裁判缓存 judgements/")
+        # 下限取自 2026-12-22 的实测：library 11 条、dsh 8 条用到 LLM 裁判
+        for agent_id, minimum in (("library", 11), ("dsh", 8)):
+            with self.subTest(agent=agent_id):
+                judged, degraded = self._replay_cache_only(agent_id)
+                self.assertEqual(degraded, 0, f"{agent_id} 配置的 judge_profile 未命中历史裁判缓存")
+                self.assertGreaterEqual(judged, minimum, f"{agent_id} 用上 LLM 裁判的条目少于预期")
 
 
 if __name__ == "__main__":
