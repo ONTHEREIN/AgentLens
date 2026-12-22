@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RECORDINGS_DIR = ROOT / "recordings" / "http"
 
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([^\s\"',;]+)")
+_HEADER_ENV_REF_RE = re.compile(r"^(?:(?P<prefix>Bearer\s+))?env:(?P<var>[A-Za-z_][A-Za-z0-9_]*)$", re.IGNORECASE)
 
 
 class _HttpRequestError(Exception):
@@ -40,11 +41,19 @@ class _HttpRequestError(Exception):
         self.latency_ms = latency_ms
 
 
-def _redact_secret(text: str, api_key: str | None) -> str:
-    """移除错误详情中的明文 API Key 与 Bearer 凭据。"""
+def _redact_secret(
+    text: str,
+    api_key: str | None,
+    extra_secrets: list[str] | None = None,
+) -> str:
+    """移除错误详情中的明文 API Key、环境变量凭据与 Bearer 凭据。"""
     cleaned = str(text or "")
     if api_key:
         cleaned = cleaned.replace(api_key, "[REDACTED]")
+    if extra_secrets:
+        for secret in extra_secrets:
+            if secret:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
     return cleaned
 
@@ -58,22 +67,43 @@ def _chat_completions_url(base_url: str) -> str:
     return f"{url}/chat/completions"
 
 
+def _resolve_header_value(name: str, value: str) -> tuple[str, str | None]:
+    """解析请求头中的 `env:VAR`（或 `Bearer env:VAR`）引用；普通值原样返回。"""
+    m = _HEADER_ENV_REF_RE.match(value.strip())
+    if not m:
+        return value, None
+    var = m.group("var")
+    resolved = os.environ.get(var, "").strip()
+    if not resolved:
+        raise _HttpRequestError(
+            f"header {name!r} references unset environment variable {var!r}",
+            status="error",
+            latency_ms=0.0,
+        )
+    prefix = m.group("prefix") or ""
+    return f"{prefix}{resolved}", resolved
+
+
 def _build_headers(
     api_key: str | None = None,
     extra_headers: dict[str, str] | None = None,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], list[str]]:
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
+    resolved_secrets: list[str] = []
     if extra_headers:
         for k, v in extra_headers.items():
             key = str(k).strip()
             if key:
-                headers[key] = str(v)
+                resolved_val, secret = _resolve_header_value(key, str(v))
+                headers[key] = resolved_val
+                if secret:
+                    resolved_secrets.append(secret)
     if api_key and not any(k.lower() == "authorization" for k in headers):
         headers["Authorization"] = f"Bearer {api_key}"
-    return headers
+    return headers, resolved_secrets
 
 
 def _post_json(
@@ -83,6 +113,7 @@ def _post_json(
     headers: dict[str, str],
     timeout_s: float,
     api_key: str | None = None,
+    extra_secrets: list[str] | None = None,
 ) -> tuple[dict[str, Any], float]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -104,14 +135,14 @@ def _post_json(
         if err_body:
             detail = f"{detail}: {err_body}"
         raise _HttpRequestError(
-            _redact_secret(detail, api_key),
+            _redact_secret(detail, api_key, extra_secrets),
             status="error",
             latency_ms=latency_ms,
         ) from exc
     except (TimeoutError, socket.timeout) as exc:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         raise _HttpRequestError(
-            _redact_secret(f"request timeout after {timeout_s}s: {exc}", api_key),
+            _redact_secret(f"request timeout after {timeout_s}s: {exc}", api_key, extra_secrets),
             status="timeout",
             latency_ms=latency_ms,
         ) from exc
@@ -120,19 +151,19 @@ def _post_json(
         reason = exc.reason
         if isinstance(reason, (TimeoutError, socket.timeout)):
             raise _HttpRequestError(
-                _redact_secret(f"request timeout after {timeout_s}s: {reason}", api_key),
+                _redact_secret(f"request timeout after {timeout_s}s: {reason}", api_key, extra_secrets),
                 status="timeout",
                 latency_ms=latency_ms,
             ) from exc
         raise _HttpRequestError(
-            _redact_secret(f"network error: {reason}", api_key),
+            _redact_secret(f"network error: {reason}", api_key, extra_secrets),
             status="error",
             latency_ms=latency_ms,
         ) from exc
     except ValueError as exc:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         raise _HttpRequestError(
-            _redact_secret(f"invalid request url: {exc}", api_key),
+            _redact_secret(f"invalid request url: {exc}", api_key, extra_secrets),
             status="error",
             latency_ms=latency_ms,
         ) from exc
@@ -141,7 +172,7 @@ def _post_json(
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise _HttpRequestError(
-            _redact_secret(f"invalid JSON response: {exc}", api_key),
+            _redact_secret(f"invalid JSON response: {exc}", api_key, extra_secrets),
             status="error",
             latency_ms=latency_ms,
         ) from exc
@@ -403,22 +434,23 @@ class HttpAgentAdapter(BaseAdapter):
             "messages": self._build_messages(case),
             "temperature": self.temperature,
         }
-        headers = _build_headers(self.api_key, self.extra_headers)
-
+        extra_secrets: list[str] = []
         try:
+            headers, extra_secrets = _build_headers(self.api_key, self.extra_headers)
             response, latency_ms = _post_json(
                 url,
                 payload,
                 headers=headers,
                 timeout_s=self.timeout_s,
                 api_key=self.api_key,
+                extra_secrets=extra_secrets,
             )
         except _HttpRequestError as exc:
             return AgentOutput(
                 status=exc.status,
                 latency_ms=exc.latency_ms,
                 meta={
-                    "error": _redact_secret(exc.message, self.api_key),
+                    "error": _redact_secret(exc.message, self.api_key, extra_secrets),
                     "capabilities": list(self.capabilities),
                 },
             )
@@ -479,22 +511,23 @@ def test_http_connection(
         "max_tokens": 8,
         "temperature": 0.0,
     }
-    headers = _build_headers(api_key, extra_headers)
-
+    extra_secrets: list[str] = []
     try:
+        headers, extra_secrets = _build_headers(api_key, extra_headers)
         response, latency_ms = _post_json(
             url,
             payload,
             headers=headers,
             timeout_s=float(timeout_s),
             api_key=api_key,
+            extra_secrets=extra_secrets,
         )
     except _HttpRequestError as exc:
         return {
             "ok": False,
             "latency_ms": exc.latency_ms,
             "model": model,
-            "detail": _redact_secret(exc.message, api_key),
+            "detail": _redact_secret(exc.message, api_key, extra_secrets),
         }
 
     resp_model = str(response.get("model") or model)

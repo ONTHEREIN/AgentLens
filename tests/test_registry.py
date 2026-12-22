@@ -701,6 +701,82 @@ class TestAgentRegistryOperations(unittest.TestCase):
                 },
             )
 
+    def test_extra_headers_rejects_plaintext_sensitive_and_allows_env_refs(self) -> None:
+        # 1) 敏感请求头写明文必须被拒绝
+        for header_name, header_val in (
+            ("Authorization", "Bearer sk-plain-secret"),
+            ("X-API-Key", "sk-plain-secret"),
+            ("api-key", "sk-plain-secret"),
+            ("Cookie", "session=abc123"),
+            ("X-Auth-Token", "tok-plain"),
+        ):
+            with self.subTest(header=header_name):
+                with self.assertRaises(RegistryError) as ctx:
+                    self.registry.create_agent(
+                        {
+                            "id": "bad_hdr",
+                            "name": "坏请求头对象",
+                            "adapter_type": "http",
+                            "cases_dir": "cases/bad_hdr",
+                            "http": {
+                                "base_url": "https://api.example.com/v1",
+                                "model": "gpt-4.1-mini",
+                                "extra_headers": {header_name: header_val},
+                            },
+                        }
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertIn("禁止明文", ctx.exception.message)
+
+        # 2) 非法 env: 语法被拒绝
+        with self.assertRaises(RegistryError) as ctx_bad_env:
+            self.registry.create_agent(
+                {
+                    "id": "bad_env",
+                    "name": "坏环境变量引用",
+                    "adapter_type": "http",
+                    "cases_dir": "cases/bad_env",
+                    "http": {
+                        "base_url": "https://api.example.com/v1",
+                        "model": "gpt-4.1-mini",
+                        "extra_headers": {"X-API-Key": "env:123-invalid"},
+                    },
+                }
+            )
+        self.assertEqual(ctx_bad_env.exception.status_code, 400)
+
+        # 3) 敏感请求头使用 env: 引用允许落盘，且 YAML 里只保存引用
+        created = self.registry.create_agent(
+            {
+                "id": "hdr_env_bot",
+                "name": "环境变量请求头对象",
+                "adapter_type": "http",
+                "cases_dir": "cases/hdr_env_bot",
+                "http": {
+                    "base_url": "https://api.example.com/v1",
+                    "model": "gpt-4.1-mini",
+                    "extra_headers": {
+                        "Authorization": "Bearer env:TEST_AUTH_TOKEN",
+                        "X-API-Key": "env:TEST_API_KEY",
+                        "X-Org": "acme",
+                    },
+                },
+            }
+        )
+        self.assertEqual(created.http.extra_headers["Authorization"], "Bearer env:TEST_AUTH_TOKEN")
+        self.assertEqual(created.http.extra_headers["X-API-Key"], "env:TEST_API_KEY")
+        yaml_text = (self.registry.agents_dir / "hdr_env_bot.yaml").read_text(encoding="utf-8")
+        self.assertIn("Bearer env:TEST_AUTH_TOKEN", yaml_text)
+        self.assertIn("env:TEST_API_KEY", yaml_text)
+
+        # 4) update_agent 也同样拦截明文敏感请求头
+        with self.assertRaises(RegistryError) as ctx_upd:
+            self.registry.update_agent(
+                "hdr_env_bot",
+                {"http": {"extra_headers": {"Authorization": "Bearer sk-leak"}}},
+            )
+        self.assertEqual(ctx_upd.exception.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

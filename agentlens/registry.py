@@ -23,6 +23,24 @@ from .cases import CaseError, load_cases
 
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 RESERVED_AGENT_IDS: frozenset[str] = frozenset({"chat", "all", "default"})
+SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
+    "authorization",
+    "api-key",
+    "apikey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "cookie",
+    "credential",
+)
+HEADER_ENV_REF_RE = re.compile(r"^(?:(?P<prefix>Bearer\s+))?env:(?P<var>[A-Za-z_][A-Za-z0-9_]*)$", re.IGNORECASE)
+
+
+def is_sensitive_header(name: str) -> bool:
+    """判断请求头名称是否属于凭据/鉴权类敏感请求头。"""
+    low = name.strip().lower()
+    return any(kw in low for kw in SENSITIVE_HEADER_KEYWORDS)
 BUILTIN_ADAPTERS: frozenset[str] = frozenset({"campus_copilot", "onegzus", "library", "dsh"})
 _FORBIDDEN_DELETE_NAMES: frozenset[str] = frozenset({"cases", "recordings", "results", "agents", ".local"})
 
@@ -88,6 +106,28 @@ class HttpAdapterConfig(BaseModel):
             return None
         text = value.strip()
         return text or None
+
+    @field_validator("extra_headers")
+    @classmethod
+    def _validate_extra_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_val in value.items():
+            key = str(raw_key).strip()
+            if not key:
+                raise ValueError("http.extra_headers 请求头名称不能为空")
+            val = str(raw_val).strip()
+            low_val = val.lower()
+            is_env_syntax = low_val.startswith("env:") or low_val.startswith("bearer env:")
+            if is_env_syntax and not HEADER_ENV_REF_RE.match(val):
+                raise ValueError(
+                    f"http.extra_headers[{key!r}] 的 env: 引用格式无效，应为 env:环境变量名"
+                )
+            if is_sensitive_header(key) and not HEADER_ENV_REF_RE.match(val):
+                raise ValueError(
+                    f"敏感请求头 {key!r} 禁止明文写入配置，请改用 api_key/secret_ref 或 env:环境变量名 引用"
+                )
+            cleaned[key] = val
+        return cleaned
 
 
 class OtelAdapterConfig(BaseModel):

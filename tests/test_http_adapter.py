@@ -527,6 +527,68 @@ class TestHttpAgentAdapter(unittest.TestCase):
         self.assertFalse((self.rec_dir / "vendor_sse.json").exists())
         self.assertFalse((self.rec_dir / "vendor_array.json").exists())
 
+    def test_extra_headers_resolve_env_at_request_time_and_redact(self) -> None:
+        import os
+        from unittest import mock
+
+        token_secret = "tok-env-secret-112233"
+        apikey_secret = "ak-env-secret-445566"
+        env_patch = {
+            "AGENTLENS_TEST_HDR_TOKEN": token_secret,
+            "AGENTLENS_TEST_HDR_APIKEY": apikey_secret,
+        }
+        headers_cfg = {
+            "Authorization": "Bearer env:AGENTLENS_TEST_HDR_TOKEN",
+            "X-API-Key": "env:AGENTLENS_TEST_HDR_APIKEY",
+            "X-Tenant": "demo",
+        }
+
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            # 1) 连通性探活在发请求时解析 env:
+            res = test_http_connection(
+                base_url=self.mock.base_url,
+                model="gpt-4.1-mini",
+                extra_headers=headers_cfg,
+            )
+            self.assertTrue(res["ok"], res)
+            last_req = self.mock.requests[-1]
+            lower_headers = {k.lower(): v for k, v in last_req["headers"].items()}
+            self.assertEqual(lower_headers.get("authorization"), f"Bearer {token_secret}")
+            self.assertEqual(lower_headers.get("x-api-key"), apikey_secret)
+            self.assertEqual(lower_headers.get("x-tenant"), "demo")
+
+            # 2) HttpAgentAdapter 自身仍只保留引用，发请求时才解析；401 回显必须脱敏
+            adapter = HttpAgentAdapter(
+                name="env_hdr_bot",
+                base_url=self.mock.base_url,
+                model="gpt-4.1-mini",
+                extra_headers=headers_cfg,
+                recordings_dir=self.rec_dir,
+                record=True,
+                capabilities=("generate",),
+            )
+            self.assertEqual(adapter.extra_headers["X-API-Key"], "env:AGENTLENS_TEST_HDR_APIKEY")
+            self.mock.status_code = 401
+            self.mock.response_body = {"error": f"bad key {apikey_secret} / {token_secret}"}
+            out = adapter.invoke(_make_case("env_hdr_401", "hi"), run_id="run-env-401")
+            self.assertEqual(out.status, "error")
+            self.assertNotIn(apikey_secret, out.meta["error"])
+            self.assertNotIn(token_secret, out.meta["error"])
+            self.assertIn("[REDACTED]", out.meta["error"])
+
+        # 3) 环境变量未设置时返回明确错误且不发请求
+        req_count_before = len(self.mock.requests)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENTLENS_TEST_UNSET_VAR", None)
+            res_missing = test_http_connection(
+                base_url=self.mock.base_url,
+                model="gpt-4.1-mini",
+                extra_headers={"X-API-Key": "env:AGENTLENS_TEST_UNSET_VAR"},
+            )
+        self.assertFalse(res_missing["ok"])
+        self.assertIn("AGENTLENS_TEST_UNSET_VAR", res_missing["detail"])
+        self.assertEqual(len(self.mock.requests), req_count_before)
+
 
 if __name__ == "__main__":
     unittest.main()
