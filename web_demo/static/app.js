@@ -2715,7 +2715,7 @@
     const url = `/api/runs/${encodeURIComponent(runId)}/report`;
     const a = document.createElement("a");
     a.href = url;
-    a.download = `agentlens-${runId}-report.html`;
+    a.download = `agentlens-report-${runId}.html`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -2725,7 +2725,7 @@
         <div>已提供直接下载，也可在仓库根目录用命令行离线生成：</div>
         <pre class="code">.venv/bin/python -m agentlens report ${esc(runId)}</pre>
         <div class="hint">输出至 results/${esc(runId)}/report.html；加 --baseline &lt;run_id&gt; 附门禁结论。</div></div>
-        <div class="modal-foot"><a class="btn" href="${url}" download="agentlens-${esc(runId)}-report.html">重新下载</a><button class="btn" id="cpGo">复制命令</button><button class="btn primary" data-close>关闭</button></div>`);
+        <div class="modal-foot"><a class="btn" href="${url}" download="agentlens-report-${esc(runId)}.html">重新下载</a><button class="btn" id="cpGo">复制命令</button><button class="btn primary" data-close>关闭</button></div>`);
       $("#cpGo").onclick = () => navigator.clipboard?.writeText(`.venv/bin/python -m agentlens report ${runId}`).then(() => toast("已复制"), () => toast("复制失败，请手动复制"));
     });
   }
@@ -2777,7 +2777,7 @@
 
   function glossary() {
     openModal(`<div class="modal-head">术语</div><div class="modal-body"><dl class="gloss">${GLOSSARY.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl></div>
-      <div class="modal-foot"><span class="hint" style="margin-right:auto">J / K 上下条 · Esc 关闭 · ⌘K 搜索</span><button class="btn" data-close>关闭</button></div>`);
+      <div class="modal-foot"><span class="hint" style="margin-right:auto">Esc 关闭 · ⌘K 搜索</span><button class="btn" data-close>关闭</button></div>`);
   }
 
   // ---------------------------------------------------------------- 引导：跨页高亮 + 气泡，按真实页面走一遍主流程
