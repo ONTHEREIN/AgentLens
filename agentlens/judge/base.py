@@ -12,9 +12,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..cases import Case
+from ..paths import DATA_DIR
 from ..schema import CheckResult, Trace
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = DATA_DIR
 CACHE_DIR = ROOT / "judgements"
 # 真实账号线上对话的裁判材料含本人真实数据：单独缓存，已被 .gitignore 排除，不随仓库提交
 LOCAL_CACHE_DIR = CACHE_DIR / "local"

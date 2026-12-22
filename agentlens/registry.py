@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .adapters.base import ALL_CAPABILITIES, BaseAdapter
 from .cases import CaseError, load_cases
+from .paths import safe_chmod
 
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 RESERVED_AGENT_IDS: frozenset[str] = frozenset({"chat", "all", "default"})
@@ -316,10 +317,10 @@ def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> 
             fh.flush()
             os.fsync(fh.fileno())
         if mode is not None:
-            os.chmod(tmp_path, mode)
+            safe_chmod(tmp_path, mode)
         os.replace(tmp_path, path)
         if mode is not None:
-            os.chmod(path, mode)
+            safe_chmod(path, mode)
     except Exception:
         if tmp_path.exists():
             try:

@@ -31,9 +31,10 @@ from .audit import run_detail
 from .cases import Case, load_cases
 from .judge.llm import TIMEOUT_S, JudgeConfig
 from .paired import adjudicate, to_defect_verification
+from .paths import DATA_DIR
 from .runner import run as run_cases
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = DATA_DIR
 DEFAULT_LOOPS_DIR = ROOT / "reviews" / "loops"
 DEFAULT_RESULTS_DIR = ROOT / "results"
 DEFAULT_LIBRARY_SUITE = ROOT / "cases" / "library"

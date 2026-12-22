@@ -234,7 +234,9 @@ def run_generate(
 
 
 def main(argv: list[str] | None = None) -> int:
-    root = Path(__file__).resolve().parent.parent / "cases"
+    from .paths import data_dir
+
+    root = data_dir() / "cases"
     ap = argparse.ArgumentParser(prog="python -m agentlens.generate", description="LLM 用例改写生成器")
     ap.add_argument("path", nargs="?", default=str(root / "onegzus"))
     ap.add_argument("--mode", choices=sorted(MODES), default="paraphrase", help="生成模式（paraphrase / adversarial）")

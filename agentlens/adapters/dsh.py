@@ -51,9 +51,10 @@ from ..schema import (
     TokenUsage,
     ToolCallSpan,
 )
+from ..paths import DATA_DIR
 from .base import AgentOutput, BaseAdapter
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = DATA_DIR
 RECORDINGS = ROOT / "recordings" / "dsh"
 ENV_FILE = ROOT / ".env.agent"
 APP_BIN = Path("/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh")

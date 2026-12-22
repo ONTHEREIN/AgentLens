@@ -32,13 +32,14 @@ from .adapters.otel import OtelAdapter
 from .cases import Case, CaseError, load_cases
 from .freeze import DIAGNOSTIC_FILENAME
 from .inject import mutant_case, mutate
+from .paths import DATA_DIR
 from .registry import AgentRegistry, RegistryError
 from .render import print_gate, print_summary, print_trace
 from .runner import load_run, run
 from .schema import Trace
 from .tool_catalog import ToolCatalogError, discover_tool_catalog, load_tool_catalog
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = DATA_DIR
 DEFAULT_CASES = ROOT / "cases"
 DEFAULT_OUT = ROOT / "results"
 

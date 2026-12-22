@@ -13,9 +13,10 @@ from pathlib import Path
 
 from ..cases import Case
 from ..ingest.otel import OtelIngestError, load_recording, translate_otlp
+from ..paths import DATA_DIR
 from .base import AgentOutput, BaseAdapter
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = DATA_DIR
 DEFAULT_RECORDINGS_DIR = ROOT / "recordings" / "otel"
 
 

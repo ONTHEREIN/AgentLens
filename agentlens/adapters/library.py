@@ -38,17 +38,18 @@ from ..schema import (
     TokenUsage,
     ToolCallSpan,
 )
+from ..paths import BUNDLE_DIR, DATA_DIR
 from .base import AgentOutput, BaseAdapter
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_AGENT_DIR = ROOT / "examples" / "library_agent"
+ROOT = DATA_DIR
+DEFAULT_AGENT_DIR = BUNDLE_DIR / "examples" / "library_agent"
 RECORDINGS = ROOT / "recordings" / "library"
 ENV_FILE = ROOT / ".env.agent"
 DEFAULT_TODAY = "2026-09-21"
 REPLAY_FORMAT = 1        # 旧单轮格式：一个回复队列
 REPLAY_FORMAT_TURNS = 2  # 多轮格式 v2：每轮一个回复队列，附 input_sha / harness_sha
 
-sys.path.insert(0, str(ROOT / "examples"))
+sys.path.insert(0, str(BUNDLE_DIR / "examples"))
 from library_agent import agent as library_agent  # noqa: E402
 
 

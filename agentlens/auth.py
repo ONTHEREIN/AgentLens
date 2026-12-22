@@ -576,7 +576,9 @@ class AuthStore:
 
 
 def main(argv: list[str] | None = None) -> int:
-    root = Path(__file__).resolve().parent.parent
+    from .paths import data_dir
+
+    root = data_dir()
     parser = argparse.ArgumentParser(description="AgentLens 账号管理工具")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

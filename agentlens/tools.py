@@ -20,11 +20,14 @@ class ToolResult:
     latency_ms: int = 0
 
 
+from .paths import bundle_dir
+
+
 class FixtureStore:
     """构造数据集。所有数据为虚构，见 fixtures/campus.json 的 _note。"""
 
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or (Path(__file__).resolve().parents[1] / "fixtures" / "campus.json")
+        self.path = path or (bundle_dir() / "fixtures" / "campus.json")
         self._data: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
 
     @property

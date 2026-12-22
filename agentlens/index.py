@@ -26,9 +26,10 @@ from pathlib import Path
 from typing import Any
 
 from .cases import Case
+from .paths import DATA_DIR
 from .schema import DIMENSIONS, LAYER_NAMES
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = DATA_DIR
 DEFAULT_INDEX_DB = ROOT / ".local" / "index.db"
 SCHEMA_VERSION = "1"
 

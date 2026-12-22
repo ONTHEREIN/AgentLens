@@ -26,10 +26,11 @@ from pathlib import Path
 from pydantic import TypeAdapter, ValidationError
 
 from ..cases import Case
+from ..paths import DATA_DIR
 from ..schema import Span, TokenUsage
 from .base import AgentOutput, BaseAdapter
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = DATA_DIR
 RECORDINGS = ROOT / "recordings" / "onegzus"
 # 故障注入用例的变异录制（`agentlens.inject` 生成），只能回放
 MUTANT_RECORDINGS = ROOT / "recordings" / "mutants"

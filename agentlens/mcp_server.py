@@ -42,12 +42,13 @@ from .index import IndexStore, check_parity
 from .ingest.otel import import_otel_file
 from .inject import mutant_case, mutate
 from .paired import adjudicate, to_defect_verification
+from .paths import DATA_DIR
 from .registry import AgentRegistry, RegistryError
 from .report import load_case_index, write_report
 from .runner import load_run, run as run_eval_engine
 from .tool_catalog import discover_tool_catalog, load_tool_catalog
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = DATA_DIR
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 

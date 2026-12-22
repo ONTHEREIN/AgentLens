@@ -21,12 +21,13 @@ from pathlib import Path
 from typing import Any
 
 from ..cases import Case
+from ..paths import DATA_DIR
 from ..schema import GenerateSpan, Span, TokenUsage, ToolCallSpan
 from .base import AgentOutput, BaseAdapter
 
 RECORDING_FORMAT = "agentlens-http-v1"
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = DATA_DIR
 DEFAULT_RECORDINGS_DIR = ROOT / "recordings" / "http"
 
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([^\s\"',;]+)")

@@ -13,6 +13,7 @@ judgements/ 缓存，未命中且配置了 .env.judge 时才联网。线上对�
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import mimetypes
 import os
@@ -29,9 +30,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_CODE_ROOT = Path(__file__).resolve().parent.parent
+if str(_CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT))
 
 from agentlens import audit  # noqa: E402
 from agentlens.adapters.base import ALL_CAPABILITIES, BaseAdapter  # noqa: E402
@@ -43,17 +44,25 @@ from agentlens.auth import AuthError, AuthStore, SESSION_TTL_SECONDS, role_satis
 from agentlens.cases import Case, CaseError, load_cases  # noqa: E402
 from agentlens.index import IndexStore  # noqa: E402
 from agentlens.judge.llm import JudgeConfig  # noqa: E402
+from agentlens.paths import (  # noqa: E402
+    BUNDLE_DIR,
+    DATA_DIR,
+    ensure_workspace_initialized,
+    resolve_data_or_bundle,
+    safe_chmod,
+)
 from agentlens.registry import AgentRegistry, AgentSpec, RegistryError  # noqa: E402
 from agentlens.report import build_report  # noqa: E402
 from agentlens.runner import run  # noqa: E402
 from agentlens.schema import LAYER_NAMES, SPAN_KINDS  # noqa: E402
 
-WEB_DIR = Path(__file__).resolve().parent / "static"
+ROOT = DATA_DIR
+WEB_DIR = BUNDLE_DIR / "web_demo" / "static"
 RESULTS_DIR = ROOT / "results"
 LABELS_FILE = ROOT / "reviews" / "labels.jsonl"
 QUEUES_FILE = ROOT / "reviews" / "queues.json"
 LOOPS_DIR = ROOT / "reviews" / "loops"
-DEFECTS_FILE = ROOT / "docs" / "缺陷清单.md"
+DEFECTS_FILE = resolve_data_or_bundle("docs", "缺陷清单.md")
 AUTH_DB = ROOT / ".local" / "auth.db"
 INDEX_DB: Path | None = None
 SESSION_COOKIE = "al_session"
@@ -412,10 +421,7 @@ def _write_env_config(path: Path, prefix: str, updates: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
+    safe_chmod(tmp, 0o600)
     tmp.replace(path)
 
     for suffix in ("API_KEY", "MODEL", "BASE_URL"):
@@ -1277,6 +1283,18 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/internal/shutdown":
+            expected = os.environ.get("AGENTLENS_SHUTDOWN_TOKEN", "").strip()
+            if not expected:
+                self._send_error_json("接口不存在", 404)
+                return
+            provided = (self.headers.get("X-AgentLens-Shutdown-Token") or "").strip()
+            if not provided or not hmac.compare_digest(provided, expected):
+                self._send_error_json("无效的关闭令牌", 403)
+                return
+            self._send_json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if path == "/api/auth/logout":
             self.server.auth.delete_session(self._session_token())
             self._send_json({"ok": True}, extra_headers=[self._clear_session_cookie_header()])
@@ -1691,8 +1709,20 @@ def main() -> int:
     parser.add_argument("--auth-db", type=Path, default=AUTH_DB, help="账号与会话数据库路径（试用/测试时可指向临时文件）")
     parser.add_argument("--index-db", type=Path, default=INDEX_DB, help="只读 SQLite 索引库路径（默认 .local/index.db 或 AGENTLENS_INDEX_DB）")
     parser.add_argument("--secure-cookie", action="store_true", help="为会话 Cookie 强制附加 Secure 标志")
+    parser.add_argument("--init-workspace", action="store_true", help="启动前初始化桌面工作区（不覆盖已有数据）")
+    parser.add_argument("--reset-demo", action="store_true", help="将当前工作区的演示数据重置为内置种子并退出（保留账号与密钥）")
+    parser.add_argument("--seed-dir", type=Path, default=BUNDLE_DIR / "seed", help="内置演示种子目录路径")
     args = parser.parse_args()
     LABELS_FILE, QUEUES_FILE, LOOPS_DIR, AUTH_DB, INDEX_DB = args.labels, args.queues, args.loops, args.auth_db, args.index_db
+
+    if args.reset_demo:
+        result = ensure_workspace_initialized(ROOT, args.seed_dir, force_reset=True)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return 0
+
+    if args.init_workspace:
+        seed = args.seed_dir if args.seed_dir.is_dir() else None
+        ensure_workspace_initialized(ROOT, seed, force_reset=False)
 
     try:
         server = AgentLensHTTPServer(
@@ -1703,9 +1733,11 @@ def main() -> int:
         print(f"端口 {args.port} 启动失败：{exc}", file=sys.stderr)
         return 2
 
-    url = f"http://{args.host}:{args.port}"
-    print(f"AgentLens 审计台 → {url}")
-    print("已载入用例：" + "，".join(f"{sid} {len(c)} 条" for sid, c in server.suites.items()) + "；Ctrl+C 停止")
+    actual_port = int(server.server_address[1])
+    url = f"http://{args.host}:{actual_port}"
+    print(f"AGENTLENS_READY {json.dumps({'host': args.host, 'port': actual_port})}", flush=True)
+    print(f"AgentLens 审计台 → {url}", flush=True)
+    print("已载入用例：" + "，".join(f"{sid} {len(c)} 条" for sid, c in server.suites.items()) + "；Ctrl+C 停止", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
