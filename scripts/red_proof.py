@@ -213,8 +213,12 @@ def check_whitelist(entries: list[dict]) -> None:
 
 def check_case_yaml(entries: list[dict], cases_root: Path) -> None:
     """名单 → 用例：每个 case_id 在 cases/ 下必须有 YAML。"""
+    from agentlens.tool_catalog import CATALOG_FILENAMES
+
     known: dict[str, Path] = {}
     for file in sorted(cases_root.rglob("*.yaml")):
+        if file.name in CATALOG_FILENAMES:
+            continue
         for case in load_cases(file):
             known[case.id] = file
     for entry in entries:

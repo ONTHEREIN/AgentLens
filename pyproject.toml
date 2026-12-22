@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentlens"
+version = "0.1.0"
+description = "AgentLens · 智能体分层归因体检中心（含标准 MCP stdio Server）"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic==2.14.1",
+    "PyYAML==6.0.3",
+    "rich==15.0.0",
+]
+
+[project.scripts]
+agentlens = "agentlens.cli:main"
+agentlens-mcp = "agentlens.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["agentlens*"]
+
+[tool.setuptools.package-data]
+"agentlens.judge" = ["profiles/*.yaml"]

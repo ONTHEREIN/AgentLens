@@ -10,16 +10,18 @@ import os
 import re
 import secrets
 import sys
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from .adapters.base import BaseAdapter
-from .attribute import attribute
+from .attribute import annotate_attribution_mode, attribute
 from .cases import Case, PlanStepParseError, parse_step, plan_exemption_records
-from .judge.llm import JudgeConfig, applicable, judge_faithfulness
+from .judge import llm as _judge_llm  # noqa: F401  确保内置裁判插件注册
+from .judge.base import CACHE_DIR, JudgeConfig, JudgePlugin, get_judge
 from .judge.rules import judge
 from .metrics import score_metrics
 from .schema import Trace, Verdict
@@ -174,6 +176,20 @@ class RunResult:
         }
 
 
+def _resolve_judge_plugins(
+    judge_profile: str,
+    judges: list[str] | None,
+) -> list[JudgePlugin]:
+    names = [n.strip() for n in (judges or ["llm_faithfulness"]) if n.strip()]
+    plugins: list[JudgePlugin] = []
+    for name in names:
+        try:
+            plugins.append(get_judge(name, profile=judge_profile))
+        except TypeError:
+            plugins.append(get_judge(name))
+    return plugins
+
+
 def run(
     cases: list[Case],
     adapter: BaseAdapter,
@@ -182,16 +198,31 @@ def run(
     repeat: int = 1,
     seed: int = 42,
     llm_judge: bool = False,
+    judge_profile: str = "campus",
+    judges: list[str] | None = None,
     name: str | None = None,
+    on_progress: Callable[[int, int, str, bool], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> RunResult:
     run_id = new_run_id()
     with _run_dir_guard(out_dir, run_id) as run_dir:
         result = RunResult(run_id=run_id, out_dir=run_dir, name=(name or "").strip() or None)
         judge_config = JudgeConfig.load() if llm_judge else None
+        active_plugins = _resolve_judge_plugins(judge_profile, judges) if llm_judge else []
+        total = len(cases) * repeat
+        done = 0
+        cancelled = False
 
         for case in cases:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
             multi_turn = bool(case.expect.turns)
             for _ in range(repeat):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                start_idx = len(result.pairs)
                 outputs = adapter.invoke_turns(case, run_id=run_id)
                 if multi_turn and len(outputs) != len(case.expect.turns or []):
                     # 没覆盖 invoke_turns 的适配器只会返回一个输出（整条用例当单轮跑）。
@@ -217,55 +248,78 @@ def run(
                         )
                         trace.verdict = Verdict(rule="skip")
                         result.pairs.append((case, trace))
-                    continue
-                for index, out in enumerate(outputs, start=1):
-                    trace = Trace(
-                        run_id=run_id,
-                        case_id=case.id,
-                        adapter=adapter.name,
-                        # 多轮：一个会话下按轮串多条 trace；单轮保持 turn=0 / conversation_id=None
-                        conversation_id=f"{run_id}:{case.id}" if multi_turn else None,
-                        turn=index if multi_turn else 0,
-                        seed=seed,
-                        model=adapter.model,
-                        status=out.status,  # type: ignore[arg-type]
-                        answer=out.answer,
-                        spans=out.spans,
-                        tokens=out.tokens,
-                        latency_ms=out.latency_ms,
-                        meta=out.meta,
-                    )
-                    try:
-                        _fill_plan_step_args(trace)
-                    except PlanStepParseError as exc:
-                        # harness 的错与用例失败分开：status=error / verdict=skip / 无归因层
-                        trace.status = "error"
-                        trace.meta["harness_error"] = {
-                            "kind": "plan_step_parse", "step": exc.step, "detail": exc.detail,
-                        }
-                        trace.verdict = Verdict(rule="skip")
+                else:
+                    for index, out in enumerate(outputs, start=1):
+                        trace_meta = dict(out.meta)
+                        trace_meta.setdefault("capabilities", list(adapter.capabilities))
+                        trace = Trace(
+                            run_id=run_id,
+                            case_id=case.id,
+                            adapter=adapter.name,
+                            # 多轮：一个会话下按轮串多条 trace；单轮保持 turn=0 / conversation_id=None
+                            conversation_id=f"{run_id}:{case.id}" if multi_turn else None,
+                            turn=index if multi_turn else 0,
+                            seed=seed,
+                            model=adapter.model,
+                            status=out.status,  # type: ignore[arg-type]
+                            answer=out.answer,
+                            spans=out.spans,
+                            tokens=out.tokens,
+                            latency_ms=out.latency_ms,
+                            meta=trace_meta,
+                        )
+                        try:
+                            _fill_plan_step_args(trace)
+                        except PlanStepParseError as exc:
+                            # harness 的错与用例失败分开：status=error / verdict=skip / 无归因层
+                            trace.status = "error"
+                            trace.meta["harness_error"] = {
+                                "kind": "plan_step_parse", "step": exc.step, "detail": exc.detail,
+                            }
+                            trace.verdict = Verdict(rule="skip")
+                            result.pairs.append((case, trace))
+                            continue
+                        trace.verdict = judge(case, trace)
+                        if llm_judge and trace.verdict.rule != "skip":
+                            # 双轨判定：规则轨之后按插件列表补语义轨；无法判定时只标记降级，不算失败
+                            for plugin in active_plugins:
+                                if not plugin.applicable(case, trace):
+                                    continue
+                                judged = plugin.evaluate(case, trace, judge_config, cache_dir=CACHE_DIR)
+                                if judged is None:
+                                    trace.verdict.judge_degraded = True
+                                else:
+                                    check, score = judged
+                                    trace.verdict.checks.append(check)
+                                    if score is not None:
+                                        trace.verdict.llm_score = score
+                                    if not check.passed:
+                                        trace.verdict.rule = "fail"
+
+                        annotate_attribution_mode(trace)
+                        if trace.verdict.rule == "fail":
+                            att = attribute(case, trace)
+                            trace.layer = att.layer  # type: ignore[assignment]
+                            trace.layer_reason = att.reason
+                            trace.layer_evidence = att.evidence
+                            if att.degraded_reason:
+                                trace.meta["degraded_reason"] = att.degraded_reason
+
                         result.pairs.append((case, trace))
-                        continue
-                    trace.verdict = judge(case, trace)
-                    if llm_judge and trace.verdict.rule != "skip" and applicable(case, trace):
-                        # 双轨判定：规则轨之后补语义轨；无法判定时只标记降级，不算失败
-                        judged = judge_faithfulness(case, trace, judge_config)
-                        if judged is None:
-                            trace.verdict.judge_degraded = True
-                        else:
-                            check, score = judged
-                            trace.verdict.checks.append(check)
-                            trace.verdict.llm_score = score
-                            if not check.passed:
-                                trace.verdict.rule = "fail"
 
-                    if trace.verdict.rule == "fail":
-                        att = attribute(case, trace)
-                        trace.layer = att.layer  # type: ignore[assignment]
-                        trace.layer_reason = att.reason
-                        trace.layer_evidence = att.evidence
+                done += 1
+                if on_progress is not None:
+                    case_traces = [t for _, t in result.pairs[start_idx:]]
+                    case_passed = bool(case_traces) and all(t.verdict.rule == "pass" for t in case_traces)
+                    on_progress(done, total, case.id, case_passed)
+            if cancelled:
+                break
 
-                    result.pairs.append((case, trace))
+        if cancelled or (cancel_event is not None and cancel_event.is_set()):
+            if run_dir.is_dir() and not any(run_dir.iterdir()):
+                run_dir.rmdir()
+            result.out_dir = None
+            return result
 
         # 落盘：traces.jsonl 是唯一真相源，报告由它二次生成；多轮按 (case_id, turn) 排序
         with (run_dir / "traces.jsonl").open("w", encoding="utf-8") as fh:

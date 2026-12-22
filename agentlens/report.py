@@ -15,6 +15,7 @@ import json
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from . import __version__, audit
 from .cases import Case, load_cases
@@ -32,6 +33,63 @@ def load_case_index(root: Path) -> dict[str, Case]:
 
 
 SOURCE_LABELS = {"golden": "人工用例", "llm": "LLM 改写", "mutated": "录制变异"}
+
+_CAP_TO_LAYERS: dict[str, tuple[str, ...]] = {
+    "plan": ("L1",),
+    "tool_call": ("L2", "L3"),
+    "observation": ("L4", "L5"),
+    "retrieve": ("L5",),
+    "generate": ("L4",),
+    "guardrail": ("L6",),
+}
+_CAP_ORDER: tuple[str, ...] = ("plan", "guardrail", "retrieve", "tool_call", "observation", "generate")
+
+
+def _capability_coverage(traces: list[dict[str, Any]]) -> tuple[list[str], set[str], int]:
+    """汇总本次运行中缺失的 Span 观测能力、受影响的归因层及降级条数。"""
+    missing_set: set[str] = set()
+    degraded_count = 0
+    for t in traces:
+        meta = t.get("meta") if isinstance(t.get("meta"), dict) else {}
+        miss = meta.get("missing_capabilities") or []
+        if meta.get("attribution_mode") == "degraded" or miss:
+            degraded_count += 1
+            for cap in miss:
+                missing_set.add(str(cap))
+    if not degraded_count and not missing_set:
+        return [], set(), 0
+    ordered = [c for c in _CAP_ORDER if c in missing_set] + sorted(missing_set - set(_CAP_ORDER))
+    partial_layers = {layer for cap in ordered for layer in _CAP_TO_LAYERS.get(cap, ())}
+    return ordered, partial_layers, degraded_count
+
+BRAND_ICON_SVG = (
+    '<svg viewBox="0 0 64 64" width="18" height="18" fill="none" aria-hidden="true">'
+    '<defs>'
+    '<linearGradient id="al-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#18181b"/><stop offset="50%" stop-color="#111113"/><stop offset="100%" stop-color="#0b0b0c"/>'
+    '</linearGradient>'
+    '<linearGradient id="al-glass" x1="18" y1="16" x2="41" y2="47" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.16"/><stop offset="55%" stop-color="#f4f4f5" stop-opacity="0.05"/>'
+    '<stop offset="100%" stop-color="#3b82f6" stop-opacity="0.14"/>'
+    '</linearGradient>'
+    '<clipPath id="al-clip"><rect x="2" y="2" width="60" height="60" rx="14"/></clipPath>'
+    '</defs>'
+    '<rect x="2" y="2" width="60" height="60" rx="14" fill="url(#al-bg)"/>'
+    '<g clip-path="url(#al-clip)">'
+    '<path d="M 8.5 36.5 L 21.2 33.5" stroke="#f4f4f5" stroke-width="3.2" stroke-linecap="round"/>'
+    '<path d="M 34.2 26.5 L 53.5 22.0" stroke="#a1a1aa" stroke-width="2.6" stroke-linecap="round"/>'
+    '<path d="M 36.8 33.0 L 55.2 33.0" stroke="#3b82f6" stroke-width="3.8" stroke-linecap="round"/>'
+    '<path d="M 39.2 39.5 L 53.5 44.0" stroke="#71717a" stroke-width="2.6" stroke-linecap="round"/>'
+    '<path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" fill="url(#al-glass)"/>'
+    '<path d="M 21.6 33.4 L 36.6 33.0" stroke="#3b82f6" stroke-width="2.3" stroke-linecap="round" stroke-opacity="0.9"/>'
+    '<path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" stroke="#f4f4f5" stroke-width="3.1" stroke-linejoin="round"/>'
+    '</g>'
+    '<rect x="2" y="2" width="60" height="60" rx="14" stroke="#27272a" stroke-width="1.5"/>'
+    '</svg>'
+)
+FAVICON_DATA_URI = "data:image/svg+xml," + quote(
+    BRAND_ICON_SVG.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ', 1)
+)
 
 
 def _e(value: Any) -> str:
@@ -95,7 +153,9 @@ def _spans_table(trace: dict[str, Any]) -> str:
 
 def _failure(row: dict[str, Any]) -> str:
     t, case = row["trace"], row["case"] or {}
-    layer = t.get("layer") or "?"
+    raw_layer = t.get("layer")
+    layer = raw_layer or "未定层"
+    layer_cls = f"l-{_e(raw_layer)}" if raw_layer else "l-L0"
     question = (case.get("input", {}).get("messages") or [{}])[-1].get("content", "")
     checks = "".join(
         f"<li><code>{_e(c['check'])}</code> {_e(c['reason'])}</li>"
@@ -106,13 +166,21 @@ def _failure(row: dict[str, Any]) -> str:
         f"<span class='chip warn'>注入 {_e(inject['op'])} · 已知根因 {_e(inject['layer'])}</span>" if inject
         else f"<span class='chip'>{_e(SOURCE_LABELS.get(case.get('source', ''), case.get('source', '?')))}</span>"
     )
+    meta = t.get("meta") if isinstance(t.get("meta"), dict) else {}
+    miss = meta.get("missing_capabilities") or []
+    cap_chip = (
+        f"<span class='chip warn'>降级归因 · 缺 {_e('/'.join(str(c) for c in miss))}</span>"
+        if (meta.get("attribution_mode") == "degraded" or miss)
+        else ""
+    )
     return f"""
     <details class="case" id="{_e(t['case_id'])}">
       <summary>
-        <span class="layer l-{_e(layer)}">{_e(layer)}</span>
+        <span class="layer {layer_cls}">{_e(layer)}</span>
         <span class="mono">{_e(t['case_id'])}</span>
         <span class="muted">{_e(audit.DIMENSION_LABELS.get(row['dimension'], row['dimension']))}</span>
         {origin}
+        {cap_chip}
         <span class="why">{_e(t.get('layer_reason') or '')}</span>
       </summary>
       <div class="case-body">
@@ -127,9 +195,19 @@ def _failure(row: dict[str, Any]) -> str:
     </details>"""
 
 
-def _heatmap(hm: dict[str, Any]) -> str:
+def _heatmap(hm: dict[str, Any], partial_layers: set[str] | None = None) -> str:
     peak = max((n for d in hm["cells"].values() for n in d.values()), default=0) or 1
-    head = "".join(f"<th title='{_e(LAYER_NAMES[l])}'>{_e(l)}<small>{_e(LAYER_NAMES[l])}</small></th>" for l in hm["layers"])
+    partial = partial_layers or set()
+    head_cells = []
+    for l in hm["layers"]:
+        if l in partial:
+            title = f"{LAYER_NAMES[l]}（未上报对应 Span，该层仅部分覆盖）"
+            badge = "<span class='chip warn' style='font-size:10px;padding:0 5px;margin-top:2px'>受限</span>"
+        else:
+            title = LAYER_NAMES[l]
+            badge = ""
+        head_cells.append(f"<th title='{_e(title)}'>{_e(l)}<small>{_e(LAYER_NAMES[l])}</small>{badge}</th>")
+    head = "".join(head_cells)
     body = ""
     for dim in hm["dimensions"]:
         cells = ""
@@ -265,6 +343,16 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
     layer_chips = "".join(
         f"<span class='layer l-{l}'>{l} {_e(LAYER_NAMES[l])} × {n}</span>" for l, n in by_layer.items() if n
     )
+    missing_caps, partial_layers, degraded_count = _capability_coverage(traces)
+    cap_note = ""
+    if missing_caps or degraded_count:
+        affected = "、".join(f"{l}({LAYER_NAMES[l]})" for l in sorted(partial_layers) if l in LAYER_NAMES)
+        miss_txt = "、".join(missing_caps) if missing_caps else "部分能力"
+        cap_note = (
+            f"<p class='muted cap-note'><span class='chip warn'>能力降级</span> "
+            f"本次运行 {degraded_count}/{len(traces)} 条 Trace 未上报 <code>{_e(miss_txt)}</code>，"
+            f"{_e(affected) if affected else '部分归因层'}仅部分覆盖（未上报对应 Span，不伪造归因）。</p>"
+        )
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -272,12 +360,13 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AgentLens 报告 {_e(s['run_id'])}</title>
+<link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}">
 <style>{CSS}</style>
 </head>
 <body>
 <main>
   <header>
-    <p class="eyebrow">AgentLens · 智能体分层归因体检报告</p>
+    <p class="eyebrow">{BRAND_ICON_SVG}<span>AgentLens · 智能体分层归因体检报告</span></p>
     <h1>{_e(s['run_id'])}</h1>
     <p class="muted">{_e(s['generated_at'])} · 被测对象 {_e(s['adapter'])}（{_e(', '.join(s['models']))}）· {track}{degraded}</p>
     {exempt_note}
@@ -293,7 +382,8 @@ def build_report(run_dir: Path, cases: dict[str, Case], baseline: Path | None = 
 
   <section><h2>维度 × 归因层</h2>
     <p class="muted">每行是官方七维度之一（测什么），每列是 L0–L6 归因层（失败归到哪），格子里是失败条数。</p>
-    {_heatmap(detail['heatmap'])}
+    {cap_note}
+    {_heatmap(detail['heatmap'], partial_layers)}
   </section>
   {_calibration(detail['calibration'])}
   {_gate(gate, baseline.name if baseline else None)}
@@ -342,7 +432,7 @@ main { max-width: 1080px; margin: 0 auto; padding: 32px 16px 64px; }
 h1 { font-size: 26px; margin: 4px 0; font-family: ui-monospace, Menlo, monospace; }
 h2 { font-size: 17px; margin: 0 0 8px; }
 section { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; margin-top: 16px; }
-.eyebrow { margin: 0; color: var(--muted); font-size: 12px; letter-spacing: .08em; }
+.eyebrow { margin: 0 0 4px; color: var(--muted); font-size: 12px; letter-spacing: .08em; display: inline-flex; align-items: center; gap: 7px; }
 .muted { color: var(--muted); }
 .mono, code { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
 .ok { color: var(--ok); } .bad { color: var(--bad); }
@@ -630,12 +720,13 @@ def build_compare_report(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AgentLens 对比报告 {_e(sa['run_id'])} → {_e(sb['run_id'])}</title>
+<link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}">
 <style>{CSS}</style>
 </head>
 <body>
 <main>
   <header>
-    <p class="eyebrow">AgentLens · 基线门禁对比报告</p>
+    <p class="eyebrow">{BRAND_ICON_SVG}<span>AgentLens · 基线门禁对比报告</span></p>
     <h1>{_e(sa['run_id'])} → {_e(sb['run_id'])} <span class="chip {'ok' if gate['passed'] else 'bad'}">{'放行' if gate['passed'] else '拦截'}</span></h1>
     <p class="muted">
       基线 {_e(sa['generated_at'])}（{_e(sa['adapter'])} · {_e(', '.join(sa['models']))}）→

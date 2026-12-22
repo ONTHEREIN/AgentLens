@@ -1,0 +1,22 @@
+version: "1"
+id: library
+name: 馆藏助手
+short: 馆藏助手
+description: 馆藏助手接入示例（单轮 + 多轮记忆，离线回放 / 录制）
+enabled: true
+protected: false
+injected: false
+adapter_type: builtin
+builtin_adapter: library
+cases_dir: cases/library
+recordings_dir: recordings/library
+tools_yaml: cases/library/tools.yaml
+capabilities:
+  - plan
+  - tool_call
+  - observation
+  - retrieve
+  - generate
+  - guardrail
+  - memory
+judge_profile: general

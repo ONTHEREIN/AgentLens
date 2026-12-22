@@ -5,6 +5,7 @@ __pycache__/
 
 # 本地运行产物与其他工具的会话记录；results/.cleanup.log 是失败清理的运行痕迹（本地保留）
 results/
+.local/
 .workbuddy/
 .env*
 

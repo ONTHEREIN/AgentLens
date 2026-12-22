@@ -18,11 +18,16 @@ import json
 import math
 import random
 import re
+import sqlite3
+import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .index import IndexStore
 
 from .cases import Case, plan_exemption_records
 from .judge.llm import CACHE_DIR, LOCAL_CACHE_DIR, JudgeConfig, applicable_to, evidence_for, judge_evidence
@@ -112,7 +117,17 @@ def machine_value(trace: dict[str, Any], target: str) -> str | None:
     raise ValueError(f"未知复核目标：{target}")
 
 
-def run_summary(run_dir: Path, suite_of: dict[str, str] | None = None) -> dict[str, Any] | None:
+def run_summary(
+    run_dir: Path,
+    suite_of: dict[str, str] | None = None,
+    *,
+    index: IndexStore | None = None,
+) -> dict[str, Any] | None:
+    if index is not None:
+        try:
+            return index.run_summary(run_dir.name, suite_of=suite_of)
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 run_summary 失败，回退文件扫描：{exc}\n")
     file = run_dir / "traces.jsonl"
     if not file.is_file():
         return None
@@ -195,13 +210,185 @@ def summarize(run_id: str, generated_at: str, traces: list[dict[str, Any]], *, s
 
 
 def list_runs(
-    results_dir: Path, chat_dir: Path | None = None, suite_of: dict[str, str] | None = None,
+    results_dir: Path,
+    chat_dir: Path | None = None,
+    suite_of: dict[str, str] | None = None,
+    *,
+    index: IndexStore | None = None,
 ) -> list[dict[str, Any]]:
-    runs = [run_summary(d, suite_of) for d in _run_dirs(results_dir)]
+    runs: list[dict[str, Any] | None]
+    if index is not None:
+        try:
+            runs = list(index.list_runs(suite_of=suite_of))
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 list_runs 失败，回退文件扫描：{exc}\n")
+            runs = [run_summary(d, suite_of) for d in _run_dirs(results_dir)]
+    else:
+        runs = [run_summary(d, suite_of) for d in _run_dirs(results_dir)]
     if chat_dir is not None:
         # 列表只读裁判缓存、不联网；打开某天的对话时才对未判定的条目调用裁判
         runs += [chat_summary(f, judged_chat_traces(f, None)) for f in chat_files(chat_dir)]
-    return sorted((r for r in runs if r), key=lambda r: r["generated_at"], reverse=True)
+    return sorted(
+        (r for r in runs if r),
+        key=lambda r: (r["generated_at"], r["run_id"]),
+        reverse=True,
+    )
+
+
+def filter_traces(
+    results_dir: Path,
+    *,
+    run_id: str | None = None,
+    adapter: str | None = None,
+    dimension: str | None = None,
+    suite: str | None = None,
+    rule: str | None = None,
+    layer: str | None = None,
+    status: str | None = None,
+    case_id: str | None = None,
+    trace_key_filter: str | None = None,
+    llm_faithful: bool | None = None,
+    cases: dict[str, Case] | None = None,
+    suite_of: dict[str, str] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    index: IndexStore | None = None,
+) -> list[dict[str, Any]]:
+    """按维度/归因层/状态/适配器等条件筛选 Trace 索引行；传入 `index` 时走 SQLite，失败回退文件扫描。"""
+    if index is not None:
+        try:
+            return index.filter_traces(
+                run_id=run_id,
+                adapter=adapter,
+                dimension=dimension,
+                suite=suite,
+                rule=rule,
+                layer=layer,
+                status=status,
+                case_id=case_id,
+                trace_key=trace_key_filter,
+                llm_faithful=llm_faithful,
+                limit=limit,
+                offset=offset,
+            )
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 filter_traces 失败，回退文件扫描：{exc}\n")
+
+    case_dims = {cid: c.dimension for cid, c in (cases or {}).items()}
+    suites_map = suite_of or {}
+    run_dirs = [results_dir / run_id] if run_id is not None else sorted(_run_dirs(results_dir), key=lambda p: p.name, reverse=True)
+    out: list[dict[str, Any]] = []
+    for d in run_dirs:
+        traces_path = d / "traces.jsonl"
+        if not traces_path.is_file():
+            continue
+        s_doc = _summary_json(d)
+        summary_dims = {
+            c["case_id"]: c["dimension"]
+            for c in (s_doc.get("cases") or [])
+            if isinstance(c, dict) and c.get("case_id") and c.get("dimension")
+        }
+        line_no = 0
+        with traces_path.open("rb") as fh:
+            while True:
+                file_offset = fh.tell()
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                if not raw_line.strip():
+                    continue
+                line_no += 1
+                file_len = len(raw_line)
+                t = json.loads(raw_line.decode("utf-8"))
+                cid = t["case_id"]
+                t_adapter = t.get("adapter") or "unknown"
+                t_dim = case_dims.get(cid) or summary_dims.get(cid)
+                t_suite = suites_map.get(cid)
+                t_status = t.get("status") or "ok"
+                verdict = t.get("verdict") or {}
+                t_rule = verdict.get("rule") or "skip"
+                t_layer = t.get("layer")
+                llm = llm_check(t)
+                t_llm_faithful = None if llm is None else bool(llm.get("passed"))
+
+                if adapter is not None and t_adapter != adapter:
+                    continue
+                if dimension is not None and t_dim != dimension:
+                    continue
+                if suite is not None and t_suite != suite:
+                    continue
+                if rule is not None and t_rule != rule:
+                    continue
+                if layer is not None and t_layer != layer:
+                    continue
+                if status is not None and t_status != status:
+                    continue
+                if case_id is not None and cid != case_id:
+                    continue
+                if llm_faithful is not None and t_llm_faithful is not llm_faithful:
+                    continue
+                t_key = trace_key(t)
+                if trace_key_filter is not None and t_key != trace_key_filter:
+                    continue
+
+                tokens = t.get("tokens") or {}
+                out.append({
+                    "run_id": d.name,
+                    "line_no": line_no,
+                    "case_id": cid,
+                    "turn": int(t.get("turn") or 0),
+                    "trace_key": t_key,
+                    "adapter": t_adapter,
+                    "dimension": t_dim,
+                    "suite": t_suite,
+                    "status": t_status,
+                    "rule": t_rule,
+                    "layer": t_layer,
+                    "llm_faithful": t_llm_faithful,
+                    "llm_score": verdict.get("llm_score"),
+                    "latency_ms": float(t.get("latency_ms") or 0.0),
+                    "tokens_total": int((tokens.get("prompt") or 0) + (tokens.get("completion") or 0)),
+                    "file_offset": file_offset,
+                    "file_len": file_len,
+                })
+    if offset:
+        out = out[offset:]
+    if limit is not None:
+        out = out[:limit]
+    return out
+
+
+def run_heatmap(
+    results_dir: Path,
+    run_id: str,
+    cases: dict[str, Case] | None = None,
+    *,
+    index: IndexStore | None = None,
+) -> dict[str, Any]:
+    """单次运行的维度 × 归因层热力图；传入 `index` 时直接走 SQLite 聚合，失败回退文件扫描。"""
+    if index is not None:
+        try:
+            case_dims = {cid: c.dimension for cid, c in cases.items()} if cases is not None else None
+            return index.heatmap(run_id, case_dimensions=case_dims)
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 run_heatmap 失败，回退文件扫描：{exc}\n")
+    run_dir = results_dir / run_id
+    traces = load_run(run_dir) if (run_dir / "traces.jsonl").is_file() else []
+    s_doc = _summary_json(run_dir) if cases is None else {}
+    summary_dims = {
+        c["case_id"]: c["dimension"]
+        for c in (s_doc.get("cases") or [])
+        if isinstance(c, dict) and c.get("case_id") and c.get("dimension")
+    }
+    rows = []
+    for t in traces:
+        if cases is not None:
+            case = cases.get(t["case_id"])
+            dim = case.dimension if case else "other"
+        else:
+            dim = summary_dims.get(t["case_id"], "other")
+        rows.append({"dimension": dim, "trace": t})
+    return heatmap(rows)
 
 
 def _run_dirs(results_dir: Path) -> list[Path]:
@@ -696,6 +883,9 @@ def make_label(label: dict[str, Any]) -> dict[str, Any]:
     }
     if defect:
         record["defect"] = defect
+    reviewer_id = str(label.get("reviewer_id") or "").strip()[:40]
+    if reviewer_id:
+        record["reviewer_id"] = reviewer_id
     if label.get("queue"):
         record["queue"] = str(label["queue"])[:64]
     if label.get("blind"):
@@ -777,6 +967,16 @@ def agreement(labels: list[dict[str, Any]]) -> dict[str, Any]:
         "batched": sum(1 for lb in latest.values() if lb.get("batch_of")),
         "labels": sorted(latest.values(), key=lambda lb: lb["at"], reverse=True),
     }
+
+
+def review_stats(labels_path: Path, *, index: IndexStore | None = None) -> dict[str, Any]:
+    """人机一致率与盲评 κ 统计；传入 `index` 时走 SQLite 索引，失败回退文件扫描。"""
+    if index is not None:
+        try:
+            return index.agreement()
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引查询 review_stats 失败，回退文件扫描：{exc}\n")
+    return agreement(load_labels(labels_path))
 
 
 # ---------------------------------------------------------------- 待复核队列与概览
@@ -929,8 +1129,14 @@ def judgement_of(trace: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def trace_row(
-    results_dir: Path, chat_dir: Path | None, run_id: str, case_id: str,
-    cases: dict[str, Case], config: JudgeConfig | None,
+    results_dir: Path,
+    chat_dir: Path | None,
+    run_id: str,
+    case_id: str,
+    cases: dict[str, Case],
+    config: JudgeConfig | None,
+    *,
+    index: IndexStore | None = None,
 ) -> dict[str, Any] | None:
     """单条 trace 的审计行（复核队列逐条打开时用，不必整批读一次运行）。"""
     chat = chat_file(chat_dir, run_id) if chat_dir is not None else None
@@ -944,7 +1150,15 @@ def trace_row(
     run_dir = results_dir / run_id
     if not (run_dir / "traces.jsonl").is_file():
         return None
-    trace = next((t for t in load_run(run_dir) if t["case_id"] == case_id), None)
+    trace: dict[str, Any] | None = None
+    if index is not None:
+        try:
+            trace = index.get_trace_raw(run_id, case_id)
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"[agentlens.audit] 索引定位 trace_row 失败，回退文件扫描：{exc}\n")
+            trace = next((t for t in load_run(run_dir) if t["case_id"] == case_id), None)
+    else:
+        trace = next((t for t in load_run(run_dir) if t["case_id"] == case_id), None)
     if trace is None:
         return None
     row = case_row(trace, cases.get(case_id), run_id)

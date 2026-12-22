@@ -1,0 +1,22 @@
+version: "1"
+id: dsh
+name: DeepSeek Harness
+short: DeepSeek Harness
+description: DeepSeek Harness 通用编程与办公智能体（会话日志离线回放）
+enabled: true
+protected: false
+injected: false
+adapter_type: builtin
+builtin_adapter: dsh
+cases_dir: cases/dsh
+recordings_dir: recordings/dsh
+tools_yaml: null
+capabilities:
+  - plan
+  - tool_call
+  - observation
+  - retrieve
+  - generate
+  - guardrail
+  - memory
+judge_profile: general

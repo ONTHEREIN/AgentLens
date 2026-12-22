@@ -1,0 +1,22 @@
+version: "1"
+id: campus_copilot
+name: CampusCopilot 桩对象
+short: CampusCopilot
+description: 内置确定性自检桩对象（零网络依赖），用于验证管线与归因演示
+enabled: true
+protected: true
+injected: false
+adapter_type: builtin
+builtin_adapter: campus_copilot
+cases_dir: cases
+recordings_dir: null
+tools_yaml: null
+capabilities:
+  - plan
+  - tool_call
+  - observation
+  - retrieve
+  - generate
+  - guardrail
+  - memory
+judge_profile: campus

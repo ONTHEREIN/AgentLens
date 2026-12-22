@@ -13,7 +13,9 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..cases import Case
-from ..schema import Span, TokenUsage
+from ..schema import SPAN_KINDS, Span, TokenUsage
+
+ALL_CAPABILITIES: tuple[str, ...] = SPAN_KINDS
 
 
 class AgentOutput(BaseModel):
@@ -36,6 +38,8 @@ class BaseAdapter(ABC):
     # false = 只取 user 轮次、多轮历史由运行回填（这样的适配器必须挡住播种的 assistant，
     # 否则历史会被喂两遍或与真实历史冲突）。validate 按套件只报告这个能力，不做门禁。
     consumes_full_messages: bool = True
+    # 被测对象可上报的 Span 观测能力集合；默认全能力，保持历史 Adapter 100% 向后兼容。
+    capabilities: tuple[str, ...] = ALL_CAPABILITIES
 
     @abstractmethod
     def invoke(self, case: Case, *, run_id: str) -> AgentOutput:

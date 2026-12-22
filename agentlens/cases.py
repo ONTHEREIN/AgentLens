@@ -413,8 +413,16 @@ def load_case(path: Path) -> Case:
 
 
 def load_cases(root: Path) -> list[Case]:
-    """加载目录下全部 .yaml/.yml；任一非法就整体拒绝（不跑一半）。"""
-    files = sorted([*root.glob("*.yaml"), *root.glob("*.yml")]) if root.is_dir() else [root]
+    """加载目录下全部 .yaml/.yml（跳过工具目录 tools.yaml）；任一非法就整体拒绝（不跑一半）。"""
+    from .tool_catalog import CATALOG_FILENAMES
+
+    if root.is_dir():
+        files = sorted(
+            f for f in (*root.glob("*.yaml"), *root.glob("*.yml"))
+            if f.name not in CATALOG_FILENAMES
+        )
+    else:
+        files = [root]
     if not files:
         raise CaseError(root, None, "空用例集：不产出 100% 通过的假报告（PRD §5.3）")
 
