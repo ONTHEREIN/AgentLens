@@ -239,6 +239,9 @@ def _smoke_test(bundled_python: Path, app_dir: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="准备 AgentLens 桌面端内置 Python 运行时与演示种子")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, help="输出 resources 目录")
     parser.add_argument("--python", dest="python_spec", default=PYTHON_SPEC, help="uv 托管 Python 版本（默认 3.10）")
