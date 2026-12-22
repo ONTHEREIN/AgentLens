@@ -99,6 +99,6 @@ jobs:
           draft: true
           generate_release_notes: true
           files: |
-            release-artifacts/**/*.dmg
-            release-artifacts/**/*.msi
-            release-artifacts/**/*.exe
+            release-artifacts/agentlens-macos-arm64/**/*.dmg
+            release-artifacts/agentlens-windows-x64/**/*.msi
+            release-artifacts/agentlens-windows-x64/**/*.exe
