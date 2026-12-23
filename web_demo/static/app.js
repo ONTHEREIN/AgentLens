@@ -2629,7 +2629,6 @@
     }
 
     render();
-    tourNotify("modal:settings:open", { tab: mainTab });
   }
 
   function agentDeleteModal(agent, onBack) {
@@ -3564,7 +3563,6 @@
       };
     };
     render();
-    tourNotify("modal:settings:open", { tab: mainTab });
   }
 
   async function logout() {
