@@ -11,7 +11,8 @@
     "windows": [
       {
         "label": "main",
-        "title": "AgentLens · 智能体分层归因体检中心",
+        "title": "AgentLens",
+        "decorations": false,
         "width": 1400,
         "height": 900,
         "minWidth": 1024,

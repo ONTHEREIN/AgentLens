@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
-use tauri::menu::PredefinedMenuItem;
-use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
@@ -41,6 +40,7 @@ struct StartupStatePayload {
     error: Option<String>,
     logs: Option<String>,
     url: Option<String>,
+    first_run: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +58,7 @@ struct RunningBackend {
 struct BackendManager {
     running: Mutex<Option<RunningBackend>>,
     status: Mutex<StartupStatePayload>,
+    splash_active: Mutex<bool>,
 }
 
 impl Default for BackendManager {
@@ -65,11 +66,13 @@ impl Default for BackendManager {
         Self {
             running: Mutex::new(None),
             status: Mutex::new(StartupStatePayload {
-                status: "正在启动本地审计服务并初始化工作区…".to_string(),
+                status: "正在启动本地审计服务…".to_string(),
                 error: None,
                 logs: None,
                 url: None,
+                first_run: false,
             }),
+            splash_active: Mutex::new(true),
         }
     }
 }
@@ -197,12 +200,33 @@ fn build_local_http_client(timeout_secs: u64) -> Result<reqwest::blocking::Clien
         .map_err(|e| format!("创建本地 HTTP 客户端失败：{e}"))
 }
 
-fn set_status(app: &AppHandle, status: &str, error: Option<String>, logs: Option<String>, url: Option<String>) {
+fn is_workspace_first_run(workspace: &Path) -> bool {
+    !workspace.join(".agentlens-workspace.json").is_file()
+        && !workspace.join(".local").join("auth.db").is_file()
+}
+
+fn handoff_url(base_url: &str, query: &str) -> String {
+    if base_url.contains('?') {
+        format!("{base_url}&{query}")
+    } else {
+        format!("{base_url}?{query}")
+    }
+}
+
+fn set_status(
+    app: &AppHandle,
+    status: &str,
+    error: Option<String>,
+    logs: Option<String>,
+    url: Option<String>,
+    first_run: bool,
+) {
     let payload = StartupStatePayload {
         status: status.to_string(),
         error: error.clone(),
         logs: logs.clone(),
-        url,
+        url: url.clone(),
+        first_run,
     };
     if let Some(state) = app.try_state::<BackendManager>() {
         if let Ok(mut guard) = state.status.lock() {
@@ -215,6 +239,16 @@ fn set_status(app: &AppHandle, status: &str, error: Option<String>, logs: Option
             serde_json::json!({
                 "message": err_msg,
                 "logs": logs.unwrap_or_default(),
+                "first_run": first_run,
+            }),
+        );
+    } else if let Some(ready_url) = url {
+        let _ = app.emit(
+            "backend-ready",
+            serde_json::json!({
+                "status": status,
+                "url": ready_url,
+                "first_run": first_run,
             }),
         );
     } else {
@@ -425,22 +459,64 @@ fn reset_default_demo_blocking(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(workspace)
 }
 
+fn is_splash_active(app: &AppHandle) -> bool {
+    let Some(manager) = app.try_state::<BackendManager>() else {
+        return false;
+    };
+    let active = match manager.splash_active.lock() {
+        Ok(guard) => *guard,
+        Err(_) => false,
+    };
+    active
+}
+
+fn navigate_main_window(app: &AppHandle, target_url: &str) {
+    if let Some(manager) = app.try_state::<BackendManager>() {
+        if let Ok(mut splash_guard) = manager.splash_active.lock() {
+            *splash_guard = false;
+        }
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if let Ok(parsed) = Url::parse(target_url) {
+            let _ = window.navigate(parsed);
+        }
+    }
+}
+
 fn launch_backend_async(app: AppHandle, workspace: PathBuf) {
-    set_status(&app, "正在启动本地审计服务并初始化工作区…", None, None, None);
+    let first_run = is_workspace_first_run(&workspace);
+    let on_splash = is_splash_active(&app);
+    let init_msg = if first_run {
+        "首次启动：正在初始化工作区与内置演示数据…"
+    } else {
+        "正在连接本地审计引擎…"
+    };
+    set_status(&app, init_msg, None, None, None, first_run);
     thread::spawn(move || match start_backend_blocking(&app, workspace) {
         Ok(url) => {
-            set_status(&app, "服务已就绪，正在载入审计台…", None, None, Some(url.clone()));
-            if let Some(window) = app.get_webview_window("main") {
-                if let Ok(parsed) = Url::parse(&url) {
-                    let _ = window.navigate(parsed);
-                }
+            set_status(&app, "服务已就绪", None, None, Some(url.clone()), first_run);
+            if on_splash {
+                // 由启动页完成当前档位动画淡出后调用 enter_audit_console 跳转；此处保留兜底防最小化挂起
+                let app_fallback = app.clone();
+                let fallback_target = handoff_url(&url, "from_desktop=1");
+                let wait_ms = if first_run { 4200 } else { 1800 };
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(wait_ms));
+                    if is_splash_active(&app_fallback) {
+                        navigate_main_window(&app_fallback, &fallback_target);
+                    }
+                });
+            } else {
+                // 会话中切换工作区或重置演示数据：直接跳往新端口并播放精简过渡
+                let switch_target = handoff_url(&url, "splash=daily");
+                navigate_main_window(&app, &switch_target);
             }
         }
         Err(err) => {
             let logs = log_file_path(&app)
                 .map(|p| tail_log(&p, 35))
                 .unwrap_or_default();
-            set_status(&app, "启动失败", Some(err), Some(logs), None);
+            set_status(&app, "启动失败", Some(err), Some(logs), None, first_run);
         }
     });
 }
@@ -456,11 +532,30 @@ fn get_startup_state(state: State<'_, BackendManager>) -> StartupStatePayload {
             error: None,
             logs: None,
             url: None,
+            first_run: false,
         })
 }
 
 #[tauri::command]
+fn enter_audit_console(app: AppHandle, state: State<'_, BackendManager>) {
+    let url = state
+        .status
+        .lock()
+        .ok()
+        .and_then(|s| s.url.clone());
+    if let Some(base) = url {
+        let target = handoff_url(&base, "from_desktop=1");
+        navigate_main_window(&app, &target);
+    }
+}
+
+#[tauri::command]
 fn retry_backend(app: AppHandle) {
+    if let Some(manager) = app.try_state::<BackendManager>() {
+        if let Ok(mut splash_guard) = manager.splash_active.lock() {
+            *splash_guard = true;
+        }
+    }
     if let Ok(ws) = active_workspace_dir(&app) {
         launch_backend_async(app, ws);
     }
@@ -474,6 +569,12 @@ fn open_logs_dir(app: AppHandle) -> Result<(), String> {
         .map_err(|e| format!("无法打开日志目录：{e}"))
 }
 
+#[tauri::command]
+fn run_menu_action(app: AppHandle, id: String) {
+    handle_menu_event(&app, &id);
+}
+
+#[cfg(target_os = "macos")]
 fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let switch_ws = MenuItemBuilder::with_id(MENU_SWITCH_WORKSPACE, "切换工作区目录…").build(app)?;
     let open_ws = MenuItemBuilder::with_id(MENU_OPEN_WORKSPACE, "打开当前工作区文件夹").build(app)?;
@@ -579,7 +680,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                             let logs = log_file_path(&app_bg)
                                 .map(|p| tail_log(&p, 35))
                                 .unwrap_or_default();
-                            set_status(&app_bg, "重置失败", Some(err), Some(logs), None);
+                            set_status(&app_bg, "重置失败", Some(err), Some(logs), None, false);
                         }
                     });
                 });
@@ -621,13 +722,18 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_startup_state,
+            enter_audit_console,
             retry_backend,
-            open_logs_dir
+            open_logs_dir,
+            run_menu_action
         ])
         .setup(|app| {
             let handle = app.handle();
-            let menu = build_app_menu(handle)?;
-            app.set_menu(menu)?;
+            #[cfg(target_os = "macos")]
+            {
+                let menu = build_app_menu(handle)?;
+                app.set_menu(menu)?;
+            }
 
             let ws = active_workspace_dir(handle).unwrap_or_else(|_| PathBuf::from("."));
             launch_backend_async(handle.clone(), ws);
