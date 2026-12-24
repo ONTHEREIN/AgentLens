@@ -6,183 +6,545 @@
   <title>AgentLens · 启动中</title>
   <style>
     :root {
-      color-scheme: light dark;
-      --bg: #0f1115;
-      --card: #171b22;
-      --border: #2a3140;
-      --text: #e6ebf5;
-      --muted: #98a2b3;
-      --accent: #4f8cff;
-      --danger: #ff6b6b;
-    }
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #f6f8fb;
-        --card: #ffffff;
-        --border: #e2e8f0;
-        --text: #111827;
-        --muted: #64748b;
-        --accent: #2563eb;
-        --danger: #dc2626;
-      }
+      color-scheme: dark;
+      --bg: #08090c;
+      --tb-bg: #111114;
+      --card: rgba(17, 18, 23, 0.92);
+      --border: #252529;
+      --text: #f4f4f6;
+      --muted: #a1a1aa;
+      --subtle: #787882;
+      --accent: #3b82f6;
+      --danger: #f87171;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { margin: 0; height: 100%; height: 100dvh; overflow: hidden; }
     body {
-      margin: 0;
-      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding-top: 34px;
+    }
+
+    /* 无边框桌面窗口标题栏（与审计台 .titlebar 保持同高同色） */
+    .tb {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      height: 34px;
+      z-index: 90;
       display: flex;
+      align-items: center;
+      padding-left: 10px;
+      background: var(--tb-bg);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .tb-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .tb-brand svg { width: 15px; height: 15px; flex-shrink: 0; }
+    .tb-drag { flex: 1; height: 100%; min-width: 24px; }
+    .tb-btns { display: flex; height: 100%; }
+    .tb-ctrl {
+      width: 44px;
+      height: 100%;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .tb-ctrl svg { width: 11px; height: 11px; }
+    .tb-ctrl:hover { background: #1d1d22; color: var(--text); }
+    .tb-ctrl.close:hover { background: #dc2626; color: #fff; }
+
+    /* 启动舞台 */
+    .splash-stage {
+      position: fixed;
+      top: 34px; left: 0; right: 0; bottom: 0;
+      display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
       background: var(--bg);
-      color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      opacity: 1;
+      transform: scale(1);
+      transition: opacity 380ms cubic-bezier(0.22, 1, 0.36, 1), transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    .card {
-      width: min(560px, 90vw);
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 28px 30px;
-      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.16);
+    .splash-stage.daily-mode {
+      transition: opacity 200ms ease-out, transform 200ms ease-out;
     }
-    .header {
+    .splash-stage.fading-out {
+      opacity: 0;
+      transform: scale(1.022);
+      pointer-events: none;
+    }
+
+    .sp-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .sp-overlay {
+      position: relative;
+      z-index: 3;
       display: flex;
+      flex-direction: column;
+      align-items: center;
+      pointer-events: none;
+    }
+
+    /* 初次使用 · 炫酷版中心徽标与标题 */
+    .c-center-badge {
+      width: 74px;
+      height: 74px;
+      border-radius: 20px;
+      background: rgba(15, 18, 26, 0.84);
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      box-shadow: 0 0 48px rgba(59, 130, 246, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      display: grid;
+      place-items: center;
+      opacity: 0;
+      transform: scale(0.84);
+      animation: aglBadgeLock 500ms cubic-bezier(0.22, 1, 0.36, 1) 760ms forwards;
+    }
+    .c-center-badge svg { width: 44px; height: 44px; }
+    .c-title-block {
+      margin-top: 18px;
+      text-align: center;
+      opacity: 0;
+      transform: translateY(10px);
+      animation: aglRiseIn 460ms cubic-bezier(0.22, 1, 0.36, 1) 1180ms forwards;
+    }
+    .c-title-block h1 {
+      margin: 0;
+      font-size: 30px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+    }
+    .c-title-block p {
+      margin: 6px 0 0;
+      font-size: 12px;
+      color: #93c5fd;
+      letter-spacing: 0.18em;
+      padding-left: 0.18em;
+    }
+
+    /* 日常启动 · 精简版单圈收敛光环 */
+    .daily-wrap {
+      display: flex;
+      flex-direction: column;
       align-items: center;
       gap: 14px;
     }
-    .spinner {
-      width: 24px;
-      height: 24px;
-      border: 3px solid var(--border);
-      border-top-color: var(--accent);
+    .c-daily-ring {
+      position: relative;
+      width: 60px;
+      height: 60px;
+      display: grid;
+      place-items: center;
+    }
+    .c-daily-ring svg {
+      width: 52px;
+      height: 52px;
+      animation: aglPop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .c-daily-ring::before {
+      content: "";
+      position: absolute;
+      inset: -14px;
       border-radius: 50%;
-      animation: spin 0.9s linear infinite;
-      flex: none;
+      border: 1.5px solid #60a5fa;
+      opacity: 0;
+      transform: scale(1.45);
+      animation: aglRingSnap 420ms cubic-bezier(0.16, 1, 0.3, 1) 20ms forwards;
     }
-    .spinner.hidden { display: none; }
-    @keyframes spin { to { transform: rotate(360deg); } }
-    h1 {
-      margin: 0;
-      font-size: 18px;
+    .daily-word {
+      font-size: 15px;
       font-weight: 600;
+      color: #e4e4e7;
+      opacity: 0;
+      animation: aglFade 200ms ease-out 100ms forwards;
     }
-    .status {
-      margin: 12px 0 0;
-      font-size: 13.5px;
-      color: var(--muted);
-      line-height: 1.5;
+
+    .sp-status {
+      position: absolute;
+      bottom: 28px;
+      z-index: 4;
+      font-size: 12px;
+      color: var(--subtle);
+      opacity: 0;
+      transition: opacity 200ms ease-out;
     }
-    .error-box {
-      display: none;
-      margin-top: 18px;
+    .sp-status.visible { opacity: 1; }
+
+    /* 错误诊断面板（仅当后端启动报错时浮出） */
+    .error-card {
+      position: relative;
+      z-index: 10;
+      width: min(540px, calc(100vw - 32px));
+      background: var(--card);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      border-radius: 10px;
+      padding: 22px 24px;
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+      animation: aglRiseIn 180ms ease-out both;
     }
-    .error-box.visible { display: block; }
     .error-title {
       color: var(--danger);
-      font-size: 14px;
+      font-size: 15px;
       font-weight: 600;
-      margin-bottom: 8px;
+      margin: 0 0 6px;
     }
-    pre {
-      margin: 0;
-      padding: 12px;
-      max-height: 240px;
-      overflow: auto;
-      background: rgba(0, 0, 0, 0.22);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+    .error-desc {
+      margin: 0 0 12px;
       font-size: 12px;
-      line-height: 1.45;
+      color: var(--muted);
+    }
+    .error-card pre {
+      margin: 0;
+      padding: 10px 12px;
+      max-height: 220px;
+      overflow: auto;
+      background: rgba(0, 0, 0, 0.38);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      color: #e4e4e7;
       white-space: pre-wrap;
       word-break: break-all;
     }
     .actions {
       display: flex;
-      gap: 10px;
-      margin-top: 16px;
+      gap: 8px;
+      margin-top: 14px;
+      justify-content: flex-end;
     }
-    button {
+    .btn {
+      height: 30px;
+      padding: 0 12px;
       border: 1px solid var(--border);
-      background: transparent;
+      background: #18181c;
       color: var(--text);
-      border-radius: 8px;
-      padding: 8px 14px;
-      font-size: 13px;
+      border-radius: 6px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
     }
-    button.primary {
+    .btn:hover { background: #222228; }
+    .btn.primary {
       background: var(--accent);
       border-color: var(--accent);
       color: #fff;
     }
+    .btn.primary:hover { opacity: 0.92; }
+
+    @keyframes aglBadgeLock { to { opacity: 1; transform: scale(1); } }
+    @keyframes aglRiseIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes aglPop { from { opacity: 0; transform: scale(0.92); } to { opacity: 1; transform: scale(1); } }
+    @keyframes aglFade { to { opacity: 1; } }
+    @keyframes aglRingSnap {
+      0% { opacity: 0; transform: scale(1.5); }
+      45% { opacity: 0.85; }
+      100% { opacity: 0; transform: scale(0.75); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <main class="card">
-    <div class="header">
-      <div id="spinner" class="spinner"></div>
-      <div>
-        <h1>AgentLens · 智能体分层归因体检中心</h1>
-      </div>
+  <header class="tb" data-tauri-drag-region>
+    <span class="tb-brand" data-tauri-drag-region>
+      <svg aria-hidden="true" viewBox="0 0 64 64" fill="none">
+        <rect x="2" y="2" width="60" height="60" rx="14" fill="#18181b" stroke="#2d2e36" stroke-width="2"/>
+        <path d="M8.5 36.5 L21.2 33.5" stroke="#f4f4f5" stroke-width="3.4" stroke-linecap="round"/>
+        <path d="M34.2 26.5 L53.5 22" stroke="#cbd5e1" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M36.8 33 L55.2 33" stroke="#3b82f6" stroke-width="4" stroke-linecap="round"/>
+        <path d="M39.2 39.5 L53.5 44" stroke="#71717a" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M29 14.5 L15.5 47.5 L42.5 47.5 Z" fill="rgba(59,130,246,0.14)" stroke="#f4f4f5" stroke-width="3.2" stroke-linejoin="round"/>
+      </svg>
+      <span>AgentLens</span>
+    </span>
+    <div class="tb-drag" id="tbDrag" data-tauri-drag-region></div>
+    <div class="tb-btns">
+      <button type="button" class="tb-ctrl" id="tbMin" title="最小化" aria-label="最小化"><svg aria-hidden="true" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 6h8"/></svg></button>
+      <button type="button" class="tb-ctrl close" id="tbClose" title="关闭" aria-label="关闭"><svg aria-hidden="true" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg></button>
     </div>
-    <p id="status" class="status">正在启动本地审计服务并初始化工作区…</p>
+  </header>
 
-    <section id="errorBox" class="error-box">
-      <div id="errorTitle" class="error-title">服务启动失败</div>
+  <main class="splash-stage" id="stage">
+    <div id="visualHost"></div>
+    <div class="sp-status" id="statusText"></div>
+
+    <section class="error-card" id="errorBox" hidden>
+      <h2 class="error-title" id="errorTitle">服务启动失败</h2>
+      <p class="error-desc">本地审计服务未能正常就绪，请检查下方诊断日志。</p>
       <pre id="errorLog"></pre>
       <div class="actions">
-        <button id="retryBtn" class="primary">重试启动</button>
-        <button id="logsBtn">打开日志目录</button>
+        <button type="button" class="btn" id="logsBtn">打开日志目录</button>
+        <button type="button" class="btn primary" id="retryBtn">重试启动</button>
       </div>
     </section>
   </main>
 
   <script>
-    const statusEl = document.getElementById("status");
-    const spinnerEl = document.getElementById("spinner");
-    const errorBox = document.getElementById("errorBox");
-    const errorTitle = document.getElementById("errorTitle");
-    const errorLog = document.getElementById("errorLog");
+    (function() {
+      "use strict";
 
-    function showStatus(msg) {
-      spinnerEl.classList.remove("hidden");
-      errorBox.classList.remove("visible");
-      statusEl.textContent = msg;
-    }
+      const RAIL_COLORS = ["#94a3b8", "#bae6fd", "#7dd3fc", "#60a5fa", "#3b82f6", "#818cf8", "#f59e0b"];
+      const PRISM_SVG = `<svg aria-hidden="true" viewBox="0 0 64 64" fill="none">
+        <rect x="2" y="2" width="60" height="60" rx="14" fill="#141519" stroke="#2d2e36" stroke-width="1.6"/>
+        <path d="M 8.5 36.5 L 21.2 33.5" stroke="#f4f4f5" stroke-width="3.2" stroke-linecap="round"/>
+        <path d="M 34.2 26.5 L 53.5 22.0" stroke="#cbd5e1" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M 36.8 33.0 L 55.2 33.0" stroke="#3b82f6" stroke-width="3.8" stroke-linecap="round"/>
+        <path d="M 39.2 39.5 L 53.5 44.0" stroke="#71717a" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M 29 14.5 L 15.5 47.5 L 42.5 47.5 Z" fill="rgba(59,130,246,0.12)" stroke="#f4f4f5" stroke-width="3.1" stroke-linejoin="round"/>
+        <path d="M 21.6 33.4 L 36.6 33.0" stroke="#60a5fa" stroke-width="2.2" stroke-linecap="round"/>
+      </svg>`;
 
-    function showError(message, logs) {
-      spinnerEl.classList.add("hidden");
-      statusEl.textContent = "本地审计服务未能正常启动，请查看下方诊断日志。";
-      errorTitle.textContent = message || "服务启动失败";
-      errorLog.textContent = logs || "（无日志输出）";
-      errorBox.classList.add("visible");
-    }
+      const stage = document.getElementById("stage");
+      const visualHost = document.getElementById("visualHost");
+      const statusText = document.getElementById("statusText");
+      const errorBox = document.getElementById("errorBox");
+      const errorTitle = document.getElementById("errorTitle");
+      const errorLog = document.getElementById("errorLog");
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-    const tauri = window.__TAURI__;
-    if (tauri && tauri.event && tauri.core) {
-      tauri.event.listen("backend-status", (event) => {
-        if (typeof event.payload === "string") showStatus(event.payload);
-      });
-      tauri.event.listen("backend-error", (event) => {
-        const payload = event.payload || {};
-        showError(payload.message, payload.logs);
-      });
-      document.getElementById("retryBtn").addEventListener("click", () => {
-        showStatus("正在重新启动本地审计服务…");
-        tauri.core.invoke("retry_backend");
-      });
-      document.getElementById("logsBtn").addEventListener("click", () => {
-        tauri.core.invoke("open_logs_dir");
-      });
-      tauri.core.invoke("get_startup_state").then((state) => {
-        if (!state) return;
-        if (state.error) {
-          showError(state.error, state.logs);
-        } else if (state.status) {
-          showStatus(state.status);
+      let mountedMode = null;
+      let animStart = performance.now();
+      let rafId = 0;
+      let backendReady = false;
+      let hasError = false;
+      let exiting = false;
+      let handoffTimer = 0;
+      let slowHintTimer = 0;
+
+      function stopCanvas() {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+
+      function mountVisual(mode) {
+        if (mountedMode === mode && !hasError) return;
+        stopCanvas();
+        clearTimeout(handoffTimer);
+        clearTimeout(slowHintTimer);
+        mountedMode = mode;
+        hasError = false;
+        exiting = false;
+        animStart = performance.now();
+        errorBox.hidden = true;
+        visualHost.hidden = false;
+        stage.classList.remove("fading-out");
+        stage.classList.toggle("daily-mode", mode === "daily");
+
+        if (mode === "daily" || reduceMotion) {
+          visualHost.innerHTML = `
+            <div class="daily-wrap">
+              <div class="c-daily-ring">${PRISM_SVG}</div>
+              <div class="daily-word">AgentLens</div>
+            </div>`;
+        } else {
+          visualHost.innerHTML = `
+            <canvas class="sp-canvas" id="spCanvas"></canvas>
+            <div class="sp-overlay">
+              <div class="c-center-badge">${PRISM_SVG}</div>
+              <div class="c-title-block">
+                <h1>AgentLens</h1>
+                <p>深亦可测 · 智能体分层归因</p>
+              </div>
+            </div>`;
+          startParticleField(document.getElementById("spCanvas"));
         }
-      }).catch(() => {});
-    }
+
+        // 若后端启动耗时超过常规动画长度，柔和浮现底部状态字，避免用户误以为卡死
+        slowHintTimer = setTimeout(() => {
+          if (!backendReady && !hasError) statusText.classList.add("visible");
+        }, mode === "first" ? 1600 : 750);
+      }
+
+      function startParticleField(cvs) {
+        if (!cvs) return;
+        const ctx = cvs.getContext("2d");
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const resize = () => {
+          const r = stage.getBoundingClientRect();
+          cvs.width = Math.max(1, Math.floor(r.width * dpr));
+          cvs.height = Math.max(1, Math.floor(r.height * dpr));
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        };
+        resize();
+        window.addEventListener("resize", resize);
+
+        const particles = Array.from({ length: 120 }, (_, i) => ({
+          x: -Math.random() * 420 - 20,
+          yOff: (Math.random() - 0.5) * 340,
+          freq: 0.006 + Math.random() * 0.008,
+          phase: Math.random() * Math.PI * 2,
+          speed: 6.5 + Math.random() * 5.5,
+          rail: i % 7,
+          size: 1.2 + (i % 3) * 0.55,
+          color: RAIL_COLORS[i % 7],
+        }));
+
+        const t0 = performance.now();
+        ctx.fillStyle = "#08090c";
+        ctx.fillRect(0, 0, cvs.width / dpr, cvs.height / dpr);
+
+        function tick(now) {
+          if (!cvs.isConnected || hasError) return;
+          const elapsed = (now - t0) / 1000;
+          const w = cvs.width / dpr;
+          const h = cvs.height / dpr;
+          const cx = w * 0.5;
+          const cy = h * 0.45;
+
+          ctx.fillStyle = "rgba(8, 9, 12, 0.34)";
+          ctx.fillRect(0, 0, w, h);
+
+          if (elapsed > 0.55) {
+            const railAlpha = Math.min(0.16, (elapsed - 0.55) * 0.25);
+            ctx.strokeStyle = `rgba(148, 163, 184, ${railAlpha})`;
+            ctx.lineWidth = 1;
+            for (let r = 0; r < 7; r++) {
+              const ry = cy + (r - 3) * 24;
+              ctx.beginPath();
+              ctx.moveTo(cx + 36, ry);
+              ctx.lineTo(w * 0.88, ry);
+              ctx.stroke();
+            }
+          }
+
+          if (elapsed > 0.72 && elapsed < 1.65) {
+            const p = (elapsed - 0.72) / 0.93;
+            ctx.strokeStyle = `rgba(96, 165, 250, ${(1 - p) * 0.45})`;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(cx, cy, 24 + p * 210, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          for (const pt of particles) {
+            pt.x += pt.speed;
+            if (pt.x > w + 60) pt.x = -40 - Math.random() * 160;
+            let py;
+            if (pt.x < cx) {
+              const funnel = Math.min(1, Math.max(0, cx - pt.x) / (w * 0.45));
+              py = cy + pt.yOff * funnel * Math.cos(pt.x * pt.freq + pt.phase);
+              ctx.fillStyle = "rgba(226, 232, 240, 0.82)";
+            } else {
+              const targetY = cy + (pt.rail - 3) * 24;
+              const lock = Math.min(1, (pt.x - cx) / 70);
+              py = cy * (1 - lock) + targetY * lock;
+              ctx.fillStyle = pt.color;
+            }
+            ctx.beginPath();
+            ctx.arc(pt.x, py, pt.size, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          rafId = requestAnimationFrame(tick);
+        }
+        rafId = requestAnimationFrame(tick);
+      }
+
+      function scheduleEnterIfReady() {
+        if (!backendReady || hasError || exiting) return;
+        const minMs = reduceMotion ? 160 : (mountedMode === "first" ? 2500 : 680);
+        const remaining = Math.max(0, minMs - (performance.now() - animStart));
+        clearTimeout(handoffTimer);
+        handoffTimer = setTimeout(() => {
+          if (hasError || exiting) return;
+          exiting = true;
+          stage.classList.add("fading-out");
+          const fadeDur = reduceMotion ? 20 : (mountedMode === "first" ? 360 : 190);
+          setTimeout(() => {
+            stopCanvas();
+            window.__TAURI__?.core?.invoke?.("enter_audit_console");
+          }, fadeDur);
+        }, remaining);
+      }
+
+      function showError(message, logs) {
+        hasError = true;
+        backendReady = false;
+        stopCanvas();
+        clearTimeout(handoffTimer);
+        clearTimeout(slowHintTimer);
+        visualHost.hidden = true;
+        statusText.classList.remove("visible");
+        errorTitle.textContent = message || "服务启动失败";
+        errorLog.textContent = logs || "（无日志输出）";
+        errorBox.hidden = false;
+      }
+
+      const qs = new URLSearchParams(window.location.search);
+      const previewMode = qs.get("splash");
+      const tauri = window.__TAURI__;
+      document.getElementById("tbMin")?.addEventListener("click", () => tauri?.window?.getCurrentWindow?.().minimize());
+      document.getElementById("tbClose")?.addEventListener("click", () => tauri?.window?.getCurrentWindow?.().close());
+      document.getElementById("tbDrag")?.addEventListener("dblclick", () => tauri?.window?.getCurrentWindow?.().toggleMaximize());
+
+      if (tauri && tauri.event && tauri.core) {
+        tauri.event.listen("backend-status", (event) => {
+          if (typeof event.payload === "string") statusText.textContent = event.payload;
+        });
+        tauri.event.listen("backend-ready", (event) => {
+          const p = event.payload || {};
+          if (!mountedMode) mountVisual(p.first_run ? "first" : "daily");
+          backendReady = true;
+          scheduleEnterIfReady();
+        });
+        tauri.event.listen("backend-error", (event) => {
+          const p = event.payload || {};
+          showError(p.message, p.logs);
+        });
+        document.getElementById("retryBtn").addEventListener("click", () => {
+          statusText.textContent = "正在重新启动本地审计服务…";
+          mountedMode = null;
+          mountVisual("daily");
+          statusText.classList.add("visible");
+          tauri.core.invoke("retry_backend");
+        });
+        document.getElementById("logsBtn").addEventListener("click", () => {
+          tauri.core.invoke("open_logs_dir");
+        });
+        tauri.core.invoke("get_startup_state").then((state) => {
+          if (!state) {
+            mountVisual("daily");
+            return;
+          }
+          if (state.status) statusText.textContent = state.status;
+          mountVisual(state.first_run ? "first" : "daily");
+          if (state.error) {
+            showError(state.error, state.logs);
+          } else if (state.url) {
+            backendReady = true;
+            scheduleEnterIfReady();
+          }
+        }).catch(() => {
+          mountVisual("daily");
+        });
+      } else {
+        mountVisual(previewMode === "first" ? "first" : "daily");
+      }
+    })();
   </script>
 </body>
 </html>
