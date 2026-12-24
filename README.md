@@ -1,6 +1,22 @@
-# AgentLens · 智能体分层归因体检平台
+<p align="center">
+  <img src="docs/images/brand/banner-social.svg" alt="AgentLens — 智能体分层归因体检平台 · 深亦可测" width="100%" />
+</p>
 
-> 深亦可测
+<h1 align="center">AgentLens · 智能体分层归因体检平台</h1>
+
+<p align="center">
+  <strong>深亦可测</strong> · 跨平台桌面端 · Web 审计台 · Python CLI · 标准 MCP Server
+</p>
+
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#为什么是测链路而不是测答案">七层归因</a> ·
+  <a href="docs/DESIGN_SYSTEM.md">设计系统</a> ·
+  <a href="#被测对象与接入示例">接入示例</a> ·
+  <a href="#里程碑">里程碑</a>
+</p>
+
+---
 
 **AgentLens 是一个给 AI 智能体做「分层归因体检」的测试平台。**
 传统测试只能给 pass/fail；智能体的失败可能来自环境超时、意图规划、工具选型、参数填充、
@@ -174,7 +190,7 @@ AgentLens/
 ├── desktop/               # Tauri v2 跨平台桌面端工程（Rust 壳 + 启动页 + 菜单栏）
 ├── scripts/               # prepare_desktop_runtime.py 桌面运行时打包 / pack_submission.py 提交包组装
 ├── .github/workflows/     # desktop-release.yml macOS + Windows 双平台自动构建流水线
-└── docs/                  # 作品介绍文档、缺陷清单、设计规格、实验记录、trace.schema.json
+└── docs/                  # 设计系统（DESIGN_SYSTEM.md）、品牌资产（images/brand/）、作品文档、缺陷清单、trace.schema.json
 ```
 
 ---
@@ -208,6 +224,19 @@ AgentLens/
 | **DeepSeek Harness（`dsh`）** | 接入示例 2：不改源码，headless 运行后解析会话日志转 span | 10 条（覆盖七维度） | 10 PASS / 0 FAIL |
 | **CampusCopilot** | 内置确定性桩对象（刻意保留 L1 / L2 / L6 三类缺陷） | 5 条种子 | 3 PASS / 2 FAIL（自检基线） |
 | **外部 HTTP / OTel 智能体** | 通过 `agents add` 注册 HTTP 端点或 `import-otel` 导入标准 OTLP JSON | 自定义 | 支持在线实测、离线回放与能力分级归因 |
+
+---
+
+## 设计系统与品牌资产
+
+AgentLens 的视觉体系以 **「棱镜分光（Prism Lens）」** 图标为基点——单束白光（单一 `pass/fail`）经 `A` 形棱镜折射为多层光束（L0–L6 归因），以 **暗场诊断台（`#0b0b0d`）** 为底、**透镜蓝（`#3b82f6`）** 为唯一主角光，完整设计规范见 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)。
+
+| 资产 | 路径 | 适用场景 |
+|---|---|---|
+| 主图标（暗场 / 浅色 / 1024px） | `docs/images/agentlens-icon.svg` · `-light.svg` · `.png` | 审计台侧栏、桌面端、文档、PPT |
+| 极小 Favicon（16px 优化） | `docs/images/brand/favicon-16.svg` | 浏览器标签页与书签栏 |
+| 无底透明标 / 单色印刷标 | `docs/images/brand/mark-*.svg` · `mono-*.svg` | 视频叠加、论文/申报书黑白印刷、水印 |
+| 圆形头像 / 横版字标 / 宽幅封面 | `docs/images/brand/avatar-round.svg` · `wordmark-*.svg` · `banner-social.svg` | GitHub / B站 / 飞书头像、Social Preview |
 
 ---
 
