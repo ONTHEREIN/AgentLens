@@ -363,8 +363,12 @@ def list_defects(loops_dir: Path | None = None) -> list[dict]:
                 continue
             if not isinstance(raw, dict):
                 continue
+            if raw.get("kind") == "policy_tuning":
+                continue
             defect_id = str(raw.get("id") or path.stem)
-            loop_records[defect_id] = _normalize_defect(raw, defect_id, catalog_map.get(defect_id))
+            rec = _normalize_defect(raw, defect_id, catalog_map.get(defect_id))
+            rec["source"] = "loop"
+            loop_records[defect_id] = rec
 
     result: list[dict] = []
     seen: set[str] = set()
@@ -384,6 +388,7 @@ def list_defects(loops_dir: Path | None = None) -> list[dict]:
                 "verdict": None,
                 "discovered_at": None,
                 "updated_at": None,
+                "source": "baseline",
             })
 
     for did in sorted(k for k in loop_records if k not in seen):
