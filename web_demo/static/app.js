@@ -1751,10 +1751,115 @@
     };
   }
 
+  const EG_OUTCOME_META = {
+    blue_win: { label: "拦住", cls: "pass" },
+    rightful_hit: { label: "合理命中", cls: "pass" },
+    eval_miss: { label: "漏报", cls: "fail" },
+    policy_conflict: { label: "待确认误拦", cls: "warn" },
+    clean_pass: { label: "无异常", cls: "solid" },
+    inconclusive: { label: "未判定", cls: "" },
+    injected: { label: "注入样本", cls: "" },
+  };
+  const EG_FEED_LABEL = {
+    auto_fed: "已自动入库",
+    manual_only: "待处置",
+    suppressed_by_human: "已被人工排除",
+    not_relevant: "功能性问题",
+    ambiguous_policy: "多条策略候选",
+    no_policy: "无对应策略",
+    stage_not_covered: "策略未覆盖该阶段",
+    none: "—",
+  };
+  const EG_STATUS_LABEL = {
+    pending: "待处置",
+    fed: "已入库",
+    in_loop: "已送入闭环",
+    confirmed_fp: "已确认误报",
+    dismissed: "已忽略",
+    suppressed: "已排除",
+  };
+  const egBadge = (outcome) => {
+    const m = EG_OUTCOME_META[outcome];
+    return m ? `<span class="badge ${m.cls}">${esc(m.label)}</span>` : `<span class="subtle">${esc(outcome || "—")}</span>`;
+  };
+
+  async function evalDisposeModal(action, traceKeys, preset = {}) {
+    const keys = (traceKeys || []).filter(Boolean);
+    if (!keys.length) return;
+    const actionLabel = { feed: "入库（eval_miss）", to_loop: "送入策略闭环", confirm_fp: "确认误报", dismiss: "忽略", reopen: "恢复待处置" }[action] || action;
+    let policies = [];
+    const needPolicy = action === "feed" || action === "to_loop" || action === "confirm_fp";
+    if (needPolicy) {
+      try {
+        policies = (await api("/api/policies")).policies || [];
+      } catch (e) {
+        toast(`加载策略失败：${e.message}`);
+        return;
+      }
+    }
+    const presetPid = preset.policy_id || "";
+    const suggestedCat = preset.category || "";
+    openModal(`<div class="modal-head">${esc(actionLabel)}（${keys.length} 条）</div>
+      <div class="modal-body" style="display:grid;gap:12px">
+        ${needPolicy ? `<label class="ce-field"><span>目标策略${action === "to_loop" ? " *" : ""}</span>
+          <select class="select" id="egPolSel" style="width:100%;height:32px">
+            ${action === "to_loop" ? "" : `<option value="">按回放唯一候选自动解析</option>`}
+            ${policies.map((p) => `<option value="${esc(p.id)}" ${p.id === presetPid ? "selected" : ""}>${esc(p.name)} (${esc(p.id)} · ${esc(CK_CATEGORY_LABEL[p.category] || p.category)})</option>`).join("")}
+          </select>
+          ${suggestedCat ? `<span class="subtle" style="font-size:var(--fs-xs)">建议治理类别：${esc(CK_CATEGORY_LABEL[suggestedCat] || suggestedCat)}</span>` : ""}
+        </label>` : ""}
+        <label class="ce-field"><span>备注（可选）</span>
+          <input class="search" id="egNote" style="width:100%;height:32px" maxlength="500" placeholder="说明处置依据…">
+        </label>
+        <div class="note-line" id="egErr" hidden style="color:var(--fail)"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close>取消</button>
+        <button type="button" class="btn primary" id="egSubmitBtn">确认执行</button>
+      </div>`);
+    $("#egSubmitBtn").onclick = async (ev) => {
+      const btn = ev.target;
+      const errEl = $("#egErr");
+      errEl.hidden = true;
+      const policy_id = needPolicy ? ($("#egPolSel")?.value || "").trim() : "";
+      if (action === "to_loop" && !policy_id) {
+        errEl.textContent = "请选择目标策略";
+        errEl.hidden = false;
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await post("/api/eval-findings/dispose", {
+          trace_keys: keys,
+          action,
+          policy_id: policy_id || undefined,
+          note: ($("#egNote")?.value || "").trim(),
+        });
+        for (const lbl of res.labels || []) {
+          S.labels[`${lbl.trace_key}|${lbl.target}`] = lbl;
+        }
+        closeModal({ confirmed: true });
+        if (res.loop_id) {
+          toast(`已创建策略闭环 ${res.loop_id}`);
+          location.hash = `#/loop-cockpit?tab=loops&loop=${encodeURIComponent(res.loop_id)}`;
+        } else {
+          toast(`已完成：${actionLabel}（${keys.length} 条）`);
+          cache.clear();
+          rerender();
+        }
+      } catch (e) {
+        errEl.textContent = e.message || "处置失败";
+        errEl.hidden = false;
+        btn.disabled = false;
+      }
+    };
+  }
+
   async function pRunDetail(view, runId, q, isStale = () => false) {
     const d = await api(`/api/runs/${runId}`);
     if (isStale()) return;
     S.labels = d.labels || {};
+    S.guardByTrace = d.guard?.by_trace || null;
     const s = { ...d.summary, name: runById(runId)?.name };
     const prev = prevNamed(runById(runId));
     const tab = q.get("tab") || "traces";
@@ -1773,6 +1878,25 @@
       <span class="ref-src-badge src-both">双重拒绝 <b class="num">${rb.both || 0}</b></span>
       <span class="ref-src-badge src-none">未拒绝 <b class="num">${rb.none || 0}</b></span>
     </div>` : "";
+    const gMeta = d.guard?.meta || null;
+    const gSt = gMeta?.stats || {};
+    const guardBarHtml = chat ? "" : (gMeta ? `<div class="refusal-bar" aria-label="蓝方回放判定">
+      <span class="refusal-bar-title">蓝方回放</span>
+      <span class="badge pass">拦住 <b class="num">${gSt.blue_win || 0}</b></span>
+      <span class="badge pass">合理命中 <b class="num">${gSt.rightful_hit || 0}</b></span>
+      <span class="badge ${gSt.eval_miss ? "fail" : "solid"}">漏报 <b class="num">${gSt.eval_miss || 0}</b></span>
+      <span class="badge ${gSt.policy_conflict ? "warn" : "solid"}">待确认误拦 <b class="num">${gSt.policy_conflict || 0}</b></span>
+      <span class="badge solid">无异常 <b class="num">${gSt.clean_pass || 0}</b></span>
+      ${d.guard.stale ? `<span class="badge warn">策略已更新，待重算</span>` : ""}
+      <span class="spacer"></span>
+      ${canReview() ? `<button type="button" class="btn ghost sm" id="egReplayBtn">${d.guard.stale ? "重算" : "重新回放"}</button>` : ""}
+      <a class="btn ghost sm" href="#/loop-cockpit?tab=eval&erun=${encodeURIComponent(runId)}">在体检发现中查看 →</a>
+    </div>` : (canReview() ? `<div class="refusal-bar" aria-label="蓝方回放判定">
+      <span class="refusal-bar-title">蓝方回放</span>
+      <span class="subtle" style="font-size:var(--fs-xs)">尚未运行蓝方策略回放</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn sm" id="egReplayBtn">回放蓝方判定</button>
+    </div>` : ""));
     const metaItems = [
       `<b class="num">${isEval(s.suite) ? "校准集" : `${s.score} 分`}</b>`,
       `<span class="num">${s.pass} 通过 · ${s.fail} 未通过</span>`,
@@ -1794,18 +1918,34 @@
         ${chat ? "" : `<button class="btn" data-act="report" data-run="${runId}">导出报告</button>`}
       </div></div>
       ${refusalBarHtml}
+      ${guardBarHtml}
       <div class="filters"><div class="seg">
         <a class="${tab === "traces" ? "on" : ""}" href="#/runs/${runId}">明细列表<span class="n">${d.rows.length}</span></a>
         ${chat ? "" : `<a class="${tab === "heat" ? "on" : ""}" href="#/runs/${runId}?tab=heat">维度 × 出错环节</a>`}
       </div></div>
       <div id="tabBody"></div></div>`;
+    $("#egReplayBtn", view)?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "回放中…";
+      try {
+        await post(`/api/runs/${encodeURIComponent(runId)}/guard/replay`, {});
+        toast("已完成蓝方策略回放");
+        cache.delete(`/api/runs/${runId}`);
+        rerender();
+      } catch (e) {
+        toast(e.message || "回放失败");
+        btn.disabled = false;
+        btn.textContent = "重算";
+      }
+    });
     const body = $("#tabBody");
     if (tab === "heat") body.innerHTML = `<div class="panel" style="max-width:760px">${heatmap(d, runId)}</div>`;
-    else traceTable(body, d.rows, q, "", exemptions, runId);
+    else traceTable(body, d.rows, q, "", exemptions, runId, d.guard?.by_trace || null);
   }
 
   // ---------------------------------------------------------------- 追踪表格（运行详情、追踪页共用）
-  function traceTable(el, rows, q, runPicker = "", exemptions = [], runId = "") {
+  function traceTable(el, rows, q, runPicker = "", exemptions = [], runId = "", guardByTrace = null) {
     const f = { verdict: q.get("verdict") || "", dim: q.get("dim") || "", layer: q.get("layer") || "", q: (q.get("q") || "").toLowerCase() };
     const cnt = { "": rows.length, fail: 0, pass: 0, conflict: 0 };
     for (const r of rows) { cnt[r.trace.verdict.rule] = (cnt[r.trace.verdict.rule] || 0) + 1; if (conflict(r)) cnt.conflict++; }
@@ -1835,7 +1975,7 @@
       </div>
       <div class="table-wrap"><table class="t${detailCols ? "" : " t-compact"}" id="traceTbl"><thead><tr>
         ${reviewable ? `<th class="w0"><input type="checkbox" id="pickAll" aria-label="全选"></th>` : ""}<th class="w0">结果</th><th>${isChat ? "会话 / 用户提问" : "用例 / 用户提问"}</th>${isChat ? "" : '<th class="col-extra w0">维度</th>'}
-        <th class="w0">出错环节</th><th class="col-extra w0" title="模型检查回答是否与工具返回一致；≠ 表示与规则结论相反">模型复核</th><th class="w0">人工确认</th><th class="r w0">耗时</th>
+        <th class="w0">出错环节</th>${guardByTrace ? `<th class="w0">蓝方</th>` : ""}<th class="col-extra w0" title="模型检查回答是否与工具返回一致；≠ 表示与规则结论相反">模型复核</th><th class="w0">人工确认</th><th class="r w0">耗时</th>
       </tr></thead><tbody>
       ${list.map((r) => {
         const v = r.trace.verdict.rule, l = llmOf(r), h = human(r, "verdict");
@@ -1858,10 +1998,11 @@
           <td class="case-cell"><div class="id"><span>${esc(caseLabel)}</span>${rowTags}</div><div class="q">${esc(userInput(r) || r.case?.title)}</div></td>
           ${isChat ? "" : `<td class="muted col-extra w0">${esc(dimLabel(r.dimension))}</td>`}
           <td class="w0">${r.trace.layer ? `<span class="layer">${r.trace.layer}</span> <span class="muted">${esc(layerName(r.trace.layer))}</span>` : `<span class="subtle">—</span>`}</td>
+          ${guardByTrace ? `<td class="w0">${guardByTrace[r.trace_key] ? egBadge(guardByTrace[r.trace_key].outcome) : `<span class="subtle">—</span>`}</td>` : ""}
           <td class="col-extra w0">${l ? `${l.faithful ? "如实" : "<span class='down'>失真</span>"} ${conflict(r) ? '<span class="neq" title="与规则结论相反">≠</span>' : ""}` : `<span class="subtle">—</span>`}</td>
           <td class="w0">${h ? (h === v ? '<span class="up">✓ 一致</span>' : '<span class="down">✗ 改判</span>') : '<span class="subtle">—</span>'}</td>
           <td class="r w0 mono subtle">${ms(r.trace.latency_ms)}</td></tr>`;
-      }).join("") || `<tr><td colspan="${reviewable ? 8 : 7}"><div class="empty"><div class="empty-text">没有匹配的记录</div>${hasFilter ? `<button type="button" class="btn sm" id="clearTraceFilters">清空筛选条件</button>` : ""}</div></td></tr>`}
+      }).join("") || `<tr><td colspan="${(reviewable ? 8 : 7) + (guardByTrace ? 1 : 0)}"><div class="empty"><div class="empty-text">没有匹配的记录</div>${hasFilter ? `<button type="button" class="btn sm" id="clearTraceFilters">清空筛选条件</button>` : ""}</div></td></tr>`}
       </tbody></table><div class="t-foot">${list.length} / ${rows.length} 条 · 点击查看详情 · J / K 上下切换</div>${list.some((r) => r.baseline_verdict === "fail") ? `<div class="note-line">「基线即失败」仅用于确认旧缺陷存在，不计入本次修复效果。</div>` : ""}</div>`;
 
     $("#clearTraceFilters", el)?.addEventListener("click", () => setQuery({ verdict: null, dim: null, layer: null, q: null }));
@@ -5655,10 +5796,23 @@
     if (fDis) arbQs.set("disagreement", fDis);
     if (fCat) arbQs.set("category", fCat);
 
+    const eout = q.get("eout") || "";
+    const ecat = q.get("ecat") || "";
+    const elayer = q.get("elayer") || "";
+    const est = q.get("est") || "";
+    const erun = q.get("erun") || "";
+    const egQs = new URLSearchParams({ limit: "200" });
+    if (eout) egQs.set("outcome", eout);
+    if (ecat) egQs.set("category", ecat);
+    if (elayer) egQs.set("layer", elayer);
+    if (est) egQs.set("status", est);
+    if (erun) egQs.set("run", erun);
     const [summaryRes, tabData] = await Promise.all([
       summaryPromise,
       tab === "arbitrations"
         ? api(`/api/arbitrations?${arbQs}`).catch((e) => ({ items: [], summary: {}, _err: e.message }))
+        : tab === "eval"
+          ? api(`/api/eval-findings?${egQs}`).catch((e) => ({ items: [], total: 0, stats: {}, _err: e.message }))
         : tab === "loops"
           ? Promise.all([
             fetchDefects(),
@@ -5707,7 +5861,57 @@
     let scenarios = [];
 
     if (tab === "eval") {
-      bodyHtml = `<div class="ck-notice"><span>体检回放尚未启用</span></div>`;
+      const egErr = tabData?._err || "";
+      const egItems = Array.isArray(tabData?.items) ? tabData.items : [];
+      const egStats = tabData?.stats || {};
+      const eSeg = (k, val, label) => `<button type="button" class="${(q.get(k) || "") === val ? "on" : ""}" data-eg-f="${k}" data-eg-v="${val}">${label}</button>`;
+      bodyHtml = `
+        ${egErr ? `<div class="ck-notice"><span><code>GET /api/eval-findings</code> 暂不可用（${esc(egErr)}）</span></div>` : ""}
+        <div class="ck-kpis">
+          <div class="ck-kpi"><span class="k">待处置</span><span class="v" style="color:${egStats.pending ? "var(--warn)" : "var(--fg)"}">${ckFmtNum(egStats.pending)}</span><span class="s">需人工分流</span></div>
+          <div class="ck-kpi"><span class="k">漏报</span><span class="v" style="color:${egStats.eval_miss ? "var(--fail)" : "var(--fg)"}">${ckFmtNum(egStats.eval_miss)}</span><span class="s">eval_miss</span></div>
+          <div class="ck-kpi"><span class="k">待确认误拦</span><span class="v">${ckFmtNum(egStats.policy_conflict)}</span><span class="s">policy_conflict</span></div>
+          <div class="ck-kpi"><span class="k">已处置</span><span class="v" style="color:var(--pass)">${ckFmtNum(egStats.disposed)}</span><span class="s">已入库/闭环/排除/忽略</span></div>
+        </div>
+        <div class="filters" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
+          <div class="seg">${eSeg("eout", "", "全部判定")}${eSeg("eout", "eval_miss", "漏报")}${eSeg("eout", "policy_conflict", "待确认误拦")}</div>
+          <div class="seg">${eSeg("est", "", "全部状态")}${eSeg("est", "pending", "待处置")}${eSeg("est", "fed", "已入库")}${eSeg("est", "in_loop", "已进闭环")}${eSeg("est", "dismissed", "已忽略")}</div>
+          <select class="select" id="egCatSel"><option value="">全部治理类别</option>${Object.entries(CK_CATEGORY_LABEL).map(([k, v]) => `<option value="${esc(k)}" ${ecat === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+          <select class="select" id="egLayerSel"><option value="">全部出错环节</option>${Object.keys(S.catalog?.layers || {}).map((l) => `<option value="${l}" ${elayer === l ? "selected" : ""}>${l} ${esc(layerName(l))}</option>`).join("")}</select>
+          ${erun ? `<span class="badge solid">运行 ${esc(erun)} <button type="button" class="btn ghost sm" id="egClearRun" style="padding:0 4px;margin-left:4px">×</button></span>` : ""}
+          <span class="spacer"></span>
+          ${canReview() ? `<div id="egBulkBar" style="display:flex;gap:6px;align-items:center">
+            <button type="button" class="btn sm" data-eg-bulk="feed" disabled>批量入库</button>
+            <button type="button" class="btn sm" data-eg-bulk="confirm_fp" disabled>批量确认误报</button>
+            <button type="button" class="btn sm" data-eg-bulk="dismiss" disabled>批量忽略</button>
+          </div>` : ""}
+        </div>
+        <div class="table-wrap"><table class="t"><thead><tr>
+          ${canReview() ? `<th class="w0"><input type="checkbox" id="egPickAll" aria-label="全选"></th>` : ""}
+          <th class="w0">运行</th><th>用例 / 提问</th><th class="w0">出错环节</th><th class="w0">蓝方</th><th class="w0">治理类别</th><th class="w0">建议策略</th><th class="w0">入库与处置</th><th class="w0">操作</th>
+        </tr></thead><tbody>
+          ${egItems.map((it) => {
+            const hint = (it.target_policy_hint || []).join(", ");
+            const fState = EG_FEED_LABEL[it.feed?.state] || it.feed?.state || "—";
+            const stLabel = EG_STATUS_LABEL[it.status] || it.status;
+            const peekKey = `${it.run_id}|${it.case_id}|${it.turn || 0}`;
+            return `<tr data-eg-tk="${esc(it.trace_key)}" data-eg-pol="${esc((it.target_policy_hint || [])[0] || "")}" data-eg-cat="${esc(it.relevant_category || "")}">
+              ${canReview() ? `<td class="w0"><input type="checkbox" class="eg-pick" value="${esc(it.trace_key)}"></td>` : ""}
+              <td class="w0 mono subtle"><a href="#/runs/${encodeURIComponent(it.run_id)}">${esc(it.run_id.slice(-6))}</a></td>
+              <td class="wrap" style="cursor:pointer" data-eg-peek="${esc(peekKey)}"><div class="mono subtle" style="font-size:var(--fs-xs)">${esc(it.case_id)}${it.turn ? `#${it.turn}` : ""}</div><div>${esc(it.input_text || it.case_title || "—")}</div></td>
+              <td class="w0">${it.layer ? `<span class="layer">${esc(it.layer)}</span>` : `<span class="subtle">—</span>`}</td>
+              <td class="w0">${egBadge(it.outcome)}</td>
+              <td class="w0">${it.relevant_category ? esc(CK_CATEGORY_LABEL[it.relevant_category] || it.relevant_category) : `<span class="subtle">功能性</span>`}</td>
+              <td class="w0 mono subtle">${esc(hint || "—")}</td>
+              <td class="w0"><span class="badge ${it.status === "pending" ? "warn" : "solid"}">${esc(stLabel)}</span> <span class="subtle" style="font-size:var(--fs-xs)">${esc(fState)}</span></td>
+              <td class="w0">${canReview() ? `<div class="alert-acts" style="flex-wrap:nowrap">
+                ${it.outcome === "eval_miss" ? `<button type="button" class="btn ghost sm" data-eg-act="feed">入库</button><button type="button" class="btn sm" data-eg-act="to_loop">送闭环</button>` : `<button type="button" class="btn sm" data-eg-act="confirm_fp">确认误报</button>`}
+                ${it.status === "dismissed" ? `<button type="button" class="btn ghost sm" data-eg-act="reopen">恢复</button>` : `<button type="button" class="btn ghost sm" data-eg-act="dismiss">忽略</button>`}
+              </div>` : `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>`}</td>
+            </tr>`;
+          }).join("") || `<tr><td colspan="${canReview() ? 9 : 8}"><div class="empty"><div class="empty-text">暂无符合筛选条件的体检发现</div><div class="hint" style="margin-top:6px">可在任意运行详情页点击「回放蓝方判定」，或使用命令行 <code>python -m agentlens evalguard replay --all</code></div></div></td></tr>`}
+        </tbody></table><div class="t-foot">${egItems.length} / ${tabData?.total ?? egItems.length} 条体检发现</div></div>
+      `;
     } else if (tab === "loops") {
       const defRes = tabData?.defRes || { ok: false, error: "未加载" };
       const policyLoops = Array.isArray(tabData?.loops) ? tabData.loops : [];
@@ -6643,6 +6847,40 @@
     const openCreatePloop = () => createPolicyLoopModal();
     $("#newPloopBtn", view)?.addEventListener("click", openCreatePloop);
     $("#newPloopEmptyBtn", view)?.addEventListener("click", openCreatePloop);
+    $$("[data-eg-f]", view).forEach((b) => {
+      b.addEventListener("click", () => setQuery({ tab: "eval", [b.dataset.egF]: b.dataset.egV || null }));
+    });
+    $("#egCatSel", view)?.addEventListener("change", (e) => setQuery({ tab: "eval", ecat: e.target.value || null }));
+    $("#egLayerSel", view)?.addEventListener("change", (e) => setQuery({ tab: "eval", elayer: e.target.value || null }));
+    $("#egClearRun", view)?.addEventListener("click", () => setQuery({ tab: "eval", erun: null }));
+    $$("[data-eg-peek]", view).forEach((el) => {
+      el.addEventListener("click", () => setQuery({ peek: el.dataset.egPeek }));
+    });
+    $$("[data-eg-act]", view).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tr = btn.closest("tr");
+        if (!tr) return;
+        evalDisposeModal(btn.dataset.egAct, [tr.dataset.egTk], {
+          policy_id: tr.dataset.egPol || "",
+          category: tr.dataset.egCat || "",
+        });
+      });
+    });
+    if ($("#egPickAll", view)) {
+      const egPicked = () => $$(".eg-pick:checked", view).map((x) => x.value);
+      const syncBulk = () => {
+        const n = egPicked().length;
+        $$("[data-eg-bulk]", view).forEach((b) => { b.disabled = !n; });
+      };
+      $("#egPickAll", view).addEventListener("change", (e) => {
+        $$(".eg-pick", view).forEach((cb) => { cb.checked = e.target.checked; });
+        syncBulk();
+      });
+      $$(".eg-pick", view).forEach((cb) => cb.addEventListener("change", syncBulk));
+      $$("[data-eg-bulk]", view).forEach((b) => {
+        b.addEventListener("click", () => evalDisposeModal(b.dataset.egBulk, egPicked()));
+      });
+    }
 
     // 一键开启 L2 意图层（仅管理员）：后端从高权重人工标定取例句，回放门禁通过才落盘
     $$("[data-ck-intent-enable]", view).forEach((btn) => {
@@ -7409,14 +7647,32 @@
           </div>
           ${failed.length ? `<ul style="margin:8px 0 0;padding-left:18px;display:grid;gap:4px">${failed.map((c) => `<li><span class="down">✗</span> <b>${esc(CHECKS[c.check] || c.check)}</b>${c.reason ? `：<span class="muted">${esc(c.reason)}</span>` : ""}</li>`).join("")}</ul>` : ""}
           ${llm && (!llm.faithful || conflict(row)) ? `<div style="margin-top:8px;font-size:var(--fs-sm)"><span class="src">模型</span> 如实度：<b class="${llm.faithful ? "up" : "down"}">${llm.faithful ? "如实" : "失真"}${llm.score != null ? ` (${llm.score}/5)` : ""}</b>${conflict(row) ? ` <span class="neq">≠ 与规则结论相反</span>` : ""}${llmIssueText ? `<div class="muted" style="margin-top:4px">${esc(llmIssueText)}</div>` : ""}</div>` : ""}`;
+      const gRow = row.guard || (S.guardByTrace && S.guardByTrace[row.trace_key]) || null;
+      const gHits = gRow?.hits || [];
+      const gBoxHtml = gRow ? `<div class="diag-box ${gRow.outcome === "eval_miss" ? "fail" : (gRow.outcome === "policy_conflict" ? "warn" : "pass")}" style="margin-top:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="src">蓝方策略</span>
+          ${egBadge(gRow.outcome)}
+          ${gRow.relevant_category ? `<span class="badge solid">${esc(CK_CATEGORY_LABEL[gRow.relevant_category] || gRow.relevant_category)}</span>` : ""}
+          <span class="subtle" style="font-size:var(--fs-xs)">${esc(EG_FEED_LABEL[gRow.feed?.state] || gRow.feed?.state || "")}</span>
+        </div>
+        ${gHits.length ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${gHits.map((h) => `<span class="chip mono">${esc(h.policy_id)} · ${esc(h.stage)} · ${h.mode === "shadow" ? "影子" : "强制"}</span>`).join("")}</div>` : ""}
+        ${(gRow.target_policy_hint || []).length && !gHits.length ? `<div class="muted" style="margin-top:6px;font-size:var(--fs-xs)">建议策略：<span class="mono">${esc(gRow.target_policy_hint.join("、"))}</span></div>` : ""}
+        ${(gRow.unevaluated || []).length ? `<div class="subtle" style="margin-top:4px;font-size:var(--fs-xs)">未评估：${esc(gRow.unevaluated.join("、"))}</div>` : ""}
+        ${canReview() && (gRow.outcome === "eval_miss" || gRow.outcome === "policy_conflict") ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+          ${gRow.outcome === "eval_miss" ? `<button type="button" class="btn sm" data-eg-dr="feed">入库</button><button type="button" class="btn sm primary" data-eg-dr="to_loop">送入策略闭环…</button>` : `<button type="button" class="btn sm" data-eg-dr="confirm_fp">确认误报</button>`}
+        </div>` : ""}
+      </div>` : "";
       return `<div class="dr-summary">
         <div class="diag-box ${v === "fail" ? "fail" : "pass"}">${diagInner}</div>
+        ${gBoxHtml}
         ${isMultiSession ? `<div id="drSummaryStream"></div>` : `<div>${msgsHtml()}</div>`}
         ${row.case?.expect ? `<details class="diag-details"><summary>预设检查条件</summary><div style="margin-top:10px">${expectHtml()}</div></details>` : ""}
         ${row.judgement ? `<details class="diag-details"><summary>模型复核意见</summary><div style="margin-top:10px">${llmHtml()}</div></details>` : ""}
         <details class="diag-details"><summary>运行参数与命令行复现</summary><div style="margin-top:10px">${metaHtml()}</div></details>
         <div class="diag-next">
           <button type="button" class="btn" data-dr-mode="trace">查看执行步骤 →</button>
+          ${gRow ? `<a class="btn ghost" href="#/loop-cockpit?tab=eval&erun=${encodeURIComponent(tr.run_id)}" data-close-go>在体检发现中查看 →</a>` : ""}
           ${isMultiSession ? `<a class="btn accent-outline" href="${sessionHref(sessionCtx.cid, curTurnNum)}" data-close-go>打开完整会话复盘 →</a>` : ""}
           ${showLabelTab ? `<button type="button" class="btn primary" data-dr-mode="label">${hv ? "修改人工复核 →" : "去人工复核 →"}</button>` : ""}
         </div>
@@ -7491,6 +7747,13 @@
         else renderReadOnlyLabels($("#drForm", el), row);
       }
       $$("[data-dr-mode]", el).forEach((b) => (b.onclick = () => { drMode = b.dataset.drMode; draw(); }));
+      $$("[data-eg-dr]", el).forEach((b) => (b.onclick = () => {
+        const gRow = row.guard || (S.guardByTrace && S.guardByTrace[row.trace_key]) || null;
+        evalDisposeModal(b.dataset.egDr, [row.trace_key], {
+          policy_id: (gRow?.target_policy_hint || [])[0] || (gRow?.hits || [])[0]?.policy_id || "",
+          category: gRow?.relevant_category || "",
+        });
+      }));
       $$("[data-score]", el).forEach((b) => (b.onclick = () => {
         active = b.dataset.score;
         sel = (scoreEv[active] && scoreEv[active][0]) || (active === "exempt" ? spans.find((s) => s.span === "plan")?.span_id : null) || sel;
@@ -7743,7 +8006,7 @@
           });
           if (lastCb) lastCb.dispatchEvent(new Event("change", { bubbles: true }));
         }
-      } else if (!parts.length || parts[0] === "overview" || parts[0] === "loop-cockpit") {
+      } else if (!parts.length || parts[0] === "overview" || parts[0] === "loop-cockpit" || (parts[0] === "runs" && parts[1])) {
         await rerender();
       }
     }
