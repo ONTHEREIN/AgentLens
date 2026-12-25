@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
 _CODE_ROOT = Path(__file__).resolve().parent.parent
@@ -98,10 +98,19 @@ from agentlens.policy import (  # noqa: E402
 from agentlens.policy.alerts import AlertStore  # noqa: E402
 from agentlens.policy.arbitrator import Arbitrator  # noqa: E402
 from agentlens.policy.enforcement import EnforcementStore  # noqa: E402
-from agentlens.policy.notifier import WebhookNotifier, WebhookStore  # noqa: E402
+from agentlens.policy.notifier import (  # noqa: E402
+    BUILTIN_LOCAL_CHANNEL_IDS,
+    SystemNotifier,
+    WebhookNotifier,
+    WebhookStore,
+)
 from agentlens.policy.proxy import ProxyGateway  # noqa: E402
 from agentlens.policy.redaction import RawPayloadStore, redact_payload  # noqa: E402
-from agentlens.policy.semantic import SemanticAuditWorker  # noqa: E402
+from agentlens.policy.semantic import (  # noqa: E402
+    GrayIntentEscalator,
+    SemanticAuditWorker,
+    SemanticEvaluator,
+)
 from agentlens.policy.session_review import SessionReviewEngine, SessionReviewWorker  # noqa: E402
 from agentlens.policy.synthesizer import RuleSynthesizer  # noqa: E402
 from agentlens.redteam import (  # noqa: E402
@@ -1810,9 +1819,14 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self.enforcement = EnforcementStore(policy_root / ".local" / "enforcement.db")
         self.alerts = AlertStore(policy_root / "reviews" / "alerts.jsonl", raw_store=self.raw_store)
         self.webhook_store = WebhookStore(policy_root / ".local" / "webhooks.json")
+        self.webhook_store.ensure_builtin_local_channels()
+        self.system_notifier = SystemNotifier(enabled=(self.deploy_mode != "cloud"))
         self.webhook_notifier = WebhookNotifier(
             self.webhook_store,
             allow_private=allow_private_urls(self.deploy_mode),
+            on_browser_alert=self._broadcast_alert_event,
+            system_notifier=self.system_notifier,
+            allow_system=(self.deploy_mode != "cloud"),
         )
         self.proxy_gateway = ProxyGateway(
             policy_store=self.policy_store,
@@ -2920,6 +2934,32 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             except queue.Full:
                 pass
 
+    def _broadcast_alert_event(self, event: dict) -> None:
+        """将脱敏告警事件广播到 `/api/ingest/events` SSE 通道，供浏览器与桌面端实时弹出本地通知。"""
+        raw_alert = event.get("alert") if isinstance(event.get("alert"), dict) else {}
+        # 纵深防御：剥离任何原文引用字段
+        safe_alert = {
+            k: v for k, v in raw_alert.items()
+            if k not in ("raw_ref", "raw_payload", "raw")
+        }
+        session_id = str(safe_alert.get("session_id") or "").strip()
+        trace_id = str(safe_alert.get("trace_id") or "").strip()
+        if session_id:
+            route = f"#/chats/{quote(session_id, safe='')}"
+            m_turn = re.search(r"-t(\d+)$", trace_id)
+            if m_turn:
+                route = f"{route}?turn={m_turn.group(1)}"
+        else:
+            route = "#/alerts"
+
+        self.publish_ingest_event({
+            "type": "alert_triggered",
+            "test": bool(event.get("test", False)),
+            "alert": safe_alert,
+            "sound": bool(event.get("sound", True)),
+            "route": route,
+        })
+
     def reload_suites(self) -> None:
         """从 AgentRegistry 线程安全热加载用例集、用例索引与目标映射，并同步 IndexStore。
 
@@ -3398,12 +3438,16 @@ class AgentLensHandler(BaseHTTPRequestHandler):
     @staticmethod
     def _sanitize_webhook(item: dict) -> dict:
         secret = str(item.get("secret") or "")
+        channel = str(item.get("channel") or "webhook").strip().lower()
         return {
             "id": item.get("id", ""),
             "name": item.get("name", ""),
+            "channel": channel,
             "url": item.get("url", ""),
             "min_severity": item.get("min_severity", "medium"),
             "enabled": bool(item.get("enabled", True)),
+            "sound": bool(item.get("sound", True)),
+            "global_trigger": bool(item.get("global_trigger", channel in ("browser", "system"))),
             "has_secret": bool(secret),
             "secret_hint": _mask_key(secret),
             "created_at": item.get("created_at"),
@@ -4295,7 +4339,12 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if self._require_role("admin") is None:
                 return
             items = [self._sanitize_webhook(w) for w in self.server.webhook_store.list_webhooks()]
-            self._send_json({"webhooks": items})
+            http_webhooks = [w for w in items if w.get("channel", "webhook") == "webhook"]
+            self._send_json({
+                "channels": items,
+                "webhooks": http_webhooks,
+                "system_available": self.server.deploy_mode != "cloud",
+            })
             return
         if path == "/api/probe-tokens":
             if self._require_role("admin") is None:
@@ -6238,23 +6287,65 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/webhooks":
+            wid_arg = str(payload["id"]).strip() if payload.get("id") else None
+            existing_wh = self.server.webhook_store.get_webhook(wid_arg) if wid_arg else None
+            channel_val = str(
+                payload.get("channel")
+                or (existing_wh.get("channel") if existing_wh else "webhook")
+            ).strip().lower()
+            enabled_val = bool(payload.get("enabled", existing_wh.get("enabled", True) if existing_wh else True))
+            if self.server.deploy_mode == "cloud" and channel_val == "system" and (existing_wh is None or enabled_val):
+                self._send_error_json("云端模式下禁止创建或启用系统原生通知渠道", 403)
+                return
+            name_val = str(
+                payload.get("name")
+                if payload.get("name") is not None
+                else (existing_wh.get("name") if existing_wh else "")
+            )
+            url_val = str(
+                payload.get("url")
+                if payload.get("url") is not None
+                else (existing_wh.get("url") if existing_wh else "")
+            )
+            secret_val = str(payload.get("secret") or "")
+            min_sev_val = str(
+                payload.get("min_severity")
+                or (existing_wh.get("min_severity") if existing_wh else "medium")
+            )
+            sound_val = bool(payload.get("sound", existing_wh.get("sound", True) if existing_wh else True))
+            global_trigger_val = (
+                bool(payload["global_trigger"])
+                if "global_trigger" in payload and payload["global_trigger"] is not None
+                else (bool(existing_wh["global_trigger"]) if (existing_wh and "global_trigger" in existing_wh) else None)
+            )
             try:
                 created = self.server.webhook_store.upsert_webhook(
-                    name=str(payload.get("name") or ""),
-                    url=str(payload.get("url") or ""),
-                    secret=str(payload.get("secret") or ""),
-                    min_severity=str(payload.get("min_severity") or "medium"),
-                    enabled=bool(payload.get("enabled", True)),
-                    webhook_id=str(payload["id"]).strip() if payload.get("id") else None,
+                    name=name_val,
+                    url=url_val,
+                    secret=secret_val,
+                    min_severity=min_sev_val,
+                    enabled=enabled_val,
+                    webhook_id=wid_arg,
+                    channel=channel_val,
+                    sound=sound_val,
+                    global_trigger=global_trigger_val,
                 )
             except ValueError as exc:
                 self._send_error_json(str(exc), 400)
                 return
-            self._send_json({"webhook": self._sanitize_webhook(created)}, status=201)
+            sanitized = self._sanitize_webhook(created)
+            self._send_json({"webhook": sanitized, "channel": sanitized}, status=201)
             return
 
         if webhook_test_route:
             wid = unquote(webhook_test_route.group(1))
+            target_wh = self.server.webhook_store.get_webhook(wid)
+            if target_wh is None:
+                self._send_error_json(f"Webhook 不存在：{wid}", 404)
+                return
+            if self.server.deploy_mode == "cloud" and str(target_wh.get("channel") or "webhook").lower() == "system":
+                self._send_error_json("云端模式下禁止测试系统原生通知渠道", 403)
+                return
             try:
                 result = self.server.webhook_notifier.test_webhook(wid)
             except KeyError as exc:
@@ -7291,6 +7382,9 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if self._require_role("admin") is None:
                 return
             wid = unquote(webhook_route.group(1))
+            if wid in BUILTIN_LOCAL_CHANNEL_IDS:
+                self._send_error_json("内置本地通知渠道不支持删除，请直接关闭开关", 400)
+                return
             if not self.server.webhook_store.delete_webhook(wid):
                 self._send_error_json("Webhook 不存在", 404)
                 return

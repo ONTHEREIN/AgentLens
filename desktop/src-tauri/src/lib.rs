@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::{NotificationExt, PermissionState};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -572,6 +573,48 @@ fn open_logs_dir(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn notification_permission_state(app: AppHandle) -> Result<String, String> {
+    match app.notification().permission_state() {
+        Ok(state) => {
+            let label = match state {
+                PermissionState::Granted => "granted",
+                PermissionState::Denied => "denied",
+                PermissionState::Prompt | PermissionState::PromptWithRationale => "prompt",
+                #[allow(unreachable_patterns)]
+                _ => "unknown",
+            };
+            Ok(label.to_string())
+        }
+        Err(_) => Ok("unknown".to_string()),
+    }
+}
+
+#[tauri::command]
+fn send_native_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+    route: Option<String>,
+) -> Result<bool, String> {
+    let trimmed_title = title.trim();
+    let final_title = if trimmed_title.is_empty() {
+        "AgentLens"
+    } else {
+        trimmed_title
+    };
+    app.notification()
+        .builder()
+        .title(final_title)
+        .body(body)
+        .show()
+        .map_err(|e| format!("发送系统通知失败：{e}"))?;
+
+    // 保留 route 参数签名以兼容前端调用及后续点击跳转/聚焦扩展；不主动抢占当前窗口焦点。
+    let _ = route.as_deref();
+    Ok(true)
+}
+
+#[tauri::command]
 fn run_menu_action(app: AppHandle, id: String) {
     handle_menu_event(&app, &id);
 }
@@ -721,12 +764,15 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_startup_state,
             enter_audit_console,
             retry_backend,
             open_logs_dir,
+            notification_permission_state,
+            send_native_notification,
             run_menu_action
         ])
         .setup(|app| {

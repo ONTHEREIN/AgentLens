@@ -4271,9 +4271,12 @@
       const stages = $$('input[name="polStages"]:checked').map((el) => el.value);
       const sources = $$('input[name="polSources"]:checked').map((el) => el.value);
       const agents = parseCsv($("#polAgents").value);
-      const webhookIds = webhooks.length
+      const checkedWhIds = webhooks.length
         ? $$('input[name="polWebhooks"]:checked').map((el) => el.value)
         : (p.notify?.webhook_ids || []);
+      const shownWhSet = new Set(webhooks.map((w) => w.id));
+      const preservedWhIds = (p.notify?.webhook_ids || []).filter((id) => !shownWhSet.has(id));
+      const webhookIds = [...new Set([...checkedWhIds, ...preservedWhIds])];
       const thrVal = Number($("#polSemThr").value);
 
       const payload = {
@@ -4380,25 +4383,31 @@
     });
   }
 
-  function webhookCreateModal() {
-    openModal(`<div class="modal-head">新增 Webhook 通知目标</div>
+  function webhookModal(existing = null) {
+    const isEdit = Boolean(existing);
+    const hasSecret = Boolean(existing?.has_secret);
+    const secretPlaceholder = isEdit
+      ? `留空保留原密钥${hasSecret ? `（${existing.secret_hint || "已配置"}）` : "（当前未配置）"}`
+      : "用于 X-AgentLens-Signature 验签";
+    openModal(`<div class="modal-head">${esc(isEdit ? `编辑 Webhook · ${existing.id}` : "新增 Webhook 通知目标")}</div>
       <div class="modal-body" style="display:grid;gap:12px">
-        <label class="ce-field"><span>名称 *</span><input class="search" id="whName" placeholder="如：内网安全运维群"></label>
-        <label class="ce-field"><span>Webhook URL *</span><input class="search mono" id="whUrl" placeholder="https://hooks.internal.example/alert"></label>
+        <label class="ce-field"><span>名称 *</span><input class="search" id="whName" value="${esc(existing?.name || "")}" placeholder="如：内网安全运维群"></label>
+        <label class="ce-field"><span>Webhook URL *</span><input class="search mono" id="whUrl" value="${esc(existing?.url || "")}" placeholder="https://hooks.internal.example/alert"></label>
         <div class="ce-grid2">
-          <label class="ce-field"><span>HMAC-SHA256 密钥（可选）</span><input class="search mono" id="whSecret" placeholder="用于 X-AgentLens-Signature 验签"></label>
+          <label class="ce-field"><span>${isEdit ? "HMAC-SHA256 密钥（留空保留原密钥）" : "HMAC-SHA256 密钥（可选）"}</span><input class="search mono" id="whSecret" placeholder="${esc(secretPlaceholder)}"></label>
           <label class="ce-field"><span>最低触发严重度</span>
             <select class="select" id="whSev" style="height:30px">
-              ${["low", "medium", "high", "critical"].map((s) => `<option value="${s}" ${s === "medium" ? "selected" : ""}>${esc(SEVERITY_LABEL[s])} (${s})</option>`).join("")}
+              ${["low", "medium", "high", "critical"].map((s) => `<option value="${s}" ${(existing?.min_severity || "medium") === s ? "selected" : ""}>${esc(SEVERITY_LABEL[s])} (${s})</option>`).join("")}
             </select>
           </label>
         </div>
-        <label class="check"><input type="checkbox" id="whEnabled" checked> 启用该 Webhook</label>
+        ${isEdit && hasSecret ? `<div class="hint" style="margin-top:-6px">留空保留原密钥；填写新值将覆盖现有签名密钥。</div>` : ""}
+        <label class="check"><input type="checkbox" id="whEnabled" ${existing ? (existing.enabled ? "checked" : "") : "checked"}> 启用该 Webhook</label>
         <div id="whErr" class="ce-err" hidden></div>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn" data-close>取消</button>
-        <button type="button" class="btn primary" id="whSaveGo">保存</button>
+        <button type="button" class="btn primary" id="whSaveGo">${isEdit ? "保存修改" : "保存"}</button>
       </div>`);
     $("#whSaveGo").onclick = async (e) => {
       const errEl = $("#whErr");
@@ -4406,17 +4415,20 @@
       const name = $("#whName").value.trim();
       const url = $("#whUrl").value.trim();
       if (!name || !url) { errEl.textContent = "名称与 URL 不能为空"; errEl.hidden = false; return; }
+      const payload = {
+        channel: "webhook",
+        name,
+        url,
+        secret: $("#whSecret").value.trim(),
+        min_severity: $("#whSev").value,
+        enabled: $("#whEnabled").checked,
+      };
+      if (isEdit && existing.id) payload.id = existing.id;
       e.target.disabled = true;
       try {
-        await post("/api/webhooks", {
-          name,
-          url,
-          secret: $("#whSecret").value.trim(),
-          min_severity: $("#whSev").value,
-          enabled: $("#whEnabled").checked,
-        });
+        await post("/api/webhooks", payload);
         closeModal({ confirmed: true });
-        toast("已新增 Webhook");
+        toast(isEdit ? "已更新 Webhook" : "已新增 Webhook");
         rerender();
       } catch (err) {
         errEl.textContent = err.message || "保存失败";
@@ -4424,6 +4436,35 @@
         e.target.disabled = false;
       }
     };
+  }
+  const webhookCreateModal = () => webhookModal(null);
+
+  function getTauriInvoke() {
+    if (typeof window.__TAURI_INTERNALS__?.invoke === "function") {
+      return (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+    }
+    if (typeof window.__TAURI__?.core?.invoke === "function") {
+      return (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+    }
+    return null;
+  }
+
+  function browserNotifPermissionMeta() {
+    if (getTauriInvoke()) {
+      return { state: "desktop", label: "桌面原生已就绪", cls: "pass" };
+    }
+    if (typeof Notification === "undefined") {
+      return { state: "unsupported", label: "不支持", cls: "" };
+    }
+    const perm = Notification.permission;
+    if (perm === "granted") return { state: "granted", label: "已授权", cls: "pass" };
+    if (perm === "denied") return { state: "denied", label: "已阻止", cls: "fail" };
+    return { state: "default", label: "未授权", cls: "warn" };
+  }
+
+  function isLocalNotifChannel(c) {
+    if (!c || typeof c !== "object") return false;
+    return c.channel === "browser" || c.channel === "system" || c.id === "default-browser" || c.id === "default-system";
   }
 
   function probeTokenSecretModal(created) {
@@ -4502,13 +4543,37 @@
     if (isStale()) return;
 
     const policies = Array.isArray(polRes?.policies) ? polRes.policies : [];
-    const webhooks = Array.isArray(whRes?.webhooks) ? whRes.webhooks : [];
+    const allChannels = Array.isArray(whRes?.channels)
+      ? whRes.channels
+      : (Array.isArray(whRes?.webhooks) ? whRes.webhooks : []);
+    const systemAvailable = whRes?.system_available !== false;
+    const browserChannel = allChannels.find((c) => c.id === "default-browser" || c.channel === "browser") || {
+      id: "default-browser",
+      channel: "browser",
+      name: "本机浏览器通知",
+      enabled: false,
+      min_severity: "high",
+      sound: true,
+      global_trigger: true,
+    };
+    const systemChannel = allChannels.find((c) => c.id === "default-system" || c.channel === "system") || {
+      id: "default-system",
+      channel: "system",
+      name: "系统原生通知",
+      enabled: false,
+      min_severity: "high",
+      sound: true,
+      global_trigger: true,
+    };
+    const customWebhooks = allChannels.filter((c) => !isLocalNotifChannel(c) && (c.channel || "webhook") === "webhook");
+    const whById = Object.fromEntries(customWebhooks.map((w) => [w.id, w]));
+    const isDesktopApp = Boolean(getTauriInvoke());
     const tokens = Array.isArray(tokRes?.tokens) ? tokRes.tokens : [];
     const polById = Object.fromEntries(policies.map((p) => [p.id, p]));
 
     const subTabs = `<div class="seg">
       <a href="#/policies" class="${tab === "policies" ? "on" : ""}">检测策略<span class="n">${policies.length}</span></a>
-      ${isAdmin() ? `<a href="#/policies?tab=webhooks" class="${tab === "webhooks" ? "on" : ""}">Webhook 通知<span class="n">${webhooks.length}</span></a>` : ""}
+      ${isAdmin() ? `<a href="#/policies?tab=webhooks" class="${tab === "webhooks" ? "on" : ""}">通知渠道<span class="n">${customWebhooks.length + 2}</span></a>` : ""}
       ${isAdmin() ? `<a href="#/policies?tab=tokens" class="${tab === "tokens" ? "on" : ""}">探测器 Token<span class="n">${tokens.length}</span></a>` : ""}
     </div>`;
 
@@ -4565,23 +4630,100 @@
         }).join("") || `<tr><td colspan="6"><div class="empty"><div class="empty-text">暂无检测策略</div></div></td></tr>`}
       </tbody></table><div class="t-foot">共 ${policies.length} 条检测策略（内置 4 套模板 + 自定义场景）</div></div>`;
     } else if (tab === "webhooks") {
-      bodyHtml = `<div class="table-wrap"><table class="t"><thead><tr>
-        <th>名称 / ID</th><th>目标 URL</th><th>最低严重度</th><th>签名密钥</th><th>状态</th><th>操作</th>
-      </tr></thead><tbody>
-        ${webhooks.map((w) => `<tr style="cursor:default">
-          <td class="wrap"><b>${esc(w.name)}</b> <span class="mono subtle">${esc(w.id)}</span></td>
-          <td class="mono wrap" style="max-width:320px">${esc(w.url)}</td>
-          <td>${sevBadge(w.min_severity)}</td>
-          <td class="mono muted">${w.has_secret ? esc(w.secret_hint || "已配置") : "无"}</td>
-          <td>${w.enabled ? `<span class="badge pass">启用</span>` : `<span class="badge">停用</span>`}</td>
-          <td>
-            <div class="alert-acts">
-              <button type="button" class="btn sm" data-wh-test="${esc(w.id)}">测试发送</button>
-              <button type="button" class="btn danger sm" data-wh-del="${esc(w.id)}" data-wh-name="${esc(w.name)}">删除</button>
+      const perm = browserNotifPermissionMeta();
+      const sevOpts = (cur) => ["low", "medium", "high", "critical"]
+        .map((s) => `<option value="${s}" ${(cur || "high") === s ? "selected" : ""}>${esc(SEVERITY_LABEL[s])} (${s})</option>`).join("");
+      const localCardHtml = (ch, opts) => {
+        const disabledAttr = opts.disabled ? "disabled" : "";
+        return `<div class="notif-card${opts.disabled ? " is-disabled" : ""}" data-lc-card="${esc(ch.id)}">
+          <div class="notif-card-head">
+            <div class="notif-card-title">
+              <div class="notif-card-title-row">
+                <b>${esc(opts.title)}</b>
+                <span class="mono subtle">${esc(ch.id)}</span>
+                ${opts.badgeHtml}
+              </div>
+              <div class="notif-card-desc">${esc(opts.desc)}</div>
             </div>
-          </td>
-        </tr>`).join("") || `<tr><td colspan="6"><div class="empty"><div class="empty-text">尚未配置外部 Webhook 通知</div><button type="button" class="btn sm primary" id="newWebhookEmptyBtn">新增 Webhook</button></div></td></tr>`}
-      </tbody></table><div class="t-foot">共 ${webhooks.length} 个 Webhook · 仅外发脱敏摘要，支持 HMAC-SHA256 验签</div></div>`;
+            <label class="notif-switch" title="${ch.enabled ? "已启用" : "已停用"}">
+              <input type="checkbox" data-lc-enabled="${esc(ch.id)}" ${ch.enabled ? "checked" : ""} ${disabledAttr}>
+              <span class="notif-slider"></span>
+            </label>
+          </div>
+          <div class="notif-card-controls">
+            <label class="notif-ctrl">
+              <span>最低严重度</span>
+              <select class="select" data-lc-sev="${esc(ch.id)}" ${disabledAttr}>${sevOpts(ch.min_severity || "high")}</select>
+            </label>
+            <label class="check notif-sound">
+              <input type="checkbox" data-lc-sound="${esc(ch.id)}" ${ch.sound !== false ? "checked" : ""} ${disabledAttr}>
+              <span>提示音</span>
+            </label>
+            <button type="button" class="btn sm${opts.testPrimary ? " primary" : ""}" id="${esc(opts.testBtnId)}" ${disabledAttr}>${esc(opts.testBtnText)}</button>
+          </div>
+        </div>`;
+      };
+
+      bodyHtml = `<div class="notif-panel">
+        <div class="notif-section-head">
+          <div class="notif-section-title">
+            <h2>通知渠道管理（Webhook / 浏览器通知 / 系统原生通知）</h2>
+            ${isDesktopApp ? `<span class="badge pass">已接入原生桌面通知（带应用图标）</span>` : ""}
+          </div>
+          <div class="muted" style="font-size:var(--fs-xs)">本地通知默认全局按最低严重度触发，仅推送脱敏摘要，点击可直达对应会话。</div>
+        </div>
+        <div class="notif-channel-grid">
+          ${localCardHtml(browserChannel, {
+            title: "本机浏览器通知",
+            desc: isDesktopApp
+              ? "桌面端优先调用原生系统通知（带 AgentLens 图标，避免双重弹窗），失败时自动回退 Web Notification。"
+              : "页面打开时通过浏览器 Notification API 弹出脱敏告警；点击通知自动聚焦并跳转。",
+            badgeHtml: `<span class="badge ${perm.cls}" id="notifBrowserPermBadge">${esc(perm.label)}</span>`,
+            testBtnId: "btnBrowserNotifyTest",
+            testBtnText: isDesktopApp ? "发送测试通知" : "授权并测试",
+            testPrimary: !isDesktopApp && perm.state === "default",
+            disabled: false,
+          })}
+          ${localCardHtml(systemChannel, {
+            title: "系统原生通知",
+            desc: systemAvailable
+              ? "由本地服务端直接调用系统通知中心（macOS / Windows / Linux），无需聚焦浏览器即可收到告警（30s 节流）。"
+              : "仅本地/桌面端可用：云端模式下服务端无法向本机弹出系统通知，请改用浏览器通知或 Webhook。",
+            badgeHtml: systemAvailable
+              ? `<span class="badge ${systemChannel.enabled ? "pass" : ""}" id="notifSystemStateBadge">${systemChannel.enabled ? "已启用" : "已停用"}</span>`
+              : `<span class="badge">仅本地/桌面端可用</span>`,
+            testBtnId: "btnSystemNotifyTest",
+            testBtnText: "发送测试通知",
+            testPrimary: false,
+            disabled: !systemAvailable,
+          })}
+        </div>
+        <div class="notif-section-head notif-webhook-head">
+          <div class="notif-section-title">
+            <h3>自定义 HTTP Webhook</h3>
+            <span class="badge solid">${customWebhooks.length}</span>
+          </div>
+          <div class="muted" style="font-size:var(--fs-xs)">仅外发脱敏摘要，支持 HMAC-SHA256 验签</div>
+        </div>
+        <div class="table-wrap"><table class="t"><thead><tr>
+          <th>名称 / ID</th><th>目标 URL</th><th>最低严重度</th><th>签名密钥</th><th>状态</th><th>操作</th>
+        </tr></thead><tbody>
+          ${customWebhooks.map((w) => `<tr style="cursor:default">
+            <td class="wrap"><b>${esc(w.name)}</b> <span class="mono subtle">${esc(w.id)}</span></td>
+            <td class="mono wrap" style="max-width:320px">${esc(w.url)}</td>
+            <td>${sevBadge(w.min_severity)}</td>
+            <td class="mono muted">${w.has_secret ? esc(w.secret_hint || "已配置") : "无"}</td>
+            <td>${w.enabled ? `<span class="badge pass">启用</span>` : `<span class="badge">停用</span>`}</td>
+            <td>
+              <div class="alert-acts">
+                <button type="button" class="btn sm" data-wh-edit="${esc(w.id)}">编辑</button>
+                <button type="button" class="btn sm" data-wh-test="${esc(w.id)}">测试发送</button>
+                <button type="button" class="btn danger sm" data-wh-del="${esc(w.id)}" data-wh-name="${esc(w.name)}">删除</button>
+              </div>
+            </td>
+          </tr>`).join("") || `<tr><td colspan="6"><div class="empty"><div class="empty-text">尚未配置外部 Webhook 通知</div><button type="button" class="btn sm primary" id="newWebhookEmptyBtn">新增 Webhook</button></div></td></tr>`}
+        </tbody></table><div class="t-foot">共 ${customWebhooks.length} 个自定义 Webhook · 仅外发脱敏摘要，支持 HMAC-SHA256 验签</div></div>
+      </div>`;
     } else if (tab === "tokens") {
       const tokStatusBadge = (st) => {
         if (st === "active") return `<span class="badge pass">有效</span>`;
@@ -4609,7 +4751,7 @@
       <div class="page-head">
         <div>
           <h1>策略与场景管理</h1>
-          <div class="meta"><span class="meta-item">自定义行为检测策略、Webhook 告警推送与终端探测器凭证</span></div>
+          <div class="meta"><span class="meta-item">自定义行为检测策略、多通道告警通知（Webhook / 浏览器 / 系统原生）与终端探测器凭证</span></div>
         </div>
         <div class="actions">${primaryBtn}</div>
       </div>
@@ -4617,11 +4759,124 @@
       ${bodyHtml}
     </div>`;
 
-    $("#newPolicyBtn", view)?.addEventListener("click", () => policyEditorModal(null, webhooks));
+    $("#newPolicyBtn", view)?.addEventListener("click", () => policyEditorModal(null, customWebhooks));
     $("#newWebhookBtn", view)?.addEventListener("click", webhookCreateModal);
     $("#newWebhookEmptyBtn", view)?.addEventListener("click", webhookCreateModal);
     $("#newTokenBtn", view)?.addEventListener("click", probeTokenCreateModal);
     $("#newTokenEmptyBtn", view)?.addEventListener("click", probeTokenCreateModal);
+
+    // 桌面端异步校准原生通知权限状态徽标
+    if (tab === "webhooks" && isDesktopApp) {
+      const tInvoke = getTauriInvoke();
+      const badgeEl = $("#notifBrowserPermBadge", view);
+      if (tInvoke && badgeEl) {
+        tInvoke("notification_permission_state").then((state) => {
+          if (!badgeEl.isConnected) return;
+          if (state === "denied") {
+            badgeEl.className = "badge fail";
+            badgeEl.textContent = "已阻止";
+          } else {
+            badgeEl.className = "badge pass";
+            badgeEl.textContent = "桌面原生已就绪";
+          }
+        }).catch(() => {});
+      }
+    }
+
+    const localChannelMap = {
+      "default-browser": browserChannel,
+      "default-system": systemChannel,
+    };
+    const saveLocalChannel = async (cid) => {
+      const base = localChannelMap[cid];
+      if (!base) return;
+      const enEl = view.querySelector(`[data-lc-enabled="${cid}"]`);
+      const sevEl = view.querySelector(`[data-lc-sev="${cid}"]`);
+      const sndEl = view.querySelector(`[data-lc-sound="${cid}"]`);
+      if (!enEl || !sevEl || !sndEl) return;
+      const prev = { enabled: Boolean(base.enabled), min_severity: base.min_severity || "high", sound: base.sound !== false };
+      const next = {
+        id: cid,
+        channel: cid === "default-system" ? "system" : "browser",
+        name: base.name || (cid === "default-system" ? "系统原生通知" : "本机浏览器通知"),
+        enabled: Boolean(enEl.checked),
+        min_severity: sevEl.value || "high",
+        sound: Boolean(sndEl.checked),
+        global_trigger: true,
+      };
+      enEl.disabled = sevEl.disabled = sndEl.disabled = true;
+      try {
+        await post("/api/webhooks", next);
+        base.enabled = next.enabled;
+        base.min_severity = next.min_severity;
+        base.sound = next.sound;
+        if (cid === "default-system") {
+          const sb = $("#notifSystemStateBadge", view);
+          if (sb) {
+            sb.className = `badge ${next.enabled ? "pass" : ""}`;
+            sb.textContent = next.enabled ? "已启用" : "已停用";
+          }
+        }
+        toast(`已保存「${next.name}」设置`);
+      } catch (err) {
+        enEl.checked = prev.enabled;
+        sevEl.value = prev.min_severity;
+        sndEl.checked = prev.sound;
+        toast(`保存失败：${err.message || "未知错误"}`);
+      } finally {
+        const lock = cid === "default-system" && !systemAvailable;
+        enEl.disabled = sevEl.disabled = sndEl.disabled = lock;
+      }
+    };
+
+    ["default-browser", "default-system"].forEach((cid) => {
+      view.querySelector(`[data-lc-enabled="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
+      view.querySelector(`[data-lc-sev="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
+      view.querySelector(`[data-lc-sound="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
+    });
+
+    $("#btnBrowserNotifyTest", view)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        if (!isDesktopApp && typeof Notification !== "undefined") {
+          if (Notification.permission === "default") {
+            try { await Notification.requestPermission(); } catch {}
+          }
+          const updated = browserNotifPermissionMeta();
+          const badgeEl = $("#notifBrowserPermBadge", view);
+          if (badgeEl) {
+            badgeEl.className = `badge ${updated.cls}`;
+            badgeEl.textContent = updated.label;
+          }
+          if (updated.state === "denied") {
+            toast("浏览器通知权限已被阻止，请在站点设置中重新允许（仍将发送页内测试）");
+          }
+        }
+        const res = await post("/api/webhooks/default-browser/test", {});
+        if (res.ok) toast("已发送浏览器测试通知");
+        else toast(`测试通知失败：${res.error || res.reason || "未知错误"}`);
+      } catch (err) {
+        toast(`测试通知失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("#btnSystemNotifyTest", view)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await post("/api/webhooks/default-system/test", {});
+        if (res.ok) toast("已发送系统原生测试通知");
+        else if (res.skipped) toast(`系统通知已跳过：${res.reason || "环境不支持"}`);
+        else toast(`测试通知失败：${res.error || res.reason || "未知错误"}`);
+      } catch (err) {
+        toast(`测试通知失败：${err.message}`);
+      } finally {
+        btn.disabled = !systemAvailable;
+      }
+    });
 
     $$("[data-pol-toggle-en]", view).forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -4659,7 +4914,7 @@
     $$("[data-pol-edit]", view).forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = polById[btn.dataset.polEdit];
-        if (p) policyEditorModal(p, webhooks);
+        if (p) policyEditorModal(p, customWebhooks);
       });
     });
 
@@ -4688,6 +4943,13 @@
             }
           },
         });
+      });
+    });
+
+    $$("[data-wh-edit]", view).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const w = whById[btn.dataset.whEdit];
+        if (w) webhookModal(w);
       });
     });
 
@@ -9971,9 +10233,93 @@
     }
   }
 
-  // ---------------------------------------------------------------- 实时外部对话 SSE
+  // ---------------------------------------------------------------- 实时外部对话 & 安全告警 SSE
   let ingestEventSource = null;
   let ingestRefreshTimer = null;
+  const seenAlertNotifIds = new Set();
+
+  function rememberAlertNotifId(id) {
+    if (!id) return;
+    seenAlertNotifIds.add(id);
+    if (seenAlertNotifIds.size > 500) {
+      const oldest = seenAlertNotifIds.values().next().value;
+      if (oldest !== undefined) seenAlertNotifIds.delete(oldest);
+    }
+  }
+
+  function formatAlertNotifPayload(data) {
+    const alert = (data && data.alert && typeof data.alert === "object") ? data.alert : (data || {});
+    const isTest = data?.test === true;
+    const alertId = String(alert.alert_id || alert.id || data?.alert_id || "");
+    const sev = String(alert.severity || "").toLowerCase();
+    const sevTitleMap = { critical: "严重", high: "高危", medium: "中危", low: "低危" };
+    const sevText = sevTitleMap[sev] || "高危";
+    const policyId = String(alert.policy_id || "");
+    const action = String(alert.action_taken || "");
+    const isBlocked = action === "block_session" || action === "refuse" || action === "quarantine";
+    const title = String(
+      data?.title ||
+      (isTest ? "安全告警测试" : `${sevText}${isBlocked ? "拦截" : "告警"} · ${policyId || "AgentLens"}`)
+    );
+    const body = String(
+      alert.redacted_summary ||
+      data?.body ||
+      (isTest ? "这是一条来自 AgentLens 的脱敏测试通知，点击可查看告警列表。" : "检测到策略命中，点击查看脱敏详情。")
+    ).slice(0, 240);
+    const route = String(
+      data?.route ||
+      (alert.session_id ? `#/chats/${encodeURIComponent(alert.session_id)}` : "#/alerts")
+    );
+    const tag = isTest ? undefined : `${alert.session_id || ""}:${policyId || alertId || ""}`;
+    const silent = data?.sound === false;
+    return { alert, alertId, isTest, title, body, route, tag, silent };
+  }
+
+  async function dispatchAlertNotification(data) {
+    const { alertId, isTest, title, body, route, tag, silent } = formatAlertNotifPayload(data);
+    if (!isTest && alertId) {
+      if (seenAlertNotifIds.has(alertId)) return;
+      rememberAlertNotifId(alertId);
+    }
+
+    // 联动更新侧栏告警角标
+    cache.delete("/api/alerts");
+    api("/api/alerts").then((d) => syncAlertsBadge(d.alerts)).catch(() => {});
+
+    // 页内轻量 Toast
+    toastAction(
+      `<span><b>${esc(title)}</b>${body ? ` · ${esc(body.slice(0, 64))}` : ""}</span>` +
+      `<a href="${esc(route)}">查看</a>` +
+      `<button type="button" class="toast-close" data-toast-close aria-label="关闭通知">✕</button>`,
+      6000
+    );
+
+    // 桌面端优先桥接 Tauri 原生通知（避免双重弹窗）
+    const tInvoke = getTauriInvoke();
+    let nativeShown = false;
+    if (tInvoke) {
+      try {
+        await tInvoke("send_native_notification", { title, body, route });
+        nativeShown = true;
+      } catch {
+        nativeShown = false;
+      }
+    }
+
+    // 纯浏览器端或 Tauri 原生失败时回退 Web Notification API
+    if (!nativeShown && typeof Notification !== "undefined" && Notification.permission === "granted") {
+      try {
+        const opts = { body, silent, icon: "/static/icon.svg" };
+        if (tag !== undefined) opts.tag = tag;
+        const n = new Notification(title, opts);
+        n.onclick = () => {
+          try { window.focus(); } catch {}
+          if (route) location.hash = route;
+          try { n.close(); } catch {}
+        };
+      } catch {}
+    }
+  }
 
   function disconnectIngestStream() {
     if (ingestEventSource) {
@@ -10017,6 +10363,11 @@
             if (n > 0) toast(`已实时同步 ${n} 条外部 Agent 对话`);
           } catch {}
         }, 300);
+      });
+      es.addEventListener("alert_triggered", (e) => {
+        let data = {};
+        try { data = JSON.parse(e.data || "{}"); } catch { return; }
+        dispatchAlertNotification(data);
       });
       ingestEventSource = es;
     } catch {}

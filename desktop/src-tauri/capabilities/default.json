@@ -14,6 +14,7 @@
     "core:window:allow-close",
     "core:window:allow-is-maximized",
     "dialog:default",
-    "opener:default"
+    "opener:default",
+    "notification:default"
   ]
 }
