@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, TextIO
 
-from agentlens.probe.client import ProbeClient
+from agentlens.probe.client import ProbeClient, ProbeClientError
 from agentlens.probe.config import ENV_PROBE_HOME, ProbeConfig
 
 PROBE_HOOK_MARKER = "agentlens-probe-hook"
@@ -311,7 +311,24 @@ def run_hook_from_stdin(
         return 0, {"decision": "allow", "skipped": True, "reason": f"invalid_stdin: {exc}"}
 
     probe_client = client if client is not None else ProbeClient(config, home=home)
-    result = probe_client.check_guard(payload)
+    try:
+        result = probe_client.check_guard(payload)
+    except ProbeClientError as exc:
+        if exc.status_code in (401, 403):
+            label = "主体已被隔离或权限被拒" if exc.status_code == 403 else "探测器凭证无效或已失效"
+            msg = f"[agentlens-probe] {label}（HTTP {exc.status_code}），操作已被强制阻断。"
+            err_stream.write(msg + "\n")
+            return BLOCK_EXIT_CODE, {
+                "decision": "quarantine" if exc.status_code == 403 else "refuse",
+                "refusal_message": msg,
+                "blocked_reason": str(exc),
+                "status_code": exc.status_code,
+            }
+        if config.fail_mode == "fail-closed":
+            msg = f"[agentlens-probe] 审计检测失败，按 fail-closed 阻断：{exc}"
+            err_stream.write(msg + "\n")
+            return BLOCK_EXIT_CODE, {"decision": "refuse", "refusal_message": msg}
+        return 0, {"decision": "allow", "skipped": True, "reason": f"probe_error: {exc}"}
     decision = str(result.get("decision") or "allow")
 
     if decision in BLOCKING_DECISIONS:

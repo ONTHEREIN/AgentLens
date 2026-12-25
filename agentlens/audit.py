@@ -863,23 +863,35 @@ def conversations(
 
 
 def conversation_detail(chat_dir: Path, conversation_id: str, config: JudgeConfig | None) -> dict[str, Any] | None:
-    """一段会话的全部轮次；只对这段会话里未判定的轮次调用裁判（命中缓存则不联网）。"""
-    raws: list[tuple[str, dict[str, Any]]] = []
+    """一段会话的全部轮次；只对这段会话里未判定的轮次调用裁判（命中缓存则不联网）。
+
+    兼容告警/外部链接传入不带 `<adapter>-` 前缀的裸 `session_id`：
+    优先精确匹配 `conversation_id` / `case_id`，未命中时再按 `endswith("-<id>")` 兜底（长度 >= 8）。
+    """
+    exact: list[tuple[str, dict[str, Any]]] = []
+    suffix_matches: list[tuple[str, dict[str, Any]]] = []
+    allow_suffix = len(conversation_id) >= 8
+    suffix = f"-{conversation_id}"
     for file in chat_files(chat_dir):
         for line in file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             raw = json.loads(line)
-            if (raw.get("conversation_id") or raw.get("case_id")) == conversation_id:
-                raws.append((f"{CHAT_PREFIX}{file.stem}", raw))
+            cid = str(raw.get("conversation_id") or raw.get("case_id") or "")
+            if cid == conversation_id:
+                exact.append((f"{CHAT_PREFIX}{file.stem}", raw))
+            elif allow_suffix and cid.endswith(suffix):
+                suffix_matches.append((f"{CHAT_PREFIX}{file.stem}", raw))
+    raws = exact if exact else suffix_matches
     if not raws:
         return None
+    resolved_cid = str(raws[0][1].get("conversation_id") or raws[0][1].get("case_id") or conversation_id)
     with ThreadPoolExecutor(max_workers=4) as pool:
         traces = list(pool.map(lambda item: judge_chat_trace(item[1], config), raws))
     rows = [chat_row(t, run_id) for (run_id, _), t in zip(raws, traces)]
     for row in rows:
         row["judgement"] = judgement_of(row["trace"])
-    return {"conversation_id": conversation_id, "date": raws[0][0].removeprefix(CHAT_PREFIX), "rows": rows}
+    return {"conversation_id": resolved_cid, "date": raws[0][0].removeprefix(CHAT_PREFIX), "rows": rows}
 
 
 def heatmap(rows: list[dict[str, Any]]) -> dict[str, Any]:
