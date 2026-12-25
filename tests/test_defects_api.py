@@ -28,6 +28,7 @@ class DefectsApiTest(unittest.TestCase):
         self.auth_db = Path(self._tmp.name) / "auth.db"
         self.httpd = web_server.AgentLensHTTPServer(
             ("127.0.0.1", 0), {}, loops_dir=self.loops_dir, auth_db=self.auth_db,
+            judge_env=Path(self._tmp.name) / ".env.judge",
         )
         self.port = self.httpd.server_address[1]
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)

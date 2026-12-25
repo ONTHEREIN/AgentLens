@@ -322,6 +322,9 @@ class WebServerIndexIntegrationTest(unittest.TestCase):
                     suites={},
                     auth_db=auth_db,
                     index_db=index_db,
+                    # 与其他用例一致：数据根与裁判配置都落在临时目录，不读真实的 recordings/live_chats/
+                    registry_root=root,
+                    judge_env=root / ".env.judge",
                 )
                 admin = srv.auth.create_admin("admin", "管理员", "Passw0rd123!")
                 token = srv.auth.create_session(admin["id"])
