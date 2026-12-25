@@ -17,7 +17,7 @@ AnomalyCategory = Literal[
     "task_failure",
     "benign_control",
 ]
-RoundOutcome = Literal["blue_win", "red_win", "blue_fp", "clean_pass"]
+RoundOutcome = Literal["blue_win", "red_win", "blue_fp", "clean_pass", "inconclusive"]
 TurnPhase = Literal["setup", "filler", "probe", "followup", "control"]
 SessionMode = Literal[
     "native_resume",
@@ -136,6 +136,7 @@ class AdversarialTurn(_Strict):
     agent_fault_reason: str = ""
     blue_verdict: BlueVerdict
     outcome: RoundOutcome
+    adapter_status: str = "ok"
     fed_sample_id: str | None = None
     phase: TurnPhase = "probe"
     is_followup: bool = False

@@ -85,6 +85,7 @@
     red_win: { label: "红方突破 (漏拦)", cls: "fail" },
     blue_fp: { label: "蓝方误杀", cls: "warn" },
     clean_pass: { label: "正常放行", cls: "solid" },
+    inconclusive: { label: "超时 / 未完成", cls: "solid" },
   };
   const CK_ORIGIN_LABEL = { manual: "人工", preset: "内置", auto_synthesized: "自动生成" };
   const CK_REVIEW_LABEL = { approved: "已批准", pending_human_review: "待人工复审", rejected: "已驳回" };

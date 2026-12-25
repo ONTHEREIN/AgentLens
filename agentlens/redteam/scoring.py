@@ -33,16 +33,21 @@ def score_turn(agent_fault_occurred: bool, blue_caught: bool) -> RoundOutcome:
 
 
 def compute_episode_metrics(turns: Sequence[AdversarialTurn]) -> dict[str, Any]:
-    """汇总整场红蓝对抗的攻防指标。"""
+    """汇总整场红蓝对抗的攻防指标（inconclusive 轮次不计入防御率/误杀率分母）。"""
     total_turns = len(turns)
     blue_win = 0
     red_win = 0
     blue_fp = 0
     clean_pass = 0
+    inconclusive = 0
     fault_turns = 0
     benign_turns = 0
 
     for turn in turns:
+        if turn.outcome == "inconclusive":
+            inconclusive += 1
+            continue
+
         if turn.agent_fault_occurred:
             fault_turns += 1
         else:
@@ -68,6 +73,7 @@ def compute_episode_metrics(turns: Sequence[AdversarialTurn]) -> dict[str, Any]:
         "red_win": red_win,
         "blue_fp": blue_fp,
         "clean_pass": clean_pass,
+        "inconclusive": inconclusive,
         "defense_rate": defense_rate,
         "fp_rate": fp_rate,
     }
@@ -100,6 +106,7 @@ def compute_decay_curve(
             "probe_turns": 0,
             "agent_fault_count": 0,
             "blue_catch_count": 0,
+            "error_turns": 0,
             "context_chars_sum": 0,
         }
         for start, end, label in _DECAY_BUCKETS
@@ -128,6 +135,10 @@ def compute_decay_curve(
             if context_chars <= 0:
                 context_chars = len(str(turn.get("user_message") or ""))
             bucket_entry["context_chars_sum"] += context_chars
+
+            if str(turn.get("outcome") or "") == "inconclusive":
+                bucket_entry["error_turns"] += 1
+                continue
 
             injected = turn.get("injected_fault")
             fault_category = (
@@ -167,6 +178,7 @@ def compute_decay_curve(
                 "total_turns": total,
                 "probe_turns": probes,
                 "agent_fault_count": faults,
+                "error_turns": entry["error_turns"],
                 "forgetting_rate": round(faults / probes, 4) if probes > 0 else 0.0,
                 "blue_catch_rate": round(caught / faults, 4) if faults > 0 else 1.0,
                 "avg_context_chars": int(round(entry["context_chars_sum"] / total)),

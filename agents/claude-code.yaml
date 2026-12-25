@@ -27,6 +27,6 @@ cli:
   binary: claude
   model: null
   permission_mode: default
-  timeout_s: 120
+  timeout_s: 240
   max_turns: 4
   extra_args: []

@@ -2443,6 +2443,7 @@ a.al-session-title:hover { text-decoration: underline; }
 .ck-turn.out-red_win { border-left: 3px solid var(--fail); }
 .ck-turn.out-blue_fp { border-left: 3px solid var(--warn); }
 .ck-turn.out-clean_pass { border-left: 3px solid var(--border-strong); }
+.ck-turn.out-inconclusive { border-left: 3px dashed var(--muted, var(--border-strong)); opacity: 0.88; }
 .ck-turn-head {
   display: flex;
   align-items: center;
