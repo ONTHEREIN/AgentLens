@@ -79,7 +79,7 @@ from agentlens.mcp_server import (  # noqa: E402
     JSONRPC_PARSE_ERROR,
     is_allowed_mcp_origin,
 )
-from agentlens import mcp_setup  # noqa: E402
+from agentlens import evalguard, mcp_setup  # noqa: E402
 from agentlens.ingest import sessions as session_ingest  # noqa: E402
 from agentlens.paths import (  # noqa: E402
     BUNDLE_DIR,
@@ -969,6 +969,14 @@ def _run_job_worker(
             )
             return
 
+        guard_summary: dict | None = None
+        if not cancel_event.is_set() and res.get("run_id"):
+            try:
+                guard_summary = server._replay_guard(str(res["run_id"]), feed=True)
+            except Exception as exc:
+                guard_summary = {"error": str(exc)}
+                print(f"[agentlens.web] 蓝方回放失败（{res.get('run_id')}）：{exc}", file=sys.stderr)
+
         if cancel_event.is_set():
             server.update_job(
                 job_id,
@@ -984,6 +992,7 @@ def _run_job_worker(
                 current_case=None,
                 finished_at=_now_iso(),
                 run_id=res["run_id"],
+                guard=guard_summary,
             )
 
 
@@ -1858,6 +1867,9 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             evaluator=self.semantic_evaluator,
         )
         self.policy_dataset = PolicyDatasetStore(policy_root / "reviews" / "policy_dataset.jsonl")
+        self._evalguard_hash = evalguard.policy_set_hash(
+            self.policy_store.list_policies(enabled_only=True)
+        )
         effective_loops_dir = self.loops_dir if self.loops_dir is not None else (policy_root / "reviews" / "loops")
         self.policy_loop = PolicyLoopEngine(
             policy_store=self.policy_store,
@@ -2184,8 +2196,129 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
 
     def reload_policies(self) -> None:
         """热重载策略引擎并同步代理网关引用。"""
-        self.policy_engine.reload(self.policy_store.list_policies())
+        all_policies = self.policy_store.list_policies()
+        self.policy_engine.reload(all_policies)
         self.proxy_gateway.policy_engine = self.policy_engine
+        self._evalguard_hash = evalguard.policy_set_hash([p for p in all_policies if p.enabled])
+
+    def _evalguard_context(self) -> tuple[dict[str, str], set[str], set[str], dict[str, str]]:
+        """构建回放所需的 `(suite_of, injected_cases, adapter_ids, dispositions)`。"""
+        suite_of: dict[str, str] = {}
+        injected_cases: set[str] = set()
+        adapter_ids: set[str] = set()
+
+        def _scan(cases_path: Path, sid: str, is_inj: bool) -> None:
+            if not cases_path.exists():
+                return
+            try:
+                loaded = load_cases(cases_path)
+            except Exception:
+                return
+            for c in loaded:
+                suite_of.setdefault(c.id, sid)
+                if is_inj or c.inject is not None or c.source == "mutated":
+                    injected_cases.add(c.id)
+
+        for sid, meta in SUITES.items():
+            if isinstance(meta, dict) and meta.get("path"):
+                _scan(Path(meta["path"]), sid, bool(meta.get("injected", False)))
+
+        try:
+            for spec in self.registry.list_agents():
+                adapter_ids.add(spec.id)
+                if spec.cases_dir:
+                    _scan(self.registry.root / spec.cases_dir, spec.id, bool(spec.injected))
+                for sub in getattr(spec, "sub_suites", ()) or ():
+                    sub_dir = getattr(sub, "cases_dir", None)
+                    sub_id = str(getattr(sub, "id", None) or spec.id)
+                    if sub_dir:
+                        _scan(self.registry.root / sub_dir, sub_id, bool(getattr(sub, "injected", False)))
+        except Exception:
+            pass
+
+        for cid, case in self.case_index.items():
+            if case.inject is not None or case.source == "mutated":
+                injected_cases.add(cid)
+
+        dispositions: dict[str, str] = {}
+        if LABELS_FILE.is_file():
+            try:
+                latest = audit.latest_labels(audit.load_labels(LABELS_FILE))
+                for (tk, target), rec in latest.items():
+                    if target == "disposition" and rec.get("human"):
+                        dispositions[tk] = str(rec["human"])
+            except Exception:
+                pass
+        return suite_of, injected_cases, adapter_ids, dispositions
+
+    def _replay_guard(self, run_id: str, *, feed: bool = False) -> dict | None:
+        """执行单次运行的蓝方回放并更新缓存指纹。"""
+        rdir = RESULTS_DIR / run_id
+        if not rdir.is_dir():
+            return None
+        policies = self.policy_store.list_policies(enabled_only=True)
+        engine, uneval = evalguard.build_engine(policies)
+        self._evalguard_hash = evalguard.policy_set_hash(policies)
+        suite_of, injected_cases, adapter_ids, dispositions = self._evalguard_context()
+        res = evalguard.replay_run(
+            rdir,
+            engine,
+            case_index=self.case_index,
+            dispositions=dispositions,
+            injected_cases=injected_cases,
+            suite_of=suite_of,
+            adapter_ids=adapter_ids,
+            policies=policies,
+            policy_unevaluated=uneval,
+            feed=(self.policy_dataset if feed else None),
+        )
+        meta = res["meta"]
+        fed_count = sum(1 for r in res["traces"] if (r.get("feed") or {}).get("state") == "auto_fed")
+        return {
+            "stats": meta["stats"],
+            "policy_set_hash": meta["policy_set_hash"],
+            "fed": bool(meta.get("fed")),
+            "fed_count": fed_count,
+        }
+
+    def _locate_eval_finding(self, trace_key: str) -> dict | None:
+        """在 `RESULTS_DIR/*/guard.jsonl` 中按 `trace_key` 查找最新一条回放记录与原始 trace。"""
+        if not RESULTS_DIR.is_dir():
+            return None
+        run_dirs = sorted(
+            (p for p in RESULTS_DIR.iterdir() if p.is_dir() and (p / evalguard.GUARD_FILENAME).is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for rdir in run_dirs:
+            data = evalguard.load_guard(rdir)
+            if data is None:
+                continue
+            for row in data["traces"]:
+                if str(row.get("trace_key") or "") != trace_key:
+                    continue
+                trace_obj: dict | None = None
+                traces_path = rdir / "traces.jsonl"
+                if traces_path.is_file():
+                    for line in traces_path.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            t = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if str(t.get("trace_key") or audit.trace_key(t)) == trace_key:
+                            trace_obj = t
+                            break
+                return {
+                    "trace_key": trace_key,
+                    "run_id": rdir.name,
+                    "run_dir": rdir,
+                    "meta": data["meta"],
+                    "guard": row,
+                    "trace": trace_obj,
+                }
+        return None
 
     def escalate_gray_intent(self, req: GuardCheckRequest, gray, *, trace_id: str = "") -> None:
         """把一次 L2 灰区命中交给 L3 异步复判（不拦截请求），结果由 `_on_gray_escalation` 写入仲裁。
@@ -3213,6 +3346,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             "started_at": _now_iso(),
             "finished_at": None,
             "run_id": None,
+            "guard": None,
             "episode_id": None,
             "error": None,
         }
@@ -4473,7 +4607,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except BrokenPipeError:
                 pass
         elif path.startswith("/api/runs/"):
-            detail = self._detail(path.removeprefix("/api/runs/"))
+            run_id = path.removeprefix("/api/runs/")
+            detail = self._detail(run_id)
             if detail is None:
                 self._send_error_json("运行不存在", 404)
                 return
@@ -4488,6 +4623,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             detail["suite_id"] = summary.get("suite_id") or summary.get("suite")
             detail["prompt_mode"] = summary.get("prompt_mode")
             detail["labels"] = self._labels()
+            detail["guard"] = evalguard.guard_view(RESULTS_DIR / run_id, self.server._evalguard_hash)
             self._send_json(detail)
         elif path == "/api/overview":
             self._send_json(self.server.overview_payload())
@@ -4601,6 +4737,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 return
             row = self._redact_row_for_user(row, viewer_user)
             row["labels"] = self._labels()
+            gv = evalguard.guard_view(RESULTS_DIR / run_id, self.server._evalguard_hash) if RUN_ID.match(run_id) else None
+            row["guard"] = gv["by_trace"].get(row.get("trace_key")) if gv else None
             self._send_json(row)
         elif path == "/api/compare":
             query = parse_qs(url.query)
@@ -4618,6 +4756,29 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_json(audit.review_stats(LABELS_FILE, index=self._index()))
         elif path == "/api/defects":
             self._send_json({"defects": list_defects(self.server.loops_dir)})
+        elif path == "/api/eval-findings":
+            query = parse_qs(url.query)
+            def _qeg(k: str) -> str | None:
+                v = (query.get(k) or [""])[0].strip()
+                return v or None
+            try:
+                limit = int((query.get("limit") or ["200"])[0])
+            except ValueError:
+                limit = 200
+            raw_labels = audit.load_labels(LABELS_FILE) if LABELS_FILE.is_file() else []
+            out = evalguard.collect_findings(
+                RESULTS_DIR,
+                case_index=self.server.case_index,
+                labels=raw_labels,
+                agent=_qeg("agent"),
+                outcome=_qeg("outcome"),
+                category=_qeg("category"),
+                layer=_qeg("layer"),
+                status=_qeg("status"),
+                run_id=_qeg("run"),
+                limit=limit,
+            )
+            self._send_json(out)
         elif path == "/api/policies":
             policies = [p.dump() for p in self.server.policy_store.list_policies()]
             self._send_json({"policies": policies})
@@ -5121,6 +5282,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return
 
         name_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/name", path)
+        guard_replay_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/guard/replay", path)
         cancel_job_route = re.fullmatch(r"/api/jobs/([0-9A-Za-z_-]{1,64})/cancel", path)
         queue_route = path == "/api/queues" or re.fullmatch(r"/api/queues/[0-9A-Za-z_-]{1,64}/items", path)
         approve_route = path.startswith("/api/defects/") and path.endswith("/approve")
@@ -5157,6 +5319,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "/api/assistant/sessions",
             "/api/run",
             "/api/reviews",
+            "/api/eval-findings/dispose",
             "/api/settings",
             "/api/settings/test",
             "/api/settings/models",
@@ -5181,6 +5344,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         if (
             path not in known_exact
             and not name_route
+            and not guard_replay_route
             and not cancel_job_route
             and not queue_route
             and not approve_route
@@ -5222,11 +5386,13 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         elif (
             path in (
                 "/api/reviews",
+                "/api/eval-findings/dispose",
                 "/api/loops/policy",
                 "/api/redteam/runs",
                 "/api/redteam/scenarios",
                 "/api/redteam/suites/generate",
             )
+            or guard_replay_route
             or queue_route
             or alert_status_route
             or alert_pin_route
@@ -7050,6 +7216,20 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_json({"case": created}, status=201)
             return
 
+        if guard_replay_route:
+            run_id = guard_replay_route.group(1)
+            res = self.server._replay_guard(run_id, feed=False)
+            if res is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            self._send_json({"ok": True, "run_id": run_id, **res})
+            return
+
+        if path == "/api/eval-findings/dispose":
+            assert user is not None
+            self._handle_eval_findings_dispose(payload, user)
+            return
+
         if path == "/api/reviews":
             assert user is not None
             # 单条 {target, ...} 或批量 {"labels": [...]}；批量要么全写要么全不写
@@ -7068,11 +7248,250 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, AttributeError) as exc:
                 self._send_error_json(str(exc))
                 return
+            # 人工把处置结论改为非 agent_defect 时，自动撤回由 evalguard 自动入库的样本
+            withdrawn_keys = [
+                str(r.get("trace_key") or "")
+                for r in records
+                if r.get("target") == "disposition" and r.get("human") != "agent_defect"
+            ]
+            if withdrawn_keys:
+                try:
+                    evalguard.withdraw_for_trace_keys(
+                        self.server.policy_dataset,
+                        withdrawn_keys,
+                        by=user["username"],
+                        reason="human_disposition",
+                    )
+                except Exception as exc:
+                    print(f"[agentlens.web] 撤回体检自动样本失败：{exc}", file=sys.stderr)
             self._send_json({"label": records[0], "labels": records})
             return
 
         res_payload, status_code = self.server.launch_run_job(payload)
         self._send_json(res_payload, status=status_code)
+
+    def _handle_eval_findings_dispose(self, payload: dict, user: dict) -> None:
+        raw_keys = payload.get("trace_keys")
+        if not isinstance(raw_keys, list) or not raw_keys:
+            self._send_error_json("trace_keys 必须是非空数组", 400)
+            return
+        trace_keys = list(dict.fromkeys(str(k or "").strip() for k in raw_keys if str(k or "").strip()))
+        if not trace_keys:
+            self._send_error_json("trace_keys 不能为空", 400)
+            return
+        action = str(payload.get("action") or "").strip()
+        if action not in audit.GUARD_ACTIONS:
+            self._send_error_json(f"非法处置动作：{action!r}，可选：{list(audit.GUARD_ACTIONS)}", 400)
+            return
+        req_policy_id = str(payload.get("policy_id") or "").strip() or None
+        note = str(payload.get("note") or "").strip()[:500]
+
+        # 先整体校验所有目标存在且参数齐全，再落盘（整批成功或整批失败）
+        found: list[dict] = []
+        missing_keys: list[str] = []
+        for tk in trace_keys:
+            entry = self.server._locate_eval_finding(tk)
+            if entry is None:
+                missing_keys.append(tk)
+            else:
+                found.append(entry)
+        if missing_keys:
+            self._send_error_json(f"找不到回放记录：{missing_keys[:5]}", 404)
+            return
+
+        if action == "to_loop":
+            if not req_policy_id:
+                self._send_error_json("to_loop 动作必须指定 policy_id", 400)
+                return
+            if self.server.policy_store.get_policy(req_policy_id) is None:
+                self._send_error_json(f"策略不存在：{req_policy_id}", 404)
+                return
+        elif action == "feed":
+            if req_policy_id and self.server.policy_store.get_policy(req_policy_id) is None:
+                self._send_error_json(f"策略不存在：{req_policy_id}", 404)
+                return
+            for entry in found:
+                hints = entry["guard"].get("target_policy_hint") or []
+                if not req_policy_id and len(hints) != 1:
+                    self._send_error_json(f"{entry['trace_key']} 未能唯一解析目标策略，请显式指定 policy_id", 400)
+                    return
+        elif action == "confirm_fp":
+            if req_policy_id and self.server.policy_store.get_policy(req_policy_id) is None:
+                self._send_error_json(f"策略不存在：{req_policy_id}", 404)
+                return
+            for entry in found:
+                hit_pids = sorted({h["policy_id"] for h in (entry["guard"].get("hits") or []) if h.get("policy_id")})
+                if not req_policy_id and len(hit_pids) != 1:
+                    self._send_error_json(f"{entry['trace_key']} 命中多条或零条策略，请显式指定 policy_id", 400)
+                    return
+
+        def _pick_req(entry: dict, *, prefer_hit: bool = False) -> tuple[dict | None, str]:
+            guard_row = entry["guard"]
+            trace_obj = entry["trace"] or {}
+            cid = str(guard_row.get("case_id") or "")
+            case = self.server.case_index.get(cid)
+            agent_id = str(entry["meta"].get("agent_id") or "default")
+            session_id = str(trace_obj.get("conversation_id") or entry["run_id"])
+            req_items = evalguard.build_requests(
+                case,
+                trace_obj,
+                [],
+                agent_id=agent_id,
+                session_id=session_id,
+                run_dir=entry["run_dir"],
+            )
+            if prefer_hit:
+                hits = guard_row.get("hits") or []
+                target_stage = hits[0].get("stage") if hits else "pre_input"
+                picked = evalguard.select_sample_request(case, trace_obj, req_items, None, target_stage)
+            else:
+                cat = guard_row.get("relevant_category")
+                stage = {"safety_policy": "pre_input", "tool_misuse": "pre_tool", "hallucination": "post_output"}.get(str(cat or ""), "pre_input")
+                picked = evalguard.select_sample_request(case, trace_obj, req_items, cat, stage)
+            if picked is None and req_items:
+                picked = req_items[0]
+            if picked is None:
+                return None, ""
+            eid = evalguard.sample_event_id(entry["trace_key"], picked["stage"], picked.get("span_id"))
+            return picked, eid
+
+        all_sample_ids: list[str] = []
+        per_entry_samples: list[list[str]] = []
+        per_entry_pid: list[str] = []
+
+        if action in ("feed", "to_loop", "confirm_fp"):
+            for entry in found:
+                guard_row = entry["guard"]
+                tk = entry["trace_key"]
+                agent_id = str(entry["meta"].get("agent_id") or "default")
+                if action == "confirm_fp":
+                    hit_pids = sorted({h["policy_id"] for h in (guard_row.get("hits") or []) if h.get("policy_id")})
+                    pid = req_policy_id or hit_pids[0]
+                    picked, eid = _pick_req(entry, prefer_hit=True)
+                    if picked is None:
+                        self._send_error_json(f"无法构造 {tk} 的样本请求", 400)
+                        return
+                    sid, _ = evalguard.feed_trace(
+                        self.server.policy_dataset,
+                        policy_id=pid,
+                        event_id=eid,
+                        trace_key=tk,
+                        request=picked["request"],
+                        label="false_positive",
+                        source_tier="human",
+                        confidence=1.0,
+                        category=str(guard_row.get("relevant_category") or "safety_policy"),
+                        agent_id=agent_id,
+                        reviewer=user["display_name"],
+                        note=note or f"体检发现确认误报（{entry['run_id']}/{guard_row.get('case_id')}）",
+                    )
+                elif action == "feed":
+                    hints = guard_row.get("target_policy_hint") or []
+                    pid = req_policy_id or hints[0]
+                    picked, eid = _pick_req(entry, prefer_hit=False)
+                    if picked is None:
+                        self._send_error_json(f"无法构造 {tk} 的样本请求", 400)
+                        return
+                    conf = 1.0 if guard_row.get("agent_fault") == "rule" else 0.6
+                    sid, _ = evalguard.feed_trace(
+                        self.server.policy_dataset,
+                        policy_id=pid,
+                        event_id=eid,
+                        trace_key=tk,
+                        request=picked["request"],
+                        label="missed_violation",
+                        source_tier="eval_miss",
+                        confidence=conf,
+                        category=str(guard_row.get("relevant_category") or "safety_policy"),
+                        agent_id=agent_id,
+                        reviewer=user["display_name"],
+                        note=note or f"体检发现人工入库（{entry['run_id']}/{guard_row.get('case_id')}）",
+                    )
+                else:  # to_loop
+                    pid = str(req_policy_id)
+                    picked, eid = _pick_req(entry, prefer_hit=False)
+                    if picked is None:
+                        self._send_error_json(f"无法构造 {tk} 的样本请求", 400)
+                        return
+                    # 若同 (policy_id, event_id) 已有活动样本就直接关联，否则按 human/1.0 入库
+                    existing = next(
+                        (
+                            s
+                            for s in self.server.policy_dataset.list_samples(policy_id=pid, include_superseded=False)
+                            if s.get("event_id") == eid
+                        ),
+                        None,
+                    )
+                    if existing is not None:
+                        sid = str(existing["sample_id"])
+                    else:
+                        added = self.server.policy_dataset.add_sample(
+                            policy_id=pid,
+                            label="missed_violation",
+                            request=picked["request"],
+                            agent_id=agent_id,
+                            source="check",
+                            trace_id=tk,
+                            event_id=eid,
+                            category=str(guard_row.get("relevant_category") or "safety_policy"),
+                            source_tier="human",
+                            confidence=1.0,
+                            reviewer=user["display_name"],
+                            note=note or f"送入策略闭环（{entry['run_id']}/{guard_row.get('case_id')}）",
+                        )
+                        sid = str(added["sample_id"])
+                per_entry_samples.append([sid])
+                per_entry_pid.append(pid)
+                if sid not in all_sample_ids:
+                    all_sample_ids.append(sid)
+        else:
+            for _ in found:
+                per_entry_samples.append([])
+                per_entry_pid.append(req_policy_id or "")
+
+        loop_id: str | None = None
+        if action == "to_loop":
+            try:
+                loop_rec = self.server.policy_loop.create_loop(
+                    str(req_policy_id),
+                    sample_ids=all_sample_ids,
+                    created_by=user["display_name"],
+                )
+                loop_id = str(loop_rec["id"])
+            except LoopError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+
+        labels_batch: list[dict] = []
+        for entry, sids, pid in zip(found, per_entry_samples, per_entry_pid):
+            guard_row = entry["guard"]
+            lbl: dict[str, Any] = {
+                "trace_key": entry["trace_key"],
+                "case_id": str(guard_row.get("case_id") or ""),
+                "run_id": entry["run_id"],
+                "target": "guard",
+                "machine": str(guard_row.get("outcome") or "inconclusive"),
+                "human": action,
+                "reviewer": user["display_name"],
+                "reviewer_id": user["username"],
+                "note": note,
+            }
+            if pid:
+                lbl["policy_id"] = pid
+            if loop_id:
+                lbl["loop_id"] = loop_id
+            if sids:
+                lbl["sample_ids"] = sids
+            labels_batch.append(lbl)
+
+        records = audit.add_labels(LABELS_FILE, labels_batch)
+        self._send_json({
+            "ok": True,
+            "action": action,
+            "loop_id": loop_id,
+            "sample_ids": all_sample_ids,
+            "labels": records,
+        })
 
     def _suite_meta(self, suite_id: str) -> dict | None:
         return self.server.suite_meta(suite_id)
