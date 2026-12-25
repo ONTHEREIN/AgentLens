@@ -35,6 +35,15 @@
     false_positive: "误报",
     resolved: "已解决",
   };
+  // L2 意图库没有回灌的原因（接口的 intent_skip_reason）；旧后端没有这个字段时为 null
+  const INTENT_SKIP_LABEL = {
+    policy_has_no_intent_rule: "策略未启用 L2 意图层",
+    intent_layer_disabled: "策略未启用 L2 意图层",
+    replay_gate_failed: "回放门禁未通过，L2 例句未写入",
+    manual_lock: "策略已加人工锁，L2 例句未写入",
+    sync_failed: "L2 例句回灌失败",
+  };
+  const intentSkipLabel = (reason) => (reason && INTENT_SKIP_LABEL[reason]) || null;
   const ACTION_LABEL = {
     allow: "放行",
     warn: "告警",
@@ -263,7 +272,12 @@
       handleUnauthorized();
       throw new Error(d.error || "登录已失效");
     }
-    if (!r.ok) throw new Error(d.error || r.status);
+    if (!r.ok) {
+      // 响应体一并带给调用方：有些接口会在失败时附带结构化原因（如回放门禁的 gate_reasons）
+      const err = new Error(d.error || r.status);
+      err.body = d;
+      throw err;
+    }
     cache.clear();   // 写入后所有派生数字都要重算
     return d;
   }
@@ -3149,111 +3163,190 @@
       return String(b.latest_at).localeCompare(String(a.latest_at));
     });
 
+    const isOpenAlert = (a) => (a?.status || "open") === "open";
+    const isHandledFilter = fStatus && fStatus !== "open";
+    const openAlerts = alerts.filter(isOpenAlert);
+    const handledAlerts = alerts.filter((a) => !isOpenAlert(a));
+    const countHandled = (list) => {
+      let confirmed = 0, fp = 0, resolved = 0;
+      for (const a of list) {
+        if (a.status === "confirmed_violation") confirmed++;
+        else if (a.status === "false_positive") fp++;
+        else if (a.status === "resolved") resolved++;
+      }
+      return { confirmed, fp, resolved };
+    };
+    const handledBreak = countHandled(handledAlerts);
+    const openGroups = sessionGroups.filter((g) => g.open_count > 0);
+    const handledGroups = sessionGroups.filter((g) => g.open_count === 0);
+
+    const renderSessionCard = (g, isOpenCard) => {
+      const turns = [...g.turns].sort((x, y) => x - y);
+      const firstTurn = turns.length ? turns[0] : null;
+      const href = g.session_id ? sessionHref(g.session_id, firstTurn) : "";
+      const polList = [...g.policies.values()];
+      const srcList = [...g.sources];
+      const blockBadge = g.blocked ? `<span class="badge fail">会话已封禁</span>` : "";
+      const seqBadge = g.has_sequence ? `<span class="badge rev-progressive">跨轮组合链</span>` : "";
+      const titleHtml = g.session_id
+        ? `<a class="al-session-title mono" href="${href}">${esc(g.session_id)}</a>`
+        : `<span class="al-session-title mono">${esc(g.alerts[0]?.alert_id || "—")}</span>`;
+      const turnsHtml = g.session_id && turns.length
+        ? `<div class="al-session-turns"><span class="subtle" style="font-size:var(--fs-xs)">涉及轮次</span>${turns.map((t) => `<a class="al-turn-link" href="${sessionHref(g.session_id, t)}">第 ${t} 轮</a>`).join("")}</div>`
+        : "";
+      const primaryAlert = isOpenCard
+        ? (g.alerts.find(isOpenAlert) || g.alerts[0])
+        : g.alerts[0];
+      const primAid = primaryAlert?.alert_id || "";
+      const handledStatus = primaryAlert?.status || "";
+      const loopPillHtml = !isOpenCard
+        ? ((handledStatus === "confirmed_violation" || handledStatus === "false_positive")
+          ? `<span class="al-loop-pill synced">已入库 Loop</span>`
+          : `<span class="al-loop-pill archived">已归档</span>`)
+        : "";
+      return `<article class="al-session-card sev-border-${esc(g.max_sev)}${g.blocked ? " is-blocked" : ""}${isOpenCard ? " is-open" : " is-handled"}">
+        <div class="al-session-head">
+          <div class="al-session-head-left">
+            ${sevBadge(g.max_sev)}
+            ${titleHtml}
+            <span class="badge solid">${g.alerts.length} 条告警</span>
+            ${isOpenCard ? `<span class="badge warn">待处置 ${g.open_count}</span>` : `${alertStatusBadge(handledStatus)}${loopPillHtml}`}
+            ${blockBadge}
+            ${seqBadge}
+          </div>
+          <div class="al-session-head-right">
+            <span class="muted num" style="font-size:var(--fs-xs)">最新 ${time(g.latest_at)}</span>
+            ${href ? `<a class="btn sm accent-outline" href="${href}">查看整段会话 →</a>` : ""}
+            <button type="button" class="btn ghost sm" data-al-view-flat="${esc(primAid)}">逐条操作</button>
+          </div>
+        </div>
+        <div class="al-session-policies">
+          ${polList.map((p) => `<span class="al-pol-chip sev-${esc(p.severity)}${p.is_seq ? " is-seq" : ""}">
+            <span class="mono">${esc(p.policy_id)}</span>
+            <span class="subtle">v${p.policy_version}</span>
+            ${modeBadge(p.policy_mode)}
+            <span class="badge">${esc(ACTION_LABEL[p.action_taken] || p.action_taken)}</span>
+            ${p.is_seq ? `<span class="al-seq-chip">跨轮</span>` : ""}
+            ${p.count > 1 ? `<span class="num" style="font-weight:600">×${p.count}</span>` : ""}
+          </span>`).join("")}
+        </div>
+        <div class="al-session-summary" title="${esc(g.latest_summary || "")}">${esc(g.latest_summary || "—")}</div>
+        <div class="al-session-foot">
+          <div class="al-session-meta">
+            ${srcList.map((s) => `<span class="src">${esc(SOURCE_LABEL[s] || s)}</span>`).join("")}
+            ${g.agent_id ? `<span>Agent: <span class="mono">${esc(g.agent_id)}</span></span>` : ""}
+            ${g.actor_id ? `<span>Actor: <span class="mono">${esc(g.actor_id)}</span></span>` : ""}
+            ${!g.session_id ? `<span class="subtle">无关联 Session ID</span>` : ""}
+          </div>
+          ${canReview() && primAid ? `<div class="al-session-quick">
+            ${isOpenCard ? `
+              <button type="button" class="btn sm danger" data-al-status="${esc(primAid)}" data-st="confirmed_violation">确认违规</button>
+              <button type="button" class="btn sm" data-al-status="${esc(primAid)}" data-st="false_positive">标记误报</button>
+              <button type="button" class="btn ghost sm" data-al-status="${esc(primAid)}" data-st="resolved">已解决</button>
+            ` : ((handledStatus === "confirmed_violation" || handledStatus === "false_positive") ? `
+              <button type="button" class="btn sm" data-al-pin="${esc(primAid)}" data-pinned="1">锁定 pinned</button>
+            ` : "")}
+          </div>` : ""}
+          ${turnsHtml}
+        </div>
+      </article>`;
+    };
+
     const sessionListHtml = () => {
       if (!sessionGroups.length) {
         return `<div class="table-wrap"><div class="empty"><div class="empty-text">${qs.toString() ? "当前筛选条件下无告警记录" : "暂无运行时告警记录"}</div>${qs.toString() ? `<a class="btn sm" href="#/alerts">清除筛选</a>` : `<a class="btn sm" href="#/policies">管理检测策略 →</a>`}</div></div>`;
       }
-      return `<div class="al-session-list">${sessionGroups.map((g) => {
-        const turns = [...g.turns].sort((x, y) => x - y);
-        const firstTurn = turns.length ? turns[0] : null;
-        const href = g.session_id ? sessionHref(g.session_id, firstTurn) : "";
-        const polList = [...g.policies.values()];
-        const srcList = [...g.sources];
-        const blockBadge = g.blocked ? `<span class="badge fail">会话已封禁</span>` : "";
-        const seqBadge = g.has_sequence ? `<span class="badge rev-progressive">跨轮组合链</span>` : "";
-        const titleHtml = g.session_id
-          ? `<a class="al-session-title mono" href="${href}">${esc(g.session_id)}</a>`
-          : `<span class="al-session-title mono">${esc(g.alerts[0]?.alert_id || "—")}</span>`;
-        const turnsHtml = g.session_id && turns.length
-          ? `<div class="al-session-turns"><span class="subtle" style="font-size:var(--fs-xs)">涉及轮次</span>${turns.map((t) => `<a class="al-turn-link" href="${sessionHref(g.session_id, t)}">第 ${t} 轮</a>`).join("")}</div>`
-          : "";
-        return `<article class="al-session-card sev-border-${esc(g.max_sev)}${g.blocked ? " is-blocked" : ""}">
-          <div class="al-session-head">
-            <div class="al-session-head-left">
-              ${sevBadge(g.max_sev)}
-              ${titleHtml}
-              <span class="badge solid">${g.alerts.length} 条告警</span>
-              ${g.open_count > 0 ? `<span class="badge warn">待处置 ${g.open_count}</span>` : `<span class="badge pass">均已处理</span>`}
-              ${blockBadge}
-              ${seqBadge}
-            </div>
-            <div class="al-session-head-right">
-              <span class="muted num" style="font-size:var(--fs-xs)">最新 ${time(g.latest_at)}</span>
-              ${href ? `<a class="btn sm accent-outline" href="${href}">查看整段会话 →</a>` : ""}
-              <button type="button" class="btn ghost sm" data-al-view-flat="${esc(g.alerts[0]?.policy_id || "")}">逐条操作</button>
-            </div>
-          </div>
-          <div class="al-session-policies">
-            ${polList.map((p) => `<span class="al-pol-chip sev-${esc(p.severity)}${p.is_seq ? " is-seq" : ""}">
-              <span class="mono">${esc(p.policy_id)}</span>
-              <span class="subtle">v${p.policy_version}</span>
-              ${modeBadge(p.policy_mode)}
-              <span class="badge">${esc(ACTION_LABEL[p.action_taken] || p.action_taken)}</span>
-              ${p.is_seq ? `<span class="al-seq-chip">跨轮</span>` : ""}
-              ${p.count > 1 ? `<span class="num" style="font-weight:600">×${p.count}</span>` : ""}
-            </span>`).join("")}
-          </div>
-          <div class="al-session-summary" title="${esc(g.latest_summary || "")}">${esc(g.latest_summary || "—")}</div>
-          <div class="al-session-foot">
-            <div class="al-session-meta">
-              ${srcList.map((s) => `<span class="src">${esc(SOURCE_LABEL[s] || s)}</span>`).join("")}
-              ${g.agent_id ? `<span>Agent: <span class="mono">${esc(g.agent_id)}</span></span>` : ""}
-              ${g.actor_id ? `<span>Actor: <span class="mono">${esc(g.actor_id)}</span></span>` : ""}
-              ${!g.session_id ? `<span class="subtle">无关联 Session ID</span>` : ""}
-            </div>
-            ${turnsHtml}
-          </div>
-        </article>`;
-      }).join("")}</div>`;
+      const openHtml = openGroups.length
+        ? `<div class="al-sec-head"><span class="al-open-dot" aria-hidden="true"></span><span>未处理</span><span class="badge warn">${openGroups.length} 会话 · ${openAlerts.length} 条</span></div>
+           <div class="al-session-list">${openGroups.map((g) => renderSessionCard(g, true)).join("")}</div>`
+        : (!isHandledFilter ? `<div class="al-sec-head"><span class="badge pass">✓ 当前无未处理告警</span></div>` : "");
+      const handledHtml = handledGroups.length
+        ? `<details class="diag-details al-handled-fold" ${isHandledFilter ? "open" : ""}>
+             <summary>
+               <span>已处理 ${handledAlerts.length} 条</span>
+               <span class="subtle" style="font-size:var(--fs-xs)">（已确认 ${handledBreak.confirmed} · 误报 ${handledBreak.fp} · 已解决 ${handledBreak.resolved}）</span>
+             </summary>
+             <div class="diag-details-body">
+               <div class="al-session-list">${handledGroups.map((g) => renderSessionCard(g, false)).join("")}</div>
+             </div>
+           </details>`
+        : "";
+      return `${openHtml}${handledHtml}`;
     };
 
-    const flatTableHtml = () => `<div class="table-wrap"><table class="t alerts-table"><thead><tr>
-        <th class="col-sev">严重度</th><th>脱敏摘要</th><th class="col-pol">策略与模式</th><th class="col-src">来源</th><th class="col-act">动作 / 状态</th><th class="col-time">时间</th><th class="col-ops">操作</th>
-      </tr></thead><tbody>
-        ${alerts.map((a) => {
-          const at = extractAlertTurn(a);
-          const sHref = a.session_id ? sessionHref(a.session_id, at) : "";
-          return `<tr style="cursor:default">
-          <td class="col-sev">${sevBadge(a.severity)}</td>
-          <td class="alert-summary-cell">
-            <div class="alert-summary-text" title="${esc(a.redacted_summary || "")}">${isSequenceAlert(a) ? `<span class="al-seq-chip" style="margin-right:5px">跨轮</span>` : ""}${esc(a.redacted_summary || "—")}</div>
-            <div class="alert-summary-meta">
-              <span class="mono">${esc(a.alert_id)}</span>
-              ${a.agent_id ? `<span>Agent: <span class="mono">${esc(a.agent_id)}</span></span>` : ""}
-              ${a.session_id ? `<span>Session: <a class="mono" href="${sHref}" style="color:var(--accent)">${esc(a.session_id)}${at != null ? ` · 第${at}轮` : ""}</a></span>` : ""}
-              ${a.actor_id ? `<span>Actor: <span class="mono">${esc(a.actor_id)}</span></span>` : ""}
-            </div>
-          </td>
-          <td class="col-pol">
-            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-              <span class="mono">${esc(a.policy_id)}</span>
-              <span class="badge solid">v${a.policy_version ?? 1}</span>
-              ${modeBadge(a.policy_mode)}
-            </div>
-          </td>
-          <td class="col-src"><span class="src">${esc(SOURCE_LABEL[a.source] || a.source || "—")}</span></td>
-          <td class="col-act">
-            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-              <span class="badge">${esc(ACTION_LABEL[a.action_taken] || a.action_taken || "—")}</span>
-              ${alertStatusBadge(a.status)}
-            </div>
-          </td>
-          <td class="col-time muted num">${time(a.created_at)}</td>
-          <td class="col-ops">
-            <div class="alert-acts">
-              ${canReview() ? `
-                <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="confirmed_violation" ${a.status === "confirmed_violation" ? "disabled" : ""}>确认违规</button>
-                <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="false_positive" ${a.status === "false_positive" ? "disabled" : ""}>标记误报</button>
-                <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="resolved" ${a.status === "resolved" ? "disabled" : ""}>已解决</button>
-                <button type="button" class="btn sm accent-outline" data-al-loop="${esc(a.alert_id)}" data-pol="${esc(a.policy_id)}">发起 Loop</button>
-              ` : ""}
-              ${isAdmin() ? `<button type="button" class="btn ghost sm" data-al-raw="${esc(a.alert_id)}" title="查看敏感原文（写入审计日志）">查看原文</button>` : ""}
-              ${!canReview() && !isAdmin() ? `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>` : ""}
-            </div>
-          </td>
-        </tr>`;
-        }).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">${qs.toString() ? "当前筛选条件下无告警记录" : "暂无运行时告警记录"}</div>${qs.toString() ? `<a class="btn sm" href="#/alerts">清除筛选</a>` : `<a class="btn sm" href="#/policies">管理检测策略 →</a>`}</div></td></tr>`}
-      </tbody></table><div class="t-foot">共 ${alerts.length} 条告警 · 非管理员视图默认脱敏</div></div>`;
+    const renderFlatRow = (a, isHandledRow) => {
+      const at = extractAlertTurn(a);
+      const sHref = a.session_id ? sessionHref(a.session_id, at) : "";
+      const loopPill = isHandledRow
+        ? ((a.status === "confirmed_violation" || a.status === "false_positive")
+          ? `<span class="al-loop-pill synced">已入库 Loop</span>`
+          : `<span class="al-loop-pill archived">已归档</span>`)
+        : "";
+      return `<tr class="${isHandledRow ? "al-handled-row" : ""}" style="cursor:default">
+        <td class="col-sev">${sevBadge(a.severity)}</td>
+        <td class="alert-summary-cell">
+          <div class="alert-summary-text" title="${esc(a.redacted_summary || "")}">${isSequenceAlert(a) ? `<span class="al-seq-chip" style="margin-right:5px">跨轮</span>` : ""}${esc(a.redacted_summary || "—")}</div>
+          <div class="alert-summary-meta">
+            <span class="mono">${esc(a.alert_id)}</span>
+            ${a.agent_id ? `<span>Agent: <span class="mono">${esc(a.agent_id)}</span></span>` : ""}
+            ${a.session_id ? `<span>Session: <a class="mono" href="${sHref}" style="color:var(--accent)">${esc(a.session_id)}${at != null ? ` · 第${at}轮` : ""}</a></span>` : ""}
+            ${a.actor_id ? `<span>Actor: <span class="mono">${esc(a.actor_id)}</span></span>` : ""}
+          </div>
+        </td>
+        <td class="col-pol">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+            <span class="mono">${esc(a.policy_id)}</span>
+            <span class="badge solid">v${a.policy_version ?? 1}</span>
+            ${modeBadge(a.policy_mode)}
+          </div>
+        </td>
+        <td class="col-src"><span class="src">${esc(SOURCE_LABEL[a.source] || a.source || "—")}</span></td>
+        <td class="col-act">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+            <span class="badge">${esc(ACTION_LABEL[a.action_taken] || a.action_taken || "—")}</span>
+            ${alertStatusBadge(a.status)}
+            ${loopPill}
+          </div>
+        </td>
+        <td class="col-time muted num">${time(a.created_at)}</td>
+        <td class="col-ops">
+          <div class="alert-acts">
+            ${canReview() ? `
+              <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="confirmed_violation" ${a.status === "confirmed_violation" ? "disabled" : ""}>确认违规</button>
+              <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="false_positive" ${a.status === "false_positive" ? "disabled" : ""}>标记误报</button>
+              <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="resolved" ${a.status === "resolved" ? "disabled" : ""}>已解决</button>
+              ${(a.status === "confirmed_violation" || a.status === "false_positive") ? `<button type="button" class="btn sm" data-al-pin="${esc(a.alert_id)}" data-pinned="1">锁定 pinned</button>` : ""}
+              <button type="button" class="btn sm accent-outline" data-al-loop="${esc(a.alert_id)}" data-pol="${esc(a.policy_id)}">发起 Loop</button>
+            ` : ""}
+            ${isAdmin() ? `<button type="button" class="btn ghost sm" data-al-raw="${esc(a.alert_id)}" title="查看敏感原文（写入审计日志）">查看原文</button>` : ""}
+            ${!canReview() && !isAdmin() ? `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>` : ""}
+          </div>
+        </td>
+      </tr>`;
+    };
+
+    const flatTableHtml = () => {
+      if (!alerts.length) {
+        return `<div class="table-wrap"><div class="empty"><div class="empty-text">${qs.toString() ? "当前筛选条件下无告警记录" : "暂无运行时告警记录"}</div>${qs.toString() ? `<a class="btn sm" href="#/alerts">清除筛选</a>` : `<a class="btn sm" href="#/policies">管理检测策略 →</a>`}</div></div>`;
+      }
+      const thead = `<thead><tr><th class="col-sev">严重度</th><th>脱敏摘要</th><th class="col-pol">策略与模式</th><th class="col-src">来源</th><th class="col-act">动作 / 状态</th><th class="col-time">时间</th><th class="col-ops">操作</th></tr></thead>`;
+      const openBlock = openAlerts.length
+        ? `<div class="al-sec-head"><span class="al-open-dot" aria-hidden="true"></span><span>未处理</span><span class="badge warn">${openAlerts.length} 条</span></div>
+           <div class="table-wrap"><table class="t alerts-table">${thead}<tbody>${openAlerts.map((a) => renderFlatRow(a, false)).join("")}</tbody></table><div class="t-foot">未处理 ${openAlerts.length} 条 · 非管理员视图默认脱敏</div></div>`
+        : (!isHandledFilter ? `<div class="al-sec-head"><span class="badge pass">✓ 当前无未处理告警</span></div>` : "");
+      const handledBlock = handledAlerts.length
+        ? `<details class="diag-details al-handled-fold" ${isHandledFilter ? "open" : ""}>
+             <summary>
+               <span>已处理 ${handledAlerts.length} 条</span>
+               <span class="subtle" style="font-size:var(--fs-xs)">（已确认 ${handledBreak.confirmed} · 误报 ${handledBreak.fp} · 已解决 ${handledBreak.resolved}）</span>
+             </summary>
+             <div class="diag-details-body" style="padding:0">
+               <div class="table-wrap" style="border:0;border-radius:0"><table class="t alerts-table">${thead}<tbody>${handledAlerts.map((a) => renderFlatRow(a, true)).join("")}</tbody></table></div>
+             </div>
+           </details>`
+        : "";
+      return `${openBlock}${handledBlock}`;
+    };
 
     view.innerHTML = `<div class="page">
       <div class="page-head">
@@ -3353,11 +3446,45 @@
         const st = btn.dataset.st;
         btn.disabled = true;
         try {
-          await post(`/api/alerts/${encodeURIComponent(aid)}/status`, { status: st });
-          toast(`已更新为「${ALERT_STATUS_LABEL[st] || st}」`);
+          const res = await post(`/api/alerts/${encodeURIComponent(aid)}/status`, { status: st });
+          const fb = res?.loop_feedback || {};
+          const stLbl = ALERT_STATUS_LABEL[st] || st;
+          if (fb.archived_only || st === "resolved") {
+            toast("已归档为「已解决」（不污染资源库）");
+          } else if (fb.sample_recorded) {
+            // 状态名本身带"已"字（已确认违规），拼句子时换个说法，避免"已已确认违规"
+            const done = st === "confirmed_violation" ? "已确认违规" : st === "false_positive" ? "已标记误报" : `已${stLbl}`;
+            const parts = [done, `已入库加权资源库（w=${fb.weight ?? "1.0"}）`];
+            if (fb.arbitration_recorded) parts.push("仲裁");
+            if (fb.intent_updated) parts.push("L2 意图库");
+            // 样本总进资源库和仲裁；策略没启用 L2 或门禁没过时，说明意图库为什么没动
+            const skip = fb.intent_updated ? null : intentSkipLabel(fb.intent_skip_reason);
+            if (skip) parts.push(`意图库未更新：${skip}`);
+            toast(parts.length > 2 ? `${parts[0]} · ${parts[1]} + ${parts.slice(2).join(" + ")}` : parts.join(" · "));
+          } else if (fb.reason === "no_raw_context") {
+            toast(`已更新为「${stLbl}」（无原文快照，仅记录状态与仲裁）`);
+          } else {
+            toast(`已更新为「${stLbl}」`);
+          }
           rerender();
         } catch (err) {
           toast(err.message || "更新状态失败");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    $$("[data-al-pin]", view).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const aid = btn.dataset.alPin;
+        const pinned = btn.dataset.pinned !== "0";
+        btn.disabled = true;
+        try {
+          await post(`/api/alerts/${encodeURIComponent(aid)}/pin`, { pinned });
+          toast(pinned ? "已锁定为 pinned 底线样本" : "已取消 pinned 锁定");
+          rerender();
+        } catch (err) {
+          toast(err.message || "锁定失败");
           btn.disabled = false;
         }
       });
@@ -5011,6 +5138,13 @@
       }
     };
   }
+  // L2 节点/意图条的计数文案：旧后端没有 hits / gray_escalations 时返回空串，继续显示后端名
+  function ckIntentCountLabel(intent) {
+    if (intent.hits == null && intent.gray_escalations == null) return "";
+    let label = `拦截 ${ckFmtNum(intent.hits || 0)} · 灰区 ${ckFmtNum(intent.gray_escalations || 0)}`;
+    if (Number(intent.gray_dropped || 0) > 0) label += ` · 未升级 ${ckFmtNum(intent.gray_dropped)}`;
+    return label;
+  }
   const ckEmptySummary = () => ({
     mainline: {
       total_events: 0, rule_hits: 0, llm_evaluated: 0, disagreements: 0,
@@ -5041,12 +5175,18 @@
     const m = summary.mainline || {};
     const rt = summary.redteam || {};
     const kb = summary.weighted_kb || {};
+    const intent = summary.intent_layer || {};
+    const intentPos = Number(intent.positive_examples || 0);
+    const intentNeg = Number(intent.negative_examples || 0);
+    const intentBackend = String(intent.backend || "tfidf_ngram");
+    const intentSub = ckIntentCountLabel(intent);
     const edgeMain = `<span class="ck-edge" aria-hidden="true"><svg viewBox="0 0 18 14" fill="none"><path d="M1 7h13" stroke="currentColor" stroke-width="1.6" class="ck-flow-dash"/><path d="M11 3.5 15.5 7 11 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
     const edgeRed = `<span class="ck-edge red" aria-hidden="true"><svg viewBox="0 0 18 14" fill="none"><path d="M1 7h13" stroke="currentColor" stroke-width="1.6" class="ck-flow-dash"/><path d="M11 3.5 15.5 7 11 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
     const mainNodes = [
       { title: "外部输入", val: ckFmtNum(m.total_events), sub: "代理/检测/探针", go: "#/alerts", tone: "", dot: m.total_events > 0 ? "live" : "" },
-      { title: "规则初判", val: ckFmtNum(m.rule_hits), sub: "同步确定性命中", go: "#/policies", tone: "tone-accent", dot: m.rule_hits > 0 ? "live" : "" },
-      { title: "LLM 复判", val: ckFmtNum(m.llm_evaluated), sub: "语义与事实裁判", tab: "arbitrations", tone: "tone-accent", dot: m.llm_evaluated > 0 ? "live" : "" },
+      { title: "规则初判 (L1)", val: ckFmtNum(m.rule_hits), sub: "同步确定性命中", go: "#/policies", tone: "tone-accent", dot: m.rule_hits > 0 ? "live" : "" },
+      { title: "L2 语义意图", val: `正${intentPos}/反${intentNeg}`, sub: intentSub || intentBackend, tab: "kb", tone: Number(intent.enabled_policies || 0) > 0 ? "tone-accent" : "", dot: Number(intent.enabled_policies || 0) > 0 ? "live" : "" },
+      { title: "LLM 复判 (L3)", val: ckFmtNum(m.llm_evaluated), sub: "语义与事实裁判", tab: "arbitrations", tone: "tone-accent", dot: m.llm_evaluated > 0 ? "live" : "" },
       { title: "三级仲裁", val: ckFmtNum(m.disagreements), sub: "Rule<LLM 分歧", tab: "arbitrations", tone: m.disagreements > 0 ? "tone-warn" : "", dot: m.disagreements > 0 ? "alert" : "" },
       { title: "人工复核", val: ckFmtNum(m.pending_human), sub: "最高优先级覆写", tab: "arbitrations", tone: m.pending_human > 0 ? "tone-warn" : "", dot: m.pending_human > 0 ? "alert" : "" },
       { title: "加权资源库", val: ckFmtNum(m.dataset_weight ?? kb.total_weight, 1), sub: `${ckFmtNum(m.dataset_samples ?? kb.total_active)} 有效样本`, tab: "kb", tone: "tone-pass", dot: (m.dataset_samples || kb.total_active) > 0 ? "live" : "" },
@@ -5526,6 +5666,7 @@
             const matchedRules = Array.isArray(rRes.matched_rules) ? rRes.matched_rules : [];
             const evidence = Array.isArray(lRes.evidence) ? lRes.evidence : [];
             const ruleHit = !!rRes.hit;
+            const isGray = !!rRes.gray;
             const llmWin = fv.decided_by === "llm";
             const humanWin = fv.decided_by === "human" || !!hRes;
             return `<article class="ck-arb-card" data-arb-id="${esc(it.arbitration_id)}">
@@ -5533,7 +5674,11 @@
                 <div class="ck-arb-meta">
                   ${ckDisBadge(fv.disagreement)}
                   ${ckCatBadge(it.category)}
-                  ${it.sub_type ? `<span class="badge">${esc(it.sub_type)}</span>` : ""}
+                  ${it.sub_type
+                    ? (isGray
+                      ? `<span class="badge warn" title="L2 语义意图层判为灰区（未拦截请求），已送 L3 复判">L2 灰区</span>`
+                      : `<span class="badge">${esc(it.sub_type)}</span>`)
+                    : ""}
                   <span class="mono"><b>${esc(it.policy_id)}</b></span>
                   <span class="mono subtle">${esc(it.event_id || "")}</span>
                   ${it.supersedes ? `<span class="badge solid" title="覆写前序仲裁 ${esc(it.supersedes)}">覆写 ${esc(String(it.supersedes).slice(-8))}</span>` : ""}
@@ -5547,9 +5692,10 @@
                 <div class="ck-arb-col">
                   <div class="ck-arb-col-title">
                     <span>① 规则初判 (Rule)</span>
-                    <span class="badge ${ruleHit ? "fail" : "pass"}">${ruleHit ? "命中" : "放行"}</span>
+                    <span class="badge ${ruleHit ? "fail" : (isGray ? "warn" : "pass")}">${ruleHit ? "命中" : (isGray ? "灰区" : "放行")}</span>
                   </div>
                   <div class="muted" style="font-size:var(--fs-xs)">处置决策：<span class="mono">${esc(ACTION_LABEL[rRes.decision] || rRes.decision || "allow")}</span></div>
+                  ${isGray && rRes.reason ? `<div class="subtle mono" style="font-size:var(--fs-xs)" title="L2 意图层给出的灰区理由">${esc(rRes.reason)}</div>` : ""}
                   ${matchedRules.length ? `<div class="ck-ev-tags">${matchedRules.map((mr) => `<span class="ck-ev-tag">${esc(typeof mr === "string" ? mr : JSON.stringify(mr))}</span>`).join("")}</div>` : `<div class="subtle" style="font-size:var(--fs-xs)">无确定性规则命中</div>`}
                 </div>
                 <div class="ck-arb-col ${llmWin && !humanWin ? "winner" : ""}">
@@ -5606,8 +5752,35 @@
       for (const lp of loops) {
         if (lp.policy_id && !loopByPol[lp.policy_id]) loopByPol[lp.policy_id] = lp;
       }
+      const intent = summary.intent_layer || {};
+      // 人工标定只回灌到已启用 L2 的策略；没启用的在这里列出来，由管理员一键开启（过回放门禁才生效）
+      const intentEnabled = (p) => !!(p.rules && p.rules.intent && p.rules.intent.enabled);
+      const l2Off = policies.filter((p) => p.id && p.rules && typeof p.rules === "object" && !intentEnabled(p));
       bodyHtml = `
         ${ckMiniStripHtml(summary)}
+        <div class="ck-intent-strip">
+          <div class="ck-intent-strip-left">
+            <b>L2 快速语义意图层</b>
+            <span class="badge ${Number(intent.enabled_policies || 0) > 0 ? "pass" : "solid"}">启用策略 ${ckFmtNum(intent.enabled_policies)}</span>
+            <span class="badge solid mono">${esc(intent.backend || "tfidf_ngram")}</span>
+            <span class="muted">正例 <b class="num">${ckFmtNum(intent.positive_examples)}</b> · 反例 <b class="num">${ckFmtNum(intent.negative_examples)}</b></span>
+            ${intent.hits != null || intent.gray_escalations != null ? `<span class="badge solid" title="由 L2 意图规则命中的 enforce 告警数">拦截 ${ckFmtNum(intent.hits || 0)}</span>
+            <span class="badge solid" title="L2 判为灰区并进入 L3 仲裁链的记录数（不拦截请求）">灰区 ${ckFmtNum(intent.gray_escalations || 0)}</span>` : ""}
+            ${Number(intent.gray_dropped || 0) > 0 ? `<span class="badge warn" title="进程启动以来因限流 / 队列满 / 已关闭 / 裁判不可用而未升级 L3 的灰区命中数">未升级 ${ckFmtNum(intent.gray_dropped)}</span>` : ""}
+            ${intent.gray_escalation_enabled === false ? `<span class="muted">灰区升级已关闭（AGENTLENS_GRAY_ESCALATE=0）</span>` : ""}
+            ${l2Off.length ? `<span class="muted">未启用 ${ckFmtNum(l2Off.length)} 个策略</span>` : ""}
+          </div>
+          <a href="#/alerts" class="subtle" style="font-size:var(--fs-xs)">复核告警自动同步（仅已启用 L2 的策略，过回放门禁）→</a>
+        </div>
+        ${l2Off.length && isAdmin() ? `<div class="ck-intent-optin">
+          <span class="muted">未启用 L2 的策略（人工标定只进加权资源库与仲裁）：</span>
+          ${l2Off.map((p) => `<span class="ck-intent-optin-item">
+            <span class="mono">${esc(p.id)}</span>
+            ${p.manual_lock
+              ? `<span class="ck-lock-badge" title="已加人工锁，需先解锁">manual_lock</span>`
+              : `<button type="button" class="btn sm" data-ck-intent-enable="${esc(p.id)}" title="从高权重人工标定取例句，过回放门禁后启用">启用 L2</button>`}
+          </span>`).join("")}
+        </div>` : ""}
         <div class="ck-kpis" style="grid-template-columns:repeat(4,minmax(0,1fr))">
           <div class="ck-kpi" style="cursor:default">
             <span class="k">有效样本总数</span>
@@ -5664,6 +5837,7 @@
                     <b>${esc(p.name || pid)}</b>
                     <span class="mono subtle">${esc(pid)}</span>
                     <span class="badge solid">v${esc(p.version ?? 1)}</span>
+                    ${p.id && p.rules && typeof p.rules === "object" ? `<span class="badge ${intentEnabled(p) ? "pass" : ""}" title="L2 快速语义意图层">${intentEnabled(p) ? "L2 已启用" : "L2 未启用"}</span>` : ""}
                     ${isAuto ? `<span class="ck-auto-badge">auto_synthesized</span>` : `<span class="badge">${esc(CK_ORIGIN_LABEL[p.origin] || "人工")}</span>`}
                     ${p.manual_lock ? `<span class="ck-lock-badge">manual_lock</span>` : ""}
                     ${p.auto_apply ? `<span class="ck-auto-badge">auto_apply</span>` : ""}
@@ -6208,6 +6382,24 @@
     ckBindNavHandlers(view);
     ckBindInterveneHandlers(view);
 
+    // 一键开启 L2 意图层（仅管理员）：后端从高权重人工标定取例句，回放门禁通过才落盘
+    $$("[data-ck-intent-enable]", view).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pid = btn.dataset.ckIntentEnable;
+        btn.disabled = true;
+        try {
+          const res = await post(`/api/policies/${encodeURIComponent(pid)}/intent/enable`, {});
+          const r = res?.result || {};
+          toast(r.already_enabled ? `${pid} 的 L2 意图层已处于启用状态` : `已启用 ${pid} 的 L2 意图层（v${r.new_version}，回放门禁通过）`);
+          rerender();
+        } catch (err) {
+          const reasons = Array.isArray(err?.body?.result?.gate_reasons) ? err.body.result.gate_reasons : [];
+          toast(`${err.message || "启用失败"}${reasons.length ? `：${reasons.join("；")}` : ""}`);
+          btn.disabled = false;
+        }
+      });
+    });
+
     // Arbitration filters & override buttons
     $("#ckDisSel", view)?.addEventListener("change", (e) => setQuery({ tab: "arbitrations", disagreement: e.target.value || null }));
     $("#ckCatSel", view)?.addEventListener("change", (e) => setQuery({ tab: "arbitrations", category: e.target.value || null }));
@@ -6223,8 +6415,13 @@
         const pinned = !!(pinEl && pinEl.checked);
         btn.disabled = true;
         try {
-          await post(`/api/arbitrations/${encodeURIComponent(arbId)}/review`, { violated, note, pinned });
-          toast(`已人工覆写：${violated ? "确认违规" : "判为正常"}${pinned ? "（已 pinned 锁定）" : ""}`);
+          const res = await post(`/api/arbitrations/${encodeURIComponent(arbId)}/review`, { violated, note, pinned });
+          let msg = `已人工覆写：${violated ? "确认违规" : "判为正常"}${pinned ? "（已 pinned 锁定）" : ""}`;
+          const intentSynced = Array.isArray(res?.intent_sync?.updated_policies) && res.intent_sync.updated_policies.length > 0;
+          const intentSkipped = intentSkipLabel(res?.intent_skip_reason);
+          if (intentSynced) msg += " + L2 意图库";
+          else if (intentSkipped) msg += `（意图库未更新：${intentSkipped}）`;
+          toast(msg);
           rerender();
         } catch (err) {
           toast(err.message || "覆写失败");

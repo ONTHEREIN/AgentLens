@@ -100,12 +100,16 @@ class AlertStore:
         raw_ref: str = "",
         raw_payload: dict[str, Any] | None = None,
         extra_keywords: Sequence[str] | None = None,
+        matched_rules: Sequence[str] | None = None,
         auto_redact: bool = True,
         status: str = "open",
         alert_id: str | None = None,
         created_at: str | None = None,
     ) -> dict[str, Any]:
-        """创建并追加一条告警记录；若提供 `raw_payload` 且配置了 `raw_store`，自动隔离保存原文。"""
+        """创建并追加一条告警记录；若提供 `raw_payload` 且配置了 `raw_store`，自动隔离保存原文。
+
+        `matched_rules` 记录命中的规则名（如 `deterministic:input_keywords`、`intent:tfidf_ngram`），供驾驶舱按层级计数。
+        """
         if status not in ALERT_STATUSES:
             raise ValueError(f"非法告警状态：{status!r}，可选：{ALERT_STATUSES}")
         if severity not in ALERT_SEVERITIES:
@@ -138,6 +142,7 @@ class AlertStore:
             "policy_mode": str(policy_mode),
             "severity": str(severity),
             "action_taken": str(action_taken or ""),
+            "matched_rules": [str(r) for r in (matched_rules or [])],
             "redacted_summary": summary_text,
             "raw_ref": resolved_raw_ref,
             "status": status,

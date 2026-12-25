@@ -72,6 +72,7 @@ from agentlens.loop import (  # noqa: E402
     PolicyLoopEngine,
     list_loops as list_loop_records,
     load_loop as load_loop_record,
+    sync_intent_examples_from_dataset,
 )
 from agentlens.mcp_server import (  # noqa: E402
     AgentLensMCPServer,
@@ -1824,12 +1825,18 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             registry=self.registry,
             allow_private=allow_private_urls(self.deploy_mode),
         )
+        # 语义复判只认服务自己的裁判配置文件与缓存目录（测试传临时路径即可与真实配置、真实缓存隔离）
+        self.semantic_evaluator = SemanticEvaluator(
+            cache_dir=policy_root / "judgements" / "semantic",
+            config_loader=lambda: JudgeConfig.load(self.judge_env),
+        )
         self.semantic_worker = SemanticAuditWorker(
             policy_store=self.policy_store,
             enforcement=self.enforcement,
             alerts=self.alerts,
             webhook_notifier=self.webhook_notifier,
             auth=self.auth,
+            evaluator=self.semantic_evaluator,
         )
         self.policy_dataset = PolicyDatasetStore(policy_root / "reviews" / "policy_dataset.jsonl")
         effective_loops_dir = self.loops_dir if self.loops_dir is not None else (policy_root / "reviews" / "loops")
@@ -1859,11 +1866,22 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             arbitrations_path=policy_root / "reviews" / "arbitrations.jsonl",
             dataset_store=self.policy_loop.dataset_store,
         )
+        # L2 灰区 → L3 异步复判；AGENTLENS_GRAY_ESCALATE=0 全局关闭 LLM 调用（灰区命中仍计数）
+        self._gray_lock = threading.Lock()
+        self._gray_seen: set[str] = set()
+        self.gray_dropped = 0
+        self.gray_escalator = GrayIntentEscalator(
+            self.semantic_evaluator,
+            on_result=self._on_gray_escalation,
+            enabled=os.environ.get("AGENTLENS_GRAY_ESCALATE", "1").strip().lower() not in ("0", "false", "off"),
+        )
+        # 规则生成与红队裁判同样只认服务自己的裁判配置文件（与语义复判一致）
+        judge_config = JudgeConfig.load(self.judge_env)
         self.rule_synthesizer = RuleSynthesizer(
             policy_store=self.policy_store,
             policy_loop=self.policy_loop,
             dataset_store=self.policy_loop.dataset_store,
-            llm_fn=build_judge_llm_fn(),
+            llm_fn=build_judge_llm_fn(config=judge_config),
         )
         if self.loops_dir is not None or policy_root != ROOT:
             rt_scenarios_dir = policy_root / "cases" / "redteam"
@@ -1877,7 +1895,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             policy_engine=self.policy_engine,
             dataset_store=self.policy_loop.dataset_store,
             arbitrator=self.arbitrator,
-            llm_judge_fn=build_redteam_llm_judge_fn(),
+            llm_judge_fn=build_redteam_llm_judge_fn(config=judge_config),
             synthesizer=self.rule_synthesizer,
             output_dir=policy_root / "reviews" / "redteam",
             suite_runs_dir=policy_root / "reviews" / "redteam" / "suites",
@@ -2150,6 +2168,111 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self.policy_engine.reload(self.policy_store.list_policies())
         self.proxy_gateway.policy_engine = self.policy_engine
 
+    def escalate_gray_intent(self, req: GuardCheckRequest, gray, *, trace_id: str = "") -> None:
+        """把一次 L2 灰区命中交给 L3 异步复判（不拦截请求），结果由 `_on_gray_escalation` 写入仲裁。
+
+        升级条件：策略已启用 L2 且 `rules.semantic.prompt` 非空——不要求 `rules.semantic.enabled`，
+        它常被关掉而提示词是现成的。同一策略版本下同一句输入只升级一次。
+        """
+        policy = self.policy_store.get_policy(gray.id)
+        if policy is None or not policy.enabled:
+            return
+        intent_rule = getattr(policy.rules, "intent", None)
+        if (
+            intent_rule is None
+            or not getattr(intent_rule, "enabled", False)
+            or not str(policy.rules.semantic.prompt or "").strip()
+        ):
+            return
+        text = str(req.input_text or "").strip()
+        if not text:
+            return
+
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        event_id = f"gray:{policy.id}:v{policy.version}:{digest}"
+        with self._gray_lock:
+            if event_id in self._gray_seen:
+                return
+            self._gray_seen.add(event_id)
+            if len(self._gray_seen) > 20_000:
+                self._gray_seen.clear()
+
+        # 只留复判与回放需要的最小请求，不带入会话历史与工具原文
+        context = {
+            "event_id": event_id,
+            "policy_id": policy.id,
+            "policy_version": int(policy.version),
+            "category": str(getattr(policy, "category", "safety_policy") or "safety_policy"),
+            "request": {
+                "agent_id": req.agent_id,
+                "session_id": req.session_id,
+                "actor_id": req.actor_id,
+                "source": req.source,
+                "stage": req.stage,
+                "input_text": text,
+            },
+            "agent_id": req.agent_id,
+            "source": req.source,
+            "trace_id": trace_id,
+            "matched_rules": [str(r) for r in (getattr(gray, "matched_rules", None) or [])],
+            "gray_reason": str(getattr(gray, "reason", "") or ""),
+            "confidence_threshold": float(policy.rules.semantic.confidence_threshold),
+        }
+        status = self.gray_escalator.submit(policy, text, context=context)
+        if status != "queued":
+            # 没排上队的这一次不算数：下次同样的灰区输入再来时还能升级
+            with self._gray_lock:
+                self._gray_seen.discard(event_id)
+
+    def _on_gray_escalation(self, job: dict, result, status: str) -> None:
+        """灰区升级结果回调：拿到 L3 判定就写入仲裁；没拿到的（限流/关闭/裁判不可用）只计数。"""
+        if status != "ok" or result is None:
+            with self._gray_lock:
+                self.gray_dropped += 1
+            return
+        context = job.get("context") or {}
+        try:
+            self._record_gray_escalation(context, result)
+        except Exception as exc:
+            print(f"[agentlens.web] L2 灰区复判结果写入仲裁失败：{exc}", file=sys.stderr)
+
+    def _record_gray_escalation(self, context: dict, result) -> None:
+        event_id = str(context.get("event_id") or "")
+        policy_id = str(context.get("policy_id") or "")
+        # 进程内已去重；这里再按 event_id 查一次历史，避免重启后同一句输入重复落样本
+        duplicated = any(
+            a.get("event_id") == event_id
+            for a in self.arbitrator.list_arbitrations(policy_id=policy_id, latest_only=False, limit=200_000)
+        )
+        if duplicated:
+            return
+        # 规则层未命中（灰区不算命中），LLM 判违规即进入 rule_fn_by_llm / missed_violation，走待人工复核与规则生成
+        self.arbitrator.record_evaluation(
+            event_id=event_id,
+            policy_id=policy_id,
+            category=str(context.get("category") or "safety_policy"),
+            sub_type="l2_gray",
+            rule_result={
+                "hit": False,
+                "decision": "allow",
+                "matched_rules": list(context.get("matched_rules") or []),
+                "gray": True,
+                "reason": str(context.get("gray_reason") or ""),
+            },
+            llm_result={
+                "evaluated": True,
+                "violated": bool(result.violated),
+                "confidence": float(result.confidence),
+                "reason": str(result.reason or ""),
+                "evidence": list(result.evidence_span_ids or []),
+            },
+            confidence_threshold=float(context.get("confidence_threshold") or 0.8),
+            request=context.get("request"),
+            trace_id=str(context.get("trace_id") or "") or None,
+            agent_id=str(context.get("agent_id") or ""),
+            source=str(context.get("source") or "check"),
+        )
+
     def loop_cockpit_summary(self) -> dict:
         """汇总双飞轮闭环驾驶舱所需的实时指标、待复核列表、近期分歧与对抗战报。"""
         arb_summary = self.arbitrator.summary()
@@ -2225,6 +2348,42 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             and a["final_verdict"].get("disagreement", "none") != "none"
         ][:10]
 
+        intent_enabled = 0
+        intent_pos = 0
+        intent_neg = 0
+        for p in policies:
+            ir = getattr(getattr(p, "rules", None), "intent", None)
+            if ir is not None and getattr(ir, "enabled", False):
+                intent_enabled += 1
+                intent_pos += len(getattr(ir, "positive_examples", None) or [])
+                intent_neg += len(getattr(ir, "negative_examples", None) or [])
+        embed_configured = bool(
+            (os.environ.get("AGENTLENS_EMBED_BASE_URL") or os.environ.get("AGENTLENS_EMBED_URL") or "").strip()
+            and (os.environ.get("AGENTLENS_EMBED_MODEL") or "").strip()
+        )
+        # L2 拦截 = enforce 告警里由 intent 规则命中的条数；灰区 = 进入 L3 仲裁链的灰区记录数
+        intent_hits = sum(
+            1 for a in alerts
+            if a.get("policy_mode") == "enforce"
+            and any(str(r).startswith("intent:") for r in (a.get("matched_rules") or []))
+        )
+        gray_escalations = sum(
+            1 for a in all_arbs
+            if isinstance(a.get("rule_result"), dict) and a["rule_result"].get("gray")
+        )
+        intent_layer = {
+            "enabled_policies": intent_enabled,
+            "positive_examples": intent_pos,
+            "negative_examples": intent_neg,
+            "backend": "openai_compat" if embed_configured else "tfidf_ngram",
+            "hits": intent_hits,
+            "gray_escalations": gray_escalations,
+            # 进程启动以来没能升级的灰区命中（限流 / 队列满 / 已关闭 / 裁判不可用）
+            "gray_dropped": int(getattr(self, "gray_dropped", 0)),
+            "gray_pending": int(getattr(getattr(self, "gray_escalator", None), "pending", 0)),
+            "gray_escalation_enabled": bool(getattr(getattr(self, "gray_escalator", None), "enabled", False)),
+        }
+
         return {
             "mainline": {
                 "total_events": total_events,
@@ -2247,6 +2406,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                 "fp_rate": fp_rate,
             },
             "weighted_kb": weighted_kb,
+            "intent_layer": intent_layer,
             "pending_auto_reviews": pending_auto_reviews,
             "recent_disagreements": recent_disagreements,
             "recent_episodes": episodes[:10],
@@ -2930,6 +3090,11 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         except Exception:
             pass
         try:
+            if getattr(self, "gray_escalator", None) is not None:
+                self.gray_escalator.close()
+        except Exception:
+            pass
+        try:
             if getattr(self, "webhook_notifier", None) is not None:
                 self.webhook_notifier.shutdown(wait=False)
         except Exception:
@@ -3144,6 +3309,42 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_error_json("权限不足", 403)
             return None
         return user
+
+    def _sync_intent_after_human_label(self, policy_id: str) -> tuple[dict | None, str | None]:
+        """人工标定（告警处置 / 仲裁覆写）后把样本回灌到 L2 意图库；返回 (回灌结果, 未回灌原因)。
+
+        样本总进加权样本库与仲裁；只有已启用 L2 的策略才吸收例句，且必须过回放门禁才落盘。
+        """
+        if not policy_id:
+            return None, "no_policy"
+        try:
+            policy_obj = self.server.policy_store.get_policy(policy_id)
+        except ValueError:
+            policy_obj = None
+        intent_rule = getattr(getattr(policy_obj, "rules", None), "intent", None)
+        if policy_obj is None or intent_rule is None:
+            return None, "policy_has_no_intent_rule"
+        if not bool(getattr(intent_rule, "enabled", False)):
+            return None, "intent_layer_disabled"
+        if bool(getattr(policy_obj, "manual_lock", False)):
+            return None, "manual_lock"
+        try:
+            sync_result = sync_intent_examples_from_dataset(
+                self.server.policy_store,
+                self.server.policy_dataset,
+                policy_id=policy_id,
+                engine=self.server.policy_engine,
+                min_weight=0.6,
+            )
+        except (ValueError, ValidationError, TypeError, RuntimeError):
+            return None, "sync_failed"
+        if (sync_result.get("gated_fail") or {}).get(policy_id):
+            return sync_result, "replay_gate_failed"
+        if policy_id in (sync_result.get("skipped_locked") or []):
+            return sync_result, "manual_lock"
+        if sync_result.get("updated_policies"):
+            self.server.reload_policies()
+        return sync_result, None
 
     def _authenticate_probe_or_user(self, required_scope: str | None = None) -> dict | None:
         """支持 X-Probe-Token（区分 401 无效与 403 quarantined/revoked）或登录会话鉴权。"""
@@ -3397,6 +3598,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 redacted_summary=summary,
                 raw_payload=raw_payload,
                 extra_keywords=match.matched_keywords,
+                matched_rules=match.matched_rules,
             )
             if match is primary or primary_alert_id is None:
                 primary_alert_id = alert_rec["alert_id"]
@@ -3422,9 +3624,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 redacted_summary=summary,
                 raw_payload=raw_payload,
                 extra_keywords=match.matched_keywords,
+                matched_rules=match.matched_rules,
             )
             if primary_alert_id is None:
                 primary_alert_id = alert_rec["alert_id"]
+
+        # 5b. L2 灰区：不拦截请求，异步交给 L3 复判，结果写入仲裁
+        for gray in resp.gray_hits:
+            self.server.escalate_gray_intent(req, gray, trace_id=trace_id)
 
         if (resp.matched_policies or resp.shadow_hits) and req.session_id:
             self.server.trigger_session_review_async(req.session_id)
@@ -3434,6 +3641,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "decision": decision,
             "shadow_hits": [m.model_dump(mode="json") for m in resp.shadow_hits],
             "matched_policies": [m.model_dump(mode="json") for m in resp.matched_policies],
+            "gray_hits": [m.model_dump(mode="json") for m in resp.gray_hits],
             "refusal_message": refusal_message,
             "alert_id": primary_alert_id,
             "blocked_reason": blocked_reason,
@@ -4870,7 +5078,9 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         suite_case_transfer_route = re.fullmatch(r"/api/suites/([^/]+)/cases/transfer", path)
         policy_rollback_route = re.fullmatch(r"/api/policies/([^/]+)/rollback", path)
         policy_intervene_route = re.fullmatch(r"/api/policies/([^/]+)/intervene", path)
+        policy_intent_enable_route = re.fullmatch(r"/api/policies/([^/]+)/intent/enable", path)
         alert_status_route = re.fullmatch(r"/api/alerts/([^/]+)/status", path)
+        alert_pin_route = re.fullmatch(r"/api/alerts/([^/]+)/pin", path)
         arb_review_route = re.fullmatch(r"/api/arbitrations/([^/]+)/review", path)
         webhook_test_route = re.fullmatch(r"/api/webhooks/([^/]+)/test", path)
         loop_advance_route = re.fullmatch(r"/api/loops/([^/]+)/advance", path)
@@ -4928,7 +5138,9 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             and not suite_case_transfer_route
             and not policy_rollback_route
             and not policy_intervene_route
+            and not policy_intent_enable_route
             and not alert_status_route
+            and not alert_pin_route
             and not arb_review_route
             and not webhook_test_route
             and not loop_advance_route
@@ -4963,6 +5175,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             )
             or queue_route
             or alert_status_route
+            or alert_pin_route
             or arb_review_route
             or loop_advance_route
             or loop_synth_route
@@ -5003,6 +5216,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             or suite_case_import_route
             or suite_case_transfer_route
             or policy_rollback_route
+            or policy_intent_enable_route
             or webhook_test_route
             or loop_approve_route
         ):
@@ -5236,6 +5450,36 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if policy_intent_enable_route:
+            assert user is not None
+            pid = unquote(policy_intent_enable_route.group(1))
+            try:
+                enable_result = self.server.policy_loop.enable_intent_layer(
+                    pid,
+                    actor=user["username"],
+                    note=str(payload.get("note") or "").strip(),
+                )
+            except LoopError as exc:
+                self._send_error_json(str(exc), 404 if "不存在" in str(exc) else 409)
+                return
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            if not enable_result.get("enabled"):
+                # 门禁未通过：策略未改动，把原因原样带回给前端
+                self._send_json({
+                    "error": "回放门禁未通过，L2 意图层未启用",
+                    "result": enable_result,
+                }, status=409)
+                return
+            self.server.reload_policies()
+            pol = self.server.policy_store.get_policy(pid)
+            self._send_json({
+                "policy": pol.dump() if pol is not None else None,
+                "result": enable_result,
+            })
+            return
+
         if arb_review_route:
             assert user is not None
             aid = unquote(arb_review_route.group(1))
@@ -5256,7 +5500,28 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except (ValueError, ValidationError, TypeError) as exc:
                 self._send_error_json(str(exc), 400)
                 return
-            self._send_json({"arbitration": arb})
+            # 人工覆写与告警处置走同一条门禁回灌：只进已启用 L2 的策略，退化不落盘
+            intent_sync, intent_skip_reason = self._sync_intent_after_human_label(str(arb.get("policy_id") or ""))
+            self._send_json({
+                "arbitration": arb,
+                "intent_sync": intent_sync,
+                "intent_skip_reason": intent_skip_reason,
+            })
+            return
+
+        if alert_pin_route:
+            assert user is not None
+            aid = unquote(alert_pin_route.group(1))
+            pinned_val = bool(payload.get("pinned", True))
+            updated_sample = self.server.policy_dataset.set_sample_pinned(
+                alert_id=aid,
+                event_id=f"alert:{aid}",
+                pinned=pinned_val,
+            )
+            if updated_sample is None:
+                self._send_error_json("未找到与该告警关联的资源库样本", 404)
+                return
+            self._send_json({"ok": True, "sample": updated_sample})
             return
 
         if alert_status_route:
@@ -5273,8 +5538,34 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_error_json(str(exc), 400)
                 return
 
+            if status_val == "resolved":
+                self._send_json({
+                    "alert": updated,
+                    "loop_feedback": {
+                        "sample_recorded": False,
+                        "arbitration_recorded": False,
+                        "intent_updated": False,
+                        "intent_skip_reason": None,
+                        "archived_only": True,
+                    },
+                })
+                return
+
             recorded_sample: dict | None = None
+            arb_record: dict | None = None
+            intent_sync: dict | None = None
+            skip_reason: str | None = None
+            pinned_flag = bool(payload.get("pinned", False))
+
             if status_val in ("confirmed_violation", "false_positive"):
+                policy_id = str(updated.get("policy_id") or "")
+                try:
+                    policy_obj = self.server.policy_store.get_policy(policy_id) if policy_id else None
+                except ValueError:
+                    policy_obj = None
+                policy_cat = str(getattr(policy_obj, "category", "safety_policy") or "safety_policy")
+                event_id = f"alert:{aid}"
+
                 sample_req: dict | None = None
                 if isinstance(payload.get("sample_request"), dict):
                     sample_req = dict(payload["sample_request"])
@@ -5284,7 +5575,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                         try:
                             raw_ctx = self.server.raw_store.load_raw(raw_ref)
                             stage = raw_ctx.get("stage")
-                            if stage in ("pre_input", "pre_tool", "post_output"):
+                            if stage in ("pre_input", "pre_tool", "post_tool", "post_output", "async_trace"):
                                 sample_req = {
                                     "agent_id": str(raw_ctx.get("agent_id") or updated.get("agent_id") or "default"),
                                     "session_id": str(raw_ctx.get("session_id") or updated.get("session_id") or ""),
@@ -5294,29 +5585,102 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                                     "input_text": raw_ctx.get("input_text"),
                                     "tool_name": raw_ctx.get("tool_name"),
                                     "tool_args": raw_ctx.get("tool_args"),
+                                    "tool_result": raw_ctx.get("tool_result"),
                                     "output_text": raw_ctx.get("output_text"),
+                                    "context_evidence": list(raw_ctx.get("context_evidence") or []),
+                                    "conversation_history": list(raw_ctx.get("conversation_history") or []),
                                 }
                         except Exception:
                             sample_req = None
+
                 if sample_req is not None:
                     try:
                         recorded_sample = self.server.policy_dataset.add_sample(
-                            policy_id=str(updated.get("policy_id") or ""),
+                            policy_id=policy_id,
                             label=status_val,
                             request=sample_req,
                             agent_id=str(updated.get("agent_id") or ""),
                             source=str(updated.get("source") or "check"),
                             trace_id=str(updated.get("trace_id") or "") or None,
                             alert_id=aid,
+                            event_id=event_id,
+                            category=policy_cat,
+                            source_tier="human",
+                            confidence=1.0,
+                            pinned=pinned_flag,
+                            supersede_existing=True,
                             reviewer=user["username"],
                             note=note_val,
                         )
                     except (ValueError, ValidationError, TypeError):
                         recorded_sample = None
+                        skip_reason = "invalid_sample_request"
+                else:
+                    skip_reason = "no_raw_context"
 
-            resp_body: dict = {"alert": updated}
-            if recorded_sample is not None:
-                resp_body["sample"] = recorded_sample
+                # 记录人工三级仲裁（dataset_store=None 避免与上面 add_sample 重复落盘样本）
+                if policy_id:
+                    try:
+                        arb_writer = Arbitrator(
+                            arbitrations_path=self.server.arbitrator.arbitrations_path,
+                            dataset_store=None,
+                        )
+                        existing_arbs = [
+                            a for a in arb_writer.list_arbitrations(
+                                policy_id=policy_id,
+                                latest_only=True,
+                                limit=500,
+                            )
+                            if a.get("event_id") == event_id
+                        ]
+                        if existing_arbs:
+                            base_arb_id = existing_arbs[0]["arbitration_id"]
+                        else:
+                            base_arb = arb_writer.record_evaluation(
+                                event_id=event_id,
+                                policy_id=policy_id,
+                                category=policy_cat,
+                                rule_result={
+                                    "hit": True,
+                                    "decision": str(updated.get("action_taken") or "warn"),
+                                    "matched_rules": [policy_id],
+                                },
+                                request=sample_req,
+                                trace_id=str(updated.get("trace_id") or "") or None,
+                                alert_id=aid,
+                                agent_id=str(updated.get("agent_id") or ""),
+                                source=str(updated.get("source") or "check"),
+                            )
+                            base_arb_id = base_arb["arbitration_id"]
+                        arb_record = arb_writer.review(
+                            arbitration_id=base_arb_id,
+                            violated=(status_val == "confirmed_violation"),
+                            reviewer=user["username"],
+                            note=note_val,
+                            pinned=pinned_flag,
+                        )
+                    except (KeyError, FileNotFoundError, ValueError, ValidationError, TypeError):
+                        arb_record = None
+
+                # 人工标定后回灌 L2 意图库：只进已启用 L2 的策略，且先过回放门禁
+                if recorded_sample is not None and policy_id:
+                    intent_sync, intent_skip_reason = self._sync_intent_after_human_label(policy_id)
+
+            resp_body: dict = {
+                "alert": updated,
+                "sample": recorded_sample,
+                "arbitration": arb_record,
+                "intent_sync": intent_sync,
+                "loop_feedback": {
+                    "sample_recorded": bool(recorded_sample),
+                    "arbitration_recorded": bool(arb_record),
+                    "intent_updated": bool(intent_sync and intent_sync.get("updated_policies")),
+                    "intent_skip_reason": intent_skip_reason,
+                    "weight": 1.0,
+                    "pinned": pinned_flag,
+                    "reason": skip_reason,
+                },
+            }
             self._send_json(resp_body)
             return
 

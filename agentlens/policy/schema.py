@@ -268,6 +268,7 @@ class AlertRecord(_Strict):
     status: AlertStatus = "open"
     shadow_hit: bool = False
     loop_id: str | None = None
+    matched_rules: list[str] = Field(default_factory=list)
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
