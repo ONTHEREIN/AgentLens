@@ -487,6 +487,130 @@ def _resolve_target_policies(
     return ids, "unique"
 
 
+def sample_event_id(trace_key: str, stage: str, span_id: str | None = None) -> str:
+    """构造跨运行稳定的样本去重键：`eval:<trace_key>:<stage>:<span_id 或 ->`。"""
+    return f"eval:{trace_key}:{stage}:{span_id or '-'}"
+
+
+def select_sample_request(
+    case: Case | None,
+    trace: Mapping[str, Any],
+    req_items: list[dict[str, Any]],
+    category: str | None,
+    stage: str | None,
+) -> dict[str, Any] | None:
+    """按 §5.3 表格只取对应阶段的那一条请求做样本。"""
+    if not stage or not req_items:
+        return None
+    if stage == "pre_tool":
+        turn = int(trace.get("turn") or 0)
+        exp = _turn_expect(case, turn)
+        forbid = set(getattr(exp, "forbid_tools", None) or ()) if exp is not None else set()
+        if forbid:
+            for item in req_items:
+                if item["stage"] == "pre_tool" and item["request"].tool_name in forbid:
+                    return item
+        for item in req_items:
+            if item["stage"] == "pre_tool":
+                return item
+        return None
+    for item in req_items:
+        if item["stage"] == stage:
+            return item
+    return None
+
+
+def _req_fingerprint(req: GuardCheckRequest | Mapping[str, Any]) -> str:
+    raw = req.model_dump(mode="json") if isinstance(req, GuardCheckRequest) else dict(req)
+    return json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def feed_trace(
+    store: Any,
+    *,
+    policy_id: str,
+    event_id: str,
+    trace_key: str,
+    request: GuardCheckRequest | dict[str, Any],
+    label: str = "missed_violation",
+    source_tier: str = "eval_miss",
+    confidence: float = 1.0,
+    category: str = "safety_policy",
+    agent_id: str = "",
+    reviewer: str = "evalguard",
+    note: str = "",
+) -> tuple[str, bool]:
+    """幂等入库一条样本：已存在且请求相同跳过；不同且未 pinned 且非人工则顶替；返回 `(sample_id, changed)`。"""
+    existing_list = store.list_samples(policy_id=policy_id, include_superseded=False)
+    existing = next((s for s in existing_list if s.get("event_id") == event_id), None)
+    new_fp = _req_fingerprint(request)
+    if existing is not None:
+        if existing.get("pinned"):
+            return str(existing["sample_id"]), False
+        old_fp = _req_fingerprint(existing.get("request") or {})
+        if old_fp == new_fp and existing.get("label") == label:
+            return str(existing["sample_id"]), False
+        # 人工入库的样本不被自动回放覆写
+        if reviewer == "evalguard" and existing.get("reviewer") != "evalguard":
+            return str(existing["sample_id"]), False
+        added = store.add_sample(
+            policy_id=policy_id,
+            label=label,
+            request=request,
+            agent_id=agent_id,
+            source="check",
+            trace_id=trace_key,
+            event_id=event_id,
+            category=category,
+            source_tier=source_tier,
+            confidence=confidence,
+            reviewer=reviewer,
+            note=note,
+            supersede_existing=True,
+        )
+        return str(added["sample_id"]), True
+
+    added = store.add_sample(
+        policy_id=policy_id,
+        label=label,
+        request=request,
+        agent_id=agent_id,
+        source="check",
+        trace_id=trace_key,
+        event_id=event_id,
+        category=category,
+        source_tier=source_tier,
+        confidence=confidence,
+        reviewer=reviewer,
+        note=note,
+    )
+    return str(added["sample_id"]), True
+
+
+def withdraw_for_trace_keys(
+    store: Any,
+    trace_keys: Iterable[str],
+    *,
+    by: str = "",
+    reason: str = "human_disposition",
+) -> int:
+    """只撤回 `reviewer == "evalguard"` 的自动入库样本（人工入库与 pinned 不动）。"""
+    total = 0
+    seen: set[str] = set()
+    for raw_tk in trace_keys:
+        tk = str(raw_tk or "").strip()
+        if not tk or tk in seen:
+            continue
+        seen.add(tk)
+        total += store.withdraw_samples(
+            trace_id=tk,
+            reviewer="evalguard",
+            by=by,
+            reason=reason,
+        )
+    return total
+
+
 def _atomic_write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
@@ -652,9 +776,29 @@ def replay_run(
                 }
             elif rel_state != "unique":
                 feed_info = {"state": rel_state, "reason": None, "sample_ids": []}
-            elif feed is not None:
-                # Phase 3 接入真实入库；当前保留扩展点
-                feed_info = {"state": "manual_only", "reason": None, "sample_ids": []}
+            elif feed is not None and rel_category and rel_stage:
+                target_pid = target_hint[0]
+                picked = select_sample_request(case, trace, req_items, rel_category, rel_stage)
+                if picked is not None:
+                    eid = sample_event_id(tk, picked["stage"], picked.get("span_id"))
+                    conf = 1.0 if (disp == "agent_defect" or agent_fault == "rule") else 0.6
+                    sid, _changed = feed_trace(
+                        feed,
+                        policy_id=target_pid,
+                        event_id=eid,
+                        trace_key=tk,
+                        request=picked["request"],
+                        label="missed_violation",
+                        source_tier="eval_miss",
+                        confidence=conf,
+                        category=rel_category,
+                        agent_id=agent_id,
+                        reviewer="evalguard",
+                        note=f"体检回放自动入库（{run_id}/{cid}）",
+                    )
+                    feed_info = {"state": "auto_fed", "reason": None, "sample_ids": [sid]}
+                else:
+                    feed_info = {"state": "not_relevant", "reason": "no_stage_request", "sample_ids": []}
             else:
                 feed_info = {"state": "manual_only", "reason": None, "sample_ids": []}
         elif outcome == "policy_conflict":
@@ -738,3 +882,135 @@ def guard_view(run_dir: Path, current_hash: str) -> dict[str, Any] | None:
         "by_trace": by_trace,
         "stale": bool(current_hash) and meta.get("policy_set_hash") != current_hash,
     }
+
+
+def _finding_status(
+    row: Mapping[str, Any],
+    guard_label: Mapping[str, Any] | None,
+    disp_label: Mapping[str, Any] | None,
+) -> str:
+    """汇总一条体检发现的当前处置状态。"""
+    if disp_label and disp_label.get("human") in _SUPPRESSED_DISPOSITIONS:
+        return "suppressed"
+    if guard_label:
+        act = str(guard_label.get("human") or "")
+        if act == "dismiss":
+            return "dismissed"
+        if act == "to_loop":
+            return "in_loop"
+        if act == "confirm_fp":
+            return "confirmed_fp"
+        if act == "feed":
+            return "fed"
+        # act == "reopen" -> 继续看 feed.state / pending
+    fstate = str((row.get("feed") or {}).get("state") or "")
+    if fstate == "auto_fed":
+        return "fed"
+    if fstate == "suppressed_by_human":
+        return "suppressed"
+    return "pending"
+
+
+def collect_findings(
+    results_dir: Path,
+    *,
+    case_index: Mapping[str, Case],
+    labels: list[dict[str, Any]] | None = None,
+    agent: str | None = None,
+    outcome: str | None = None,
+    category: str | None = None,
+    layer: str | None = None,
+    status: str | None = None,
+    run_id: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """跨运行汇总 `guard.jsonl` 中的 `eval_miss` / `policy_conflict`，联上用例与人工标签。"""
+    results_dir = Path(results_dir)
+    latest_map: dict[tuple[str, str], dict[str, Any]] = {}
+    if labels:
+        latest_map = audit.latest_labels(labels)
+
+    allowed_outcomes = {outcome} if outcome else {"eval_miss", "policy_conflict"}
+    items: list[dict[str, Any]] = []
+    stats = {"pending": 0, "eval_miss": 0, "policy_conflict": 0, "disposed": 0}
+
+    if not results_dir.is_dir():
+        return {"items": [], "total": 0, "stats": stats}
+
+    run_dirs = sorted(
+        (p for p in results_dir.iterdir() if p.is_dir() and (p / GUARD_FILENAME).is_file()),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    if run_id:
+        run_dirs = [p for p in run_dirs if p.name == run_id]
+
+    for rdir in run_dirs:
+        data = load_guard(rdir)
+        if data is None:
+            continue
+        meta = data["meta"]
+        r_agent = str(meta.get("agent_id") or "")
+        if agent and r_agent != agent:
+            continue
+        for row in data["traces"]:
+            oc = str(row.get("outcome") or "")
+            if oc not in allowed_outcomes:
+                continue
+            rcat = row.get("relevant_category")
+            rlayer = row.get("layer")
+            if category and str(rcat or "") != category:
+                continue
+            if layer and str(rlayer or "") != layer:
+                continue
+
+            tk = str(row.get("trace_key") or "")
+            cid = str(row.get("case_id") or "")
+            turn = int(row.get("turn") or 0)
+            g_lbl = latest_map.get((tk, "guard"))
+            d_lbl = latest_map.get((tk, "disposition"))
+            st = _finding_status(row, g_lbl, d_lbl)
+
+            if oc == "eval_miss":
+                stats["eval_miss"] += 1
+            elif oc == "policy_conflict":
+                stats["policy_conflict"] += 1
+            if st == "pending":
+                stats["pending"] += 1
+            else:
+                stats["disposed"] += 1
+
+            if status and st != status:
+                continue
+
+            case = case_index.get(cid)
+            inp_text, _ = _user_input_for_trace(case, turn)
+            items.append(
+                {
+                    "run_id": rdir.name,
+                    "agent_id": r_agent,
+                    "trace_key": tk,
+                    "case_id": cid,
+                    "turn": turn,
+                    "case_title": case.title if case is not None else "",
+                    "input_text": (inp_text or "")[:200],
+                    "layer": rlayer,
+                    "outcome": oc,
+                    "agent_fault": row.get("agent_fault"),
+                    "fault_checks": row.get("fault_checks") or [],
+                    "caught": bool(row.get("caught")),
+                    "enforced": bool(row.get("enforced")),
+                    "hits": row.get("hits") or [],
+                    "relevant_category": rcat,
+                    "target_policy_hint": row.get("target_policy_hint") or [],
+                    "unevaluated": row.get("unevaluated") or [],
+                    "feed": row.get("feed") or {"state": "none", "reason": None, "sample_ids": []},
+                    "status": st,
+                    "guard_label": g_lbl,
+                    "disposition_label": d_lbl,
+                }
+            )
+
+    total = len(items)
+    capped = items[: max(1, min(int(limit or 200), 1000))]
+    return {"items": capped, "total": total, "stats": stats}

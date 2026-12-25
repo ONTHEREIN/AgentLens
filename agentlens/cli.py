@@ -1496,6 +1496,10 @@ def cmd_evalguard_replay(args: argparse.Namespace, console: Console) -> int:
             aid, _ = evalguard.resolve_agent_id(rdir.name, s, traces, adapter_ids=adapter_ids, suite_of=suite_of)
             if aid != args.agent:
                 continue
+        feed_store = None
+        if getattr(args, "feed", False):
+            from .loop import PolicyDatasetStore
+            feed_store = PolicyDatasetStore(root / "reviews" / "policy_dataset.jsonl")
         res = evalguard.replay_run(
             rdir,
             engine,
@@ -1506,7 +1510,7 @@ def cmd_evalguard_replay(args: argparse.Namespace, console: Console) -> int:
             adapter_ids=adapter_ids,
             policies=policies,
             policy_unevaluated=uneval,
-            feed=None,
+            feed=feed_store,
         )
         results_meta.append(res["meta"])
 
@@ -1935,6 +1939,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eg_rep.add_argument("--results-dir", default=str(DEFAULT_OUT), help="运行结果目录")
     p_eg_rep.add_argument("--policies-dir", default=str(ROOT / "policies"), help="策略目录")
     p_eg_rep.add_argument("--root", default=str(ROOT), help="工作区根目录")
+    p_eg_rep.add_argument("--feed", action="store_true", help="将满足条件的治理类漏报幂等入库（默认只回放不写库）")
     p_eg_rep.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_eg_rep.set_defaults(func=cmd_evalguard_replay)
 

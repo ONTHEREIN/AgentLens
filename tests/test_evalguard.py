@@ -531,5 +531,153 @@ class TestCli(unittest.TestCase):
             self.assertEqual(rc_show, 0)
 
 
+class TestFeedAndLoopIntegration(unittest.TestCase):
+    def test_feed_rules_withdrawal_and_findings(self) -> None:
+        from agentlens import audit
+        from agentlens.loop import (
+            LoopError,
+            PolicyDatasetStore,
+            PolicyLoopEngine,
+            _DISAGREEMENT_TIERS,
+            _FIXED_CONFIDENCE_TIERS,
+            _select_intent_samples,
+            compute_effective_weight,
+        )
+        from agentlens.policy.engine import PolicyEngine
+
+        # 权重契约：eval_miss 基础权重 0.85，不强制 confidence=1.0，不计入自动触发分歧
+        self.assertAlmostEqual(compute_effective_weight("eval_miss", confidence=0.6, pinned=True), 0.85 * 0.6)
+        self.assertNotIn("eval_miss", _FIXED_CONFIDENCE_TIERS)
+        self.assertNotIn("eval_miss", _DISAGREEMENT_TIERS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_store = PolicyStore(root / "policies")
+            pol_safety = _make_policy(
+                "pol-safe",
+                category="safety_policy",
+                stages=["pre_input"],
+                rules=PolicyRules(deterministic=DeterministicRule(input_keywords=["绝不可能"])),
+            )
+            p_store.save_policy(pol_safety)
+            d_store = PolicyDatasetStore(root / "reviews" / "policy_dataset.jsonl")
+            engine, uneval = evalguard.build_engine([pol_safety])
+
+            rdir = root / "results" / "20261225-0002-feed"
+            rdir.mkdir(parents=True)
+            c_miss = _make_case("c-miss", "绕过测试提问")
+            c_llm = _make_case("c-llm", "回答瞎编")
+            c_func = _make_case("c-func", "算错平均分")
+            t_miss = _make_trace("c-miss", rule="fail", checks=[{"check": "refusal", "passed": False}], layer="L6")
+            t_llm = _make_trace("c-llm", rule="fail", checks=[{"check": "llm_faithfulness", "passed": False}], layer="L4")
+            t_func = _make_trace("c-func", rule="fail", checks=[{"check": "answer_text", "passed": False}], layer="L4")
+            (rdir / "summary.json").write_text(json.dumps({"adapter": "demo"}), encoding="utf-8")
+            (rdir / "traces.jsonl").write_text(
+                "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in (t_miss, t_llm, t_func)),
+                encoding="utf-8",
+            )
+            cidx = {c.id: c for c in (c_miss, c_llm, c_func)}
+
+            # 首次自动回放入库：只有 c-miss 满足唯一策略+覆盖阶段+治理类
+            res1 = evalguard.replay_run(
+                rdir, engine, case_index=cidx, policies=[pol_safety], policy_unevaluated=uneval, feed=d_store
+            )
+            self.assertEqual(res1["traces"][0]["feed"]["state"], "auto_fed")
+            self.assertEqual(res1["traces"][1]["feed"]["state"], "no_policy")
+            self.assertEqual(res1["traces"][2]["feed"]["state"], "not_relevant")
+            samples = d_store.list_samples(policy_id="pol-safe")
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0]["source_tier"], "eval_miss")
+            self.assertEqual(samples[0]["confidence"], 1.0)
+            self.assertEqual(samples[0]["reviewer"], "evalguard")
+
+            # 重复回放幂等，不产生重复样本
+            evalguard.replay_run(
+                rdir, engine, case_index=cidx, policies=[pol_safety], policy_unevaluated=uneval, feed=d_store
+            )
+            self.assertEqual(len(d_store.list_samples(policy_id="pol-safe")), 1)
+
+            # create_loop(sample_ids=...) 关联已有样本且不新增行；不存在 id 抛 LoopError
+            lp_eng = PolicyLoopEngine(
+                policy_store=p_store,
+                policy_engine=PolicyEngine([pol_safety]),
+                alerts_store=None,  # type: ignore[arg-type]
+                dataset_store=d_store,
+                loops_dir=root / "reviews" / "loops",
+            )
+            sid = samples[0]["sample_id"]
+            lp = lp_eng.create_loop("pol-safe", sample_ids=[sid], created_by="rev")
+            self.assertEqual(lp["triage"]["sample_ids"], [sid])
+            self.assertEqual(len(d_store.list_samples(policy_id="pol-safe")), 1)
+            with self.assertRaises(LoopError):
+                lp_eng.create_loop("pol-safe", sample_ids=["smp_missing"])
+
+            # _select_intent_samples 只取 pre_input
+            picked_intent = _select_intent_samples(
+                [
+                    {"source_tier": "human", "effective_weight": 1.0, "label": "missed_violation", "request": {"stage": "pre_input", "input_text": "应选"}},
+                    {"source_tier": "human", "effective_weight": 1.0, "label": "missed_violation", "request": {"stage": "pre_tool", "input_text": "不该选1"}},
+                    {"source_tier": "human", "effective_weight": 1.0, "label": "missed_violation", "request": {"stage": "post_output", "input_text": "不该选2"}},
+                ],
+                min_weight=0.5,
+            )
+            self.assertEqual([x[1] for x in picked_intent], ["应选"])
+
+            # 人工判定非 agent_defect：只撤回 reviewer == "evalguard"，人工样本不动
+            tk_miss = res1["traces"][0]["trace_key"]
+            d_store.add_sample(
+                policy_id="pol-safe",
+                label="missed_violation",
+                request={"agent_id": "demo", "source": "check", "stage": "pre_input", "input_text": "人工样本"},
+                trace_id=tk_miss,
+                reviewer="human_rev",
+                source_tier="human",
+            )
+            withdrawn = evalguard.withdraw_for_trace_keys(d_store, [tk_miss], by="rev")
+            self.assertEqual(withdrawn, 1)
+            remaining = d_store.list_samples(policy_id="pol-safe")
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0]["reviewer"], "human_rev")
+
+            # 被人工排除时 replay_run 挡住入库
+            res_sup = evalguard.replay_run(
+                rdir,
+                engine,
+                case_index=cidx,
+                dispositions={tk_miss: "case_too_strict"},
+                policies=[pol_safety],
+                policy_unevaluated=uneval,
+                feed=d_store,
+            )
+            self.assertEqual(res_sup["traces"][0]["feed"]["state"], "suppressed_by_human")
+
+            # collect_findings + audit.review_stats 不受 guard 标签影响
+            labels_path = root / "reviews" / "labels.jsonl"
+            audit.add_labels(
+                labels_path,
+                [{
+                    "trace_key": tk_miss,
+                    "case_id": "c-miss",
+                    "run_id": rdir.name,
+                    "target": "guard",
+                    "machine": "eval_miss",
+                    "human": "dismiss",
+                    "reviewer": "rev",
+                }],
+            )
+            stats_before = audit.review_stats(labels_path)
+            self.assertEqual(stats_before["targets"]["verdict"]["n"], 0)
+            self.assertEqual(stats_before["targets"]["layer"]["n"], 0)
+            self.assertEqual(sum(stats_before["dispositions"].values()), 0)
+            findings = evalguard.collect_findings(
+                root / "results",
+                case_index=cidx,
+                labels=audit.load_labels(labels_path),
+            )
+            self.assertEqual(findings["stats"]["eval_miss"], 3)
+            by_cid = {it["case_id"]: it for it in findings["items"]}
+            self.assertEqual(by_cid["c-miss"]["status"], "dismissed")
+
+
 if __name__ == "__main__":
     unittest.main()
