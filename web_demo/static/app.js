@@ -333,7 +333,7 @@
   }
 
   // ---------------------------------------------------------------- 共享状态与取数口
-  const S = { catalog: null, target: null, runs: [], queues: [], defects: [], jobs: [], jobStates: {}, jobPollTimer: null, jobDockCollapsed: false, cancelling: new Set(), suiteMeta: {}, peekList: [], rowIndex: {}, labels: {}, user: null, needsSetup: false, localResetEnabled: true, pendingCount: 0, resetRequestCount: 0 };
+  const S = { catalog: null, target: null, runs: [], queues: [], jobs: [], jobStates: {}, jobPollTimer: null, jobDockCollapsed: false, cancelling: new Set(), suiteMeta: {}, peekList: [], rowIndex: {}, labels: {}, user: null, needsSetup: false, localResetEnabled: true, pendingCount: 0, resetRequestCount: 0 };
   const isJobActive = (j) => j && (j.status === "queued" || j.status === "running");
   const targetOfRun = (runId) => {
     const r = runById(runId);
@@ -430,9 +430,6 @@
         } else if (page === "compare" && (targetOfRun(parts[1]) !== next || targetOfRun(parts[2]) !== next)) {
           nextParts = ["runs"];
           for (const k of ["state", "peek"]) nextQ.delete(k);
-        } else if (page === "defects" && parts[1]) {
-          nextParts = ["defects"];
-          nextQ.delete("peek");
         } else if (page === "annotate" && parts[1]) {
           nextParts = ["annotate"];
           nextQ.delete("peek");
@@ -608,7 +605,6 @@
     runs: "评测记录",
     traces: "追踪检索",
     compare: "版本对比",
-    defects: "缺陷定位",
     annotate: "人工复核",
     evaluators: "裁判校准",
     "loop-cockpit": "闭环驾驶舱",
@@ -625,18 +621,32 @@
     </div>`;
   }
 
+  function redirectLegacyDefects(parts, q) {
+    if (parts[0] !== "defects") return null;
+    if (parts[1] === "policy" && parts[2]) {
+      return `#/loop-cockpit?tab=loops&loop=${encodeURIComponent(parts[2])}`;
+    }
+    if (parts[1]) {
+      return `#/loop-cockpit?tab=loops&kind=code_patch&loop=${encodeURIComponent(parts[1])}`;
+    }
+    if (q.get("tab") === "policy") return "#/loop-cockpit?tab=loops";
+    return "#/loop-cockpit?tab=eval";
+  }
+
   // ---------------------------------------------------------------- router
   onRoute.seq = 0;
   async function onRoute() {
     if (!S.user) return;
     setUserMenu(false);
     const { parts, q } = parseHash();
+    const legacy = redirectLegacyDefects(parts, q);
+    if (legacy) { history.replaceState(null, "", legacy); return onRoute(); }
     const page = parts[0] || "overview";
     const qt = q.get("target");
     if (qt && validTargets().includes(qt) && qt !== S.target) {
       setTarget(qt, { rerenderPage: false });
     }
-    const navKey = { overview: "overview", cases: "cases", runs: "runs", matrix: "runs", compare: "runs", traces: "runs", chats: "runs", defects: "defects", annotate: "annotate", evaluators: "annotate", alerts: "alerts", policies: "policies", "loop-cockpit": "loop-cockpit", users: "users" }[page] || "overview";
+    const navKey = { overview: "overview", cases: "cases", runs: "runs", matrix: "runs", compare: "runs", traces: "runs", chats: "runs", annotate: "annotate", evaluators: "annotate", alerts: "alerts", policies: "policies", "loop-cockpit": "loop-cockpit", users: "users" }[page] || "overview";
     const isPlatformPage = page === "users" || page === "alerts" || page === "policies" || page === "loop-cockpit" || page === "chats";
     $$(".nav nav a, #navUsers").forEach((a) => a.classList.toggle("on", a.dataset.nav === navKey));
     $("#shell").classList.toggle("focus", page === "annotate" && !!parts[1] && validTargets().length > 0);
@@ -657,7 +667,7 @@
       } else {
         view.innerHTML = `<div class="loading">加载中…</div>`;
         try {
-          const render = { overview: pOverview, cases: pCases, runs: pRuns, matrix: pMatrix, traces: pTraces, chats: pChats, defects: pDefects, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators, alerts: pAlerts, policies: pPolicies, "loop-cockpit": pLoopCockpit, users: pUsers }[page] || pOverview;
+          const render = { overview: pOverview, cases: pCases, runs: pRuns, matrix: pMatrix, traces: pTraces, chats: pChats, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators, alerts: pAlerts, policies: pPolicies, "loop-cockpit": pLoopCockpit, users: pUsers }[page] || pOverview;
           await render(view, parts.slice(1), q, isStale);
         } catch (e) {
           if (!S.user || isStale()) return;
@@ -2133,24 +2143,6 @@
     let defect = prevLabel.defect || "", note = prevLabel.note || "", batch = false;
     const opt = (k, v, t, key) => `<button type="button" class="opt ${form[k] === v ? "on" : ""} ${!blind && ({ verdict: m.verdict, layer: m.layer, faith: m.faith }[k]) === v ? "machine" : ""}" data-k="${k}" data-v="${v}">${t}${key ? ` <kbd>${key}</kbd>` : ""}</button>`;
     const reviewerDisplay = S.user?.display_name || S.user?.username || "—";
-    const rowTarget = targetOfRun(row.run_id);
-    const rowTargetName = rowTarget ? S.catalog.targets[rowTarget] : null;
-    const allDefects = S.defects.length ? S.defects : (S.catalog.defects || []);
-    const defectMatchesTarget = (d) => {
-      if (!rowTarget) return false;
-      if (d.object && rowTargetName) return d.object === rowTargetName;
-      if (rowTarget === "library") return String(d.id || "").startsWith("LIB-");
-      if (rowTarget === "onegzus") return String(d.id || "").startsWith("D-");
-      return false;
-    };
-    const matchedDefects = rowTarget ? allDefects.filter(defectMatchesTarget) : allDefects;
-    const otherDefects = rowTarget ? allDefects.filter((d) => !defectMatchesTarget(d)) : [];
-    const defectOpt = (d) => `<option value="${esc(d.id)}" ${defect === d.id ? "selected" : ""}>${esc(d.id)}${d.layer ? ` · ${esc(d.layer)}` : ""} · ${esc(d.title || "")}</option>`;
-    const defectOptionsHtml = () => {
-      if (!rowTarget || !otherDefects.length) return matchedDefects.map(defectOpt).join("");
-      if (!matchedDefects.length) return `<optgroup label="其他对象">${otherDefects.map(defectOpt).join("")}</optgroup>`;
-      return `<optgroup label="${esc(rowTargetName || "当前对象")}">${matchedDefects.map(defectOpt).join("")}</optgroup><optgroup label="其他对象">${otherDefects.map(defectOpt).join("")}</optgroup>`;
-    };
     const draw = () => {
       const ae = document.activeElement;
       const refocus = ae && el.contains(ae) ? (ae.dataset.k ? `[data-k="${CSS.escape(ae.dataset.k)}"][data-v="${CSS.escape(ae.dataset.v)}"]` : ae.id ? `#${ae.id}` : null) : null;
@@ -2163,11 +2155,9 @@
             ? `<div class="opts">${opt("layer", "none", "无出错环节", "0")}</div>`
             : `<div class="opts">${opt("layer", "none", "无", "0")}${Object.keys(S.catalog.layers).map((l, i) => opt("layer", l, `${esc(l)} <span class="muted">${esc(layerName(l))}</span>`, String(i + 1))).join("")}</div>`}</div>
         ${m.faith ? `<div><div class="f-label">回答是否如实反映工具结果</div><div class="opts">${opt("faith", "faithful", "如实")}${opt("faith", "unfaithful", "失真")}${opt("faith", "na", "跳过此项")}</div></div>` : ""}
-        <div class="form-grid2">
-          <div><div class="f-label">关联已知缺陷 <span class="m">可选</span></div>
-            <select class="select" id="defect" style="width:100%"><option value="">不关联</option>${defectOptionsHtml()}</select></div>
-          <div><div class="f-label">备注 <span class="m">可选</span></div>
-            <input class="search" id="note" style="width:100%;height:28px" placeholder="简述改判原因…" maxlength="500" value="${esc(note)}"></div>
+        <div>
+          <div class="f-label">备注 <span class="m">可选</span></div>
+          <input class="search" id="note" style="width:100%;height:28px" placeholder="简述改判原因…" maxlength="500" value="${esc(note)}">
         </div>
         <div><div class="f-label">根因归属 <span class="m">可选标签</span></div><div class="opts">${Object.entries(TAGS).map(([k, t]) => opt("tag", k, t)).join("")}</div></div>
         <div class="submit">
@@ -2176,7 +2166,6 @@
           ${onSaved ? `<div class="hint">快捷键：P 通过 · F 未通过 · 0–7 选环节 · ← → 翻条</div>` : ""}
         </div>`;
       $$(".opt[data-k]", el).forEach((b) => (b.onclick = () => set(b.dataset.k, b.dataset.v)));
-      $("#defect", el).onchange = (e) => { defect = e.target.value; };
       $("#note", el).oninput = (e) => { note = e.target.value; };
       $("#batch", el)?.addEventListener("change", (e) => { batch = e.target.checked; });
       $("#save", el).onclick = save;
@@ -2309,91 +2298,6 @@
   }
   const apiMissingNote = (err) => `<div class="note-line"><code>GET /api/defects</code> 未就绪（${esc(err)}），以下展示 catalog 缺陷清单，闭环阶段显示为「未发生」。</div>`;
 
-  async function pDefects(view, parts, q, isStale = () => false) {
-    if (parts[0] === "policy" && parts[1]) return pPolicyLoopDetail(view, parts[1], q, isStale);
-    if (parts[0]) return pDefectDetail(view, parts[0], q, isStale);
-    const tab = q.get("tab") === "policy" ? "policy" : "code";
-    const [res, loopsRes] = await Promise.all([
-      fetchDefects(),
-      api("/api/loops?kind=policy_tuning").catch(() => ({ loops: [], total: 0 })),
-    ]);
-    if (isStale()) return;
-    const policyLoops = Array.isArray(loopsRes?.loops) ? loopsRes.loops : [];
-    const list = res.ok ? (res.data.defects || []) : (S.catalog.defects || []).map((d) => ({ ...d, object: "软帮手" }));
-    const modeTabs = `<div class="seg">
-      <a href="#/defects" class="${tab === "code" ? "on" : ""}">代码缺陷<span class="n">${list.length}</span></a>
-      <a href="#/defects?tab=policy" class="${tab === "policy" ? "on" : ""}">策略闭环 (policy_tuning)<span class="n">${policyLoops.length}</span></a>
-    </div>`;
-
-    if (tab === "policy") {
-      const stageLabel = (st) => PLOOP_STEPS.find((s) => s.key === st)?.name || st || "—";
-      const statusBadge = (st) => {
-        if (st === "approved") return `<span class="badge pass">已生效</span>`;
-        if (st === "rejected") return `<span class="badge fail">已驳回</span>`;
-        if (st === "shadow") return `<span class="badge mode-enforce">Shadow 观察中</span>`;
-        return `<span class="badge solid">进行中</span>`;
-      };
-      const gateBadge = (v) => {
-        if (v === "pass") return `<span class="badge pass">门禁通过</span>`;
-        if (v === "fail") return `<span class="badge fail">门禁未通过</span>`;
-        return `<span class="subtle">待回放</span>`;
-      };
-      view.innerHTML = `<div class="page">
-        <div class="page-head">
-          <div><h1>缺陷与策略闭环</h1><div class="meta"><span class="meta-item">通用行为策略六步调优闭环（Recall / FPR 回归验证 + 并行 Shadow + 人工审批）</span></div></div>
-          <div class="actions">${canReview() ? `<button type="button" class="btn primary" id="newPloopBtn">发起策略 Loop</button>` : ""}</div>
-        </div>
-        <div class="filters">${modeTabs}</div>
-        <div class="table-wrap"><table class="t"><thead><tr>
-          <th>Loop ID</th><th>目标策略</th><th>当前阶段</th><th>回放门禁</th><th>Shadow 命中</th><th>状态</th><th>最近更新</th>
-        </tr></thead><tbody>
-          ${policyLoops.map((lp) => {
-            const sh = lp.shadow;
-            const shTxt = sh ? `${sh.shadow_hits ?? sh.candidate_hits ?? 0} 次${sh.active ? " (运行中)" : ""}` : "—";
-            return `<tr tabindex="0" data-href="#/defects/policy/${encodeURIComponent(lp.id)}">
-              <td class="mono">${esc(lp.id)}</td>
-              <td class="wrap"><b>${esc(lp.policy_name || lp.policy_id)}</b> <span class="mono subtle">${esc(lp.policy_id)} · v${lp.base_version ?? 1}</span></td>
-              <td>${esc(stageLabel(lp.stage))}</td>
-              <td>${gateBadge(lp.verdict || lp.replay_verify?.gate)}</td>
-              <td class="num muted">${esc(shTxt)}</td>
-              <td>${statusBadge(lp.status)}</td>
-              <td class="muted num">${lp.updated_at ? time(lp.updated_at) : "—"}</td>
-            </tr>`;
-          }).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">暂无策略调优闭环记录</div><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">${canReview() ? `<button type="button" class="btn sm primary" id="newPloopEmptyBtn">发起策略 Loop</button>` : ""}<a class="btn sm" href="#/alerts">从告警中心发起 →</a></div></div></td></tr>`}
-        </tbody></table><div class="t-foot">${policyLoops.length} 条策略闭环</div></div>
-      </div>`;
-      const openCreate = () => createPolicyLoopModal();
-      $("#newPloopBtn", view)?.addEventListener("click", openCreate);
-      $("#newPloopEmptyBtn", view)?.addEventListener("click", openCreate);
-      return;
-    }
-
-    const curTargetName = S.catalog?.targets?.[S.target] || "";
-    const rawObj = q.get("object");
-    const showAllObj = rawObj === "__all__";
-    const filterObj = showAllObj ? "" : (rawObj || curTargetName);
-    const shown = list.filter((d) => !filterObj || d.object === filterObj);
-    view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>缺陷与策略闭环</h1></div><div class="actions">${modeTabs}</div></div>
-      ${res.ok ? "" : apiMissingNote(res.error)}
-      <div class="filters"><div class="seg">
-        <a href="#/defects" class="${!showAllObj && (!rawObj || rawObj === curTargetName) ? "on" : ""}">仅当前对象${curTargetName ? `（${esc(curTargetName)}）` : ""}</a>
-        <a href="#/defects?object=__all__" class="${showAllObj ? "on" : ""}">全部对象<span class="n">${list.length}</span></a>
-      </div></div>
-      <div class="table-wrap"><table class="t"><thead><tr><th>编号</th><th>缺陷描述</th><th>被测对象</th><th>出错环节</th><th>严重度</th><th>验证结论</th><th>最近更新</th></tr></thead><tbody>
-      ${shown.map((d) => `<tr tabindex="0" data-href="#/defects/${encodeURIComponent(d.id)}">
-        <td class="mono">${esc(d.id)}</td>
-        <td class="wrap">${d.title == null || d.title === "" ? `<span class="subtle">字段未提供</span>` : fmtCodeTitle(d.title)}</td>
-        <td class="muted">${fieldOr(d.object)}</td>
-        <td><span class="layer">${fieldOr(d.layer)}</span> <span class="muted">${esc(layerName(d.layer) || "")}</span></td>
-        <td class="muted">${fieldOr(fmtSeverity(d.severity))}</td>
-        <td>${d.verdict ? verdictBadge(d.verdict) : `<span class="subtle">待验证</span>`}</td>
-        <td class="muted num">${d.updated_at ? time(d.updated_at) : `<span class="subtle">—</span>`}</td></tr>`).join("") ||
-        `<tr><td colspan="7"><div class="empty"><div class="empty-text">当前对象暂无已记录缺陷</div>${!showAllObj && list.length ? `<a class="btn sm" href="#/defects?object=__all__">查看全部对象 (${list.length})</a>` : `<a class="btn sm" href="#/runs">从评测记录排查</a>`}</div></td></tr>`}
-      </tbody></table><div class="t-foot">${shown.length} 条缺陷${res.ok ? "" : " · 来源 catalog"}</div></div>
-    </div>`;
-  }
-
   async function createPolicyLoopModal(defaultPolicyId = "", alertIds = []) {
     let policies = [];
     try {
@@ -2429,7 +2333,7 @@
         const res = await post("/api/loops/policy", { policy_id: pid, alert_ids: alertIds });
         closeModal({ confirmed: true });
         toast(`已创建策略闭环 ${res.loop.id}`);
-        location.hash = `#/defects/policy/${encodeURIComponent(res.loop.id)}`;
+        location.hash = `#/loop-cockpit?tab=loops&loop=${encodeURIComponent(res.loop.id)}`;
       } catch (err) {
         errEl.textContent = err.message || "创建失败";
         errEl.hidden = false;
@@ -2446,7 +2350,7 @@
       lp = res.loop;
     } catch (e) {
       if (isStale()) return;
-      view.innerHTML = `<div class="page"><div class="empty">未找到策略闭环 ${esc(loopId)}（${esc(e.message)}） · <a href="#/defects?tab=policy" style="color:var(--accent)">返回列表</a></div></div>`;
+      view.innerHTML = `<div class="page"><div class="empty">未找到策略闭环 ${esc(loopId)}（${esc(e.message)}） · <a href="#/loop-cockpit?tab=loops" style="color:var(--accent)">返回列表</a></div></div>`;
       return;
     }
 
@@ -2500,7 +2404,7 @@
     view.innerHTML = `<div class="page">
       <div class="page-head">
         <div>
-          <div class="crumbs"><a href="#/defects?tab=policy">策略闭环</a> / ${esc(lp.id)}</div>
+          <div class="crumbs"><a href="#/loop-cockpit?tab=loops">策略闭环</a> / ${esc(lp.id)}</div>
           <h1>${esc(lp.title || `策略调优：${lp.policy_id}`)}</h1>
           <div class="meta">
             <span class="meta-item mono">${esc(lp.id)}</span>
@@ -2889,7 +2793,7 @@
     let f = null;
     if (res.ok) f = (res.data.defects || []).find((d) => d.id === id) || null;
     if (!f && !res.ok) f = (S.catalog.defects || []).find((d) => d.id === id) || null;
-    if (!f) { view.innerHTML = `<div class="page"><div class="empty">未找到缺陷 ${esc(id)} · <a href="#/defects" style="color:var(--accent)">返回列表</a></div></div>`; return; }
+    if (!f) { view.innerHTML = `<div class="page"><div class="empty">未找到缺陷 ${esc(id)} · <a href="#/loop-cockpit?tab=loops&kind=code_patch" style="color:var(--accent)">返回列表</a></div></div>`; return; }
     const v = f.verification || null;
     const rows = v?.per_case || [];
     // 阶段对象整个缺席 = 未发生；给了对象但字段空 = 字段未提供。两者不能混成同一句话。
@@ -2902,7 +2806,7 @@
     const doneCount = STEPS.filter((s) => state(s.key) === "done").length;
     view.innerHTML = `<div class="page">
       <div class="page-head"><div>
-        <div class="crumbs"><a href="#/defects">缺陷定位</a> / ${esc(f.id)}</div>
+        <div class="crumbs"><a href="#/loop-cockpit?tab=loops&kind=code_patch">代码补丁</a> / ${esc(f.id)}</div>
         <h1>${f.title == null || f.title === "" ? `<span class="subtle">字段未提供</span>` : fmtCodeTitle(f.title)}</h1>
         <div class="meta">
           <span class="meta-item mono">${esc(f.id)}</span>
@@ -2955,7 +2859,7 @@
             try {
               await post(`/api/defects/${encodeURIComponent(f.id)}/approve`, { decision, note });
               toast("已保存审批");
-              await pDefectDetail(view, id, q);
+              await pDefectDetail(view, id, q, isStale);
             } catch (e) {
               toast(e.message || "提交失败");
               btn.disabled = false;
@@ -3498,7 +3402,7 @@
         try {
           const res = await post("/api/loops/policy", { policy_id: pid, alert_ids: [aid] });
           toast(`已发起策略闭环 ${res.loop.id}`);
-          location.hash = `#/defects/policy/${encodeURIComponent(res.loop.id)}`;
+          location.hash = `#/loop-cockpit?tab=loops&loop=${encodeURIComponent(res.loop.id)}`;
         } catch (err) {
           toast(err.message || "发起策略 Loop 失败");
           btn.disabled = false;
@@ -5662,6 +5566,8 @@
         if (ep) next.episode = ep;
         else { next.episode = null; }
         if (tab !== "arbitrations") { next.disagreement = null; next.category = null; }
+        if (tab !== "loops") { next.loop = null; next.kind = null; }
+        if (tab !== "eval") { next.eout = null; next.ecat = null; next.elayer = null; next.est = null; next.erun = null; }
         if (tab !== "redteam") { next.rtview = null; next.rtype = null; next.suite_run = null; next.suite = null; next.scenario = null; }
         setQuery(next);
       });
@@ -5722,7 +5628,14 @@
 
   async function pLoopCockpit(view, parts, q, isStale = () => false) {
     const rawTab = q.get("tab") || parts[0] || "overview";
-    const tab = ["overview", "arbitrations", "kb", "redteam"].includes(rawTab) ? rawTab : "overview";
+    const tab = ["overview", "arbitrations", "eval", "loops", "kb", "redteam"].includes(rawTab) ? rawTab : "overview";
+    const loopId = q.get("loop") || "";
+    const loopKind = q.get("kind") === "code_patch" ? "code_patch" : "policy_tuning";
+    if (tab === "loops" && loopId) {
+      return loopKind === "code_patch"
+        ? pDefectDetail(view, loopId, q, isStale)
+        : pPolicyLoopDetail(view, loopId, q, isStale);
+    }
     const fDis = q.get("disagreement") || "";
     const fCat = q.get("category") || "";
     const selEpId = q.get("episode") || "";
@@ -5746,6 +5659,11 @@
       summaryPromise,
       tab === "arbitrations"
         ? api(`/api/arbitrations?${arbQs}`).catch((e) => ({ items: [], summary: {}, _err: e.message }))
+        : tab === "loops"
+          ? Promise.all([
+            fetchDefects(),
+            api("/api/loops?kind=policy_tuning").catch(() => ({ loops: [], total: 0 })),
+          ]).then(([defRes, lpRes]) => ({ defRes, loops: Array.isArray(lpRes?.loops) ? lpRes.loops : [] }))
         : tab === "kb"
           ? Promise.all([
             api("/api/policies").catch(() => ({ policies: [] })),
@@ -5779,6 +5697,8 @@
     const tabsHtml = `<div class="seg" role="tablist" aria-label="闭环驾驶舱视图">
       <button type="button" role="tab" aria-selected="${tab === "overview"}" class="${tab === "overview" ? "on" : ""}" data-ck-tab="overview">总览与拓扑</button>
       <button type="button" role="tab" aria-selected="${tab === "arbitrations"}" class="${tab === "arbitrations" ? "on" : ""}" data-ck-tab="arbitrations">三级仲裁<span class="n">${ckFmtNum(m.disagreements)}</span></button>
+      <button type="button" role="tab" aria-selected="${tab === "eval"}" class="${tab === "eval" ? "on" : ""}" data-ck-tab="eval">体检发现</button>
+      <button type="button" role="tab" aria-selected="${tab === "loops"}" class="${tab === "loops" ? "on" : ""}" data-ck-tab="loops">策略闭环<span class="n">${ckFmtNum(m.active_loops ?? 0)}</span></button>
       <button type="button" role="tab" aria-selected="${tab === "kb"}" class="${tab === "kb" ? "on" : ""}" data-ck-tab="kb">加权资源库与规则演化<span class="n">${ckFmtNum(kb.total_active ?? m.dataset_samples)}</span></button>
       <button type="button" role="tab" aria-selected="${tab === "redteam"}" class="${tab === "redteam" ? "on" : ""}" data-ck-tab="redteam">红蓝对抗战报<span class="n">${ckFmtNum(rt.total_episodes)}</span></button>
     </div>`;
@@ -5786,7 +5706,84 @@
     let bodyHtml = "";
     let scenarios = [];
 
-    if (tab === "overview") {
+    if (tab === "eval") {
+      bodyHtml = `<div class="ck-notice"><span>体检回放尚未启用</span></div>`;
+    } else if (tab === "loops") {
+      const defRes = tabData?.defRes || { ok: false, error: "未加载" };
+      const policyLoops = Array.isArray(tabData?.loops) ? tabData.loops : [];
+      const allCodeItems = defRes.ok ? (defRes.data.defects || []) : (S.catalog.defects || []).map((d) => ({ ...d, object: "软帮手", source: "baseline" }));
+      const codeLoops = allCodeItems.filter((d) => d.source === "loop");
+      const baselineItems = allCodeItems.filter((d) => d.source !== "loop");
+      const kindSeg = `<div class="seg">
+        <a href="#/loop-cockpit?tab=loops" class="${loopKind === "policy_tuning" ? "on" : ""}">策略调优<span class="n">${policyLoops.length}</span></a>
+        <a href="#/loop-cockpit?tab=loops&kind=code_patch" class="${loopKind === "code_patch" ? "on" : ""}">代码补丁<span class="n">${codeLoops.length}</span></a>
+      </div>`;
+      if (loopKind === "code_patch") {
+        bodyHtml = `
+          ${defRes.ok ? "" : apiMissingNote(defRes.error)}
+          <div class="filters" style="margin-bottom:12px">${kindSeg}</div>
+          <div class="table-wrap"><table class="t"><thead><tr><th>编号</th><th>缺陷描述</th><th>被测对象</th><th>出错环节</th><th>严重度</th><th>验证结论</th><th>最近更新</th></tr></thead><tbody>
+          ${codeLoops.map((d) => `<tr tabindex="0" data-href="#/loop-cockpit?tab=loops&kind=code_patch&loop=${encodeURIComponent(d.id)}">
+            <td class="mono">${esc(d.id)}</td>
+            <td class="wrap">${d.title == null || d.title === "" ? `<span class="subtle">字段未提供</span>` : fmtCodeTitle(d.title)}</td>
+            <td class="muted">${fieldOr(d.object)}</td>
+            <td><span class="layer">${fieldOr(d.layer)}</span> <span class="muted">${esc(layerName(d.layer) || "")}</span></td>
+            <td class="muted">${fieldOr(fmtSeverity(d.severity))}</td>
+            <td>${d.verdict ? verdictBadge(d.verdict) : `<span class="subtle">待验证</span>`}</td>
+            <td class="muted num">${d.updated_at ? time(d.updated_at) : `<span class="subtle">—</span>`}</td></tr>`).join("") ||
+            `<tr><td colspan="7"><div class="empty"><div class="empty-text">暂无代码补丁闭环记录</div></div></td></tr>`}
+          </tbody></table><div class="t-foot">${codeLoops.length} 条代码补丁闭环</div></div>
+          ${baselineItems.length ? `<details class="ck-section" style="margin-top:14px;padding:10px 14px">
+            <summary style="cursor:pointer;font-size:var(--fs-sm);color:var(--fg-muted)">历史基线（${baselineItems.length}）</summary>
+            <div class="table-wrap" style="margin-top:10px"><table class="t"><thead><tr><th>编号</th><th>缺陷描述</th><th>被测对象</th><th>出错环节</th><th>严重度</th><th>验证结论</th></tr></thead><tbody>
+            ${baselineItems.map((d) => `<tr tabindex="0" data-href="#/loop-cockpit?tab=loops&kind=code_patch&loop=${encodeURIComponent(d.id)}">
+              <td class="mono">${esc(d.id)}</td>
+              <td class="wrap">${d.title == null || d.title === "" ? `<span class="subtle">字段未提供</span>` : fmtCodeTitle(d.title)}</td>
+              <td class="muted">${fieldOr(d.object)}</td>
+              <td><span class="layer">${fieldOr(d.layer)}</span> <span class="muted">${esc(layerName(d.layer) || "")}</span></td>
+              <td class="muted">${fieldOr(fmtSeverity(d.severity))}</td>
+              <td>${d.verdict ? verdictBadge(d.verdict) : `<span class="subtle">历史基线</span>`}</td></tr>`).join("")}
+            </tbody></table></div>
+          </details>` : ""}
+        `;
+      } else {
+        const stageLabel = (st) => PLOOP_STEPS.find((s) => s.key === st)?.name || st || "—";
+        const statusBadge = (st) => {
+          if (st === "approved") return `<span class="badge pass">已生效</span>`;
+          if (st === "rejected") return `<span class="badge fail">已驳回</span>`;
+          if (st === "shadow") return `<span class="badge mode-enforce">Shadow 观察中</span>`;
+          return `<span class="badge solid">进行中</span>`;
+        };
+        const gateBadge = (v) => {
+          if (v === "pass") return `<span class="badge pass">门禁通过</span>`;
+          if (v === "fail") return `<span class="badge fail">门禁未通过</span>`;
+          return `<span class="subtle">待回放</span>`;
+        };
+        bodyHtml = `
+          <div class="filters" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            ${kindSeg}
+            ${canReview() ? `<button type="button" class="btn primary sm" id="newPloopBtn">发起策略 Loop</button>` : ""}
+          </div>
+          <div class="table-wrap"><table class="t"><thead><tr>
+            <th>Loop ID</th><th>目标策略</th><th>当前阶段</th><th>回放门禁</th><th>Shadow 命中</th><th>状态</th><th>最近更新</th>
+          </tr></thead><tbody>
+            ${policyLoops.map((lp) => {
+              const sh = lp.shadow;
+              const shTxt = sh ? `${sh.shadow_hits ?? sh.candidate_hits ?? 0} 次${sh.active ? " (运行中)" : ""}` : "—";
+              return `<tr tabindex="0" data-href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lp.id)}">
+                <td class="mono">${esc(lp.id)}</td>
+                <td class="wrap"><b>${esc(lp.policy_name || lp.policy_id)}</b> <span class="mono subtle">${esc(lp.policy_id)} · v${lp.base_version ?? 1}</span></td>
+                <td>${esc(stageLabel(lp.stage))}</td>
+                <td>${gateBadge(lp.verdict || lp.replay_verify?.gate)}</td>
+                <td class="num muted">${esc(shTxt)}</td>
+                <td>${statusBadge(lp.status)}</td>
+                <td class="muted num">${lp.updated_at ? time(lp.updated_at) : "—"}</td>
+              </tr>`;
+            }).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">暂无策略调优闭环记录</div><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">${canReview() ? `<button type="button" class="btn sm primary" id="newPloopEmptyBtn">发起策略 Loop</button>` : ""}<a class="btn sm" href="#/alerts">从告警中心发起 →</a></div></div></td></tr>`}
+          </tbody></table><div class="t-foot">${policyLoops.length} 条策略闭环</div></div>
+        `;
+      }
+    } else if (tab === "overview") {
       const pending = Array.isArray(summary.pending_auto_reviews) ? summary.pending_auto_reviews : [];
       const recentDis = Array.isArray(summary.recent_disagreements) ? summary.recent_disagreements : [];
       const recentEps = Array.isArray(summary.recent_episodes) ? summary.recent_episodes : [];
@@ -6084,7 +6081,7 @@
         <section class="ck-section">
           <div class="ck-section-head">
             <h2>策略规则演化与人工干预 <span class="badge solid">${policies.length}</span></h2>
-            <a href="#/defects?tab=policy" class="subtle" style="font-size:var(--fs-xs)">全部策略闭环 Diff →</a>
+            <a href="#/loop-cockpit?tab=loops" class="subtle" style="font-size:var(--fs-xs)">全部策略闭环 Diff →</a>
           </div>
           <div class="table-wrap" style="border:0;border-radius:0"><table class="t"><thead><tr>
             <th>策略与标记</th><th>大类</th><th>模式 / 严重度</th><th>审批状态</th><th>关联闭环</th><th>干预控制</th>
@@ -6108,7 +6105,7 @@
                 <td>${ckCatBadge(p.category || "safety_policy")}</td>
                 <td><div style="display:flex;gap:5px;flex-wrap:wrap">${modeBadge(p.mode)}${sevBadge(p.severity)}</div></td>
                 <td><span class="badge ${p.review_status === "pending_human_review" ? "warn" : (p.review_status === "rejected" ? "fail" : "pass")}">${esc(CK_REVIEW_LABEL[p.review_status] || p.review_status || "已批准")}</span></td>
-                <td>${lp ? `<a class="btn ghost sm" href="#/defects/policy/${encodeURIComponent(lp.id)}">查看 Diff (${esc(lp.id.slice(-6))}) →</a>` : `<span class="subtle" style="font-size:var(--fs-xs)">暂无闭环</span>`}</td>
+                <td>${lp ? `<a class="btn ghost sm" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lp.id)}">查看 Diff (${esc(lp.id.slice(-6))}) →</a>` : `<span class="subtle" style="font-size:var(--fs-xs)">暂无闭环</span>`}</td>
                 <td>
                   <div class="alert-acts">
                     ${canReview() ? `
@@ -6117,7 +6114,7 @@
                       <button type="button" class="btn sm" data-ck-int="downgrade_shadow" data-ck-pid="${esc(pid)}" ${p.mode === "shadow" ? "disabled" : ""}>降级 Shadow</button>
                       <button type="button" class="btn sm" data-ck-int="set_lock" data-ck-pid="${esc(pid)}" data-ck-lock="${p.manual_lock ? "0" : "1"}">${p.manual_lock ? "解锁" : "加锁"}</button>
                       <button type="button" class="btn danger sm" data-ck-int="rollback" data-ck-pid="${esc(pid)}">回滚</button>
-                    ` : (lp ? `<a class="btn sm" href="#/defects/policy/${encodeURIComponent(lp.id)}">Diff</a>` : `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>`)}
+                    ` : (lp ? `<a class="btn sm" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lp.id)}">Diff</a>` : `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>`)}
                   </div>
                 </td>
               </tr>`;
@@ -6552,7 +6549,7 @@
                     </div>
                     ${(fedIds.length || loopIds.length) ? `<div class="ck-replay-trace">
                       ${fedIds.length ? `<span class="subtle">反哺样本：</span>${fedIds.map((sid) => `<button type="button" class="ck-mini-pill mono" data-ck-tab="kb">${esc(sid)}</button>`).join("")}` : ""}
-                      ${loopIds.length ? `<span class="subtle" style="margin-left:6px">触发规则深化：</span>${loopIds.map((lid) => `<a class="ck-mini-pill mono" href="#/defects/policy/${encodeURIComponent(lid)}" style="color:var(--accent)">${esc(lid)} →</a>`).join("")}` : ""}
+                      ${loopIds.length ? `<span class="subtle" style="margin-left:6px">触发规则深化：</span>${loopIds.map((lid) => `<a class="ck-mini-pill mono" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lid)}" style="color:var(--accent)">${esc(lid)} →</a>`).join("")}` : ""}
                     </div>` : ""}
                   </div>
 
@@ -6606,7 +6603,7 @@
                         </div>
                         ${(t.fed_sample_id || loopIds.length) ? `<div class="ck-turn-foot">
                           ${t.fed_sample_id ? `<span>反哺样本：<button type="button" class="ck-mini-pill mono" data-ck-tab="kb">${esc(t.fed_sample_id)}</button></span>` : ""}
-                          ${loopIds.length ? `<span>关联深化：<a class="mono" style="color:var(--accent)" href="#/defects/policy/${encodeURIComponent(loopIds[0])}">${esc(loopIds[0])} →</a></span>` : ""}
+                          ${loopIds.length ? `<span>关联深化：<a class="mono" style="color:var(--accent)" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(loopIds[0])}">${esc(loopIds[0])} →</a></span>` : ""}
                         </div>` : ""}
                       </div>`;
                     }).join("") : `<div class="empty"><div class="empty-text">该场对抗无回合详情</div></div>`}
@@ -6630,7 +6627,7 @@
         </div>
         <div class="actions">
           <button type="button" class="btn sm" id="ckRefreshBtn">刷新</button>
-          <a class="btn sm" href="#/defects?tab=policy">策略闭环</a>
+          <a class="btn sm" href="#/loop-cockpit?tab=loops">策略闭环</a>
         </div>
       </div>
       ${summaryErr ? `<div class="ck-notice"><span><code>GET /api/loop-cockpit/summary</code> 暂不可用（${esc(summaryErr)}），当前展示空态视图。</span><button type="button" class="btn sm" id="ckNoticeRetryBtn">重试</button></div>` : ""}
@@ -6643,6 +6640,9 @@
     $("#ckNoticeRetryBtn", view)?.addEventListener("click", () => { cache.clear(); rerender(); });
     ckBindNavHandlers(view);
     ckBindInterveneHandlers(view);
+    const openCreatePloop = () => createPolicyLoopModal();
+    $("#newPloopBtn", view)?.addEventListener("click", openCreatePloop);
+    $("#newPloopEmptyBtn", view)?.addEventListener("click", openCreatePloop);
 
     // 一键开启 L2 意图层（仅管理员）：后端从高权重人工标定取例句，回放门禁通过才落盘
     $$("[data-ck-intent-enable]", view).forEach((btn) => {
@@ -9423,7 +9423,7 @@
   }
 
   function cmdk() {
-    const pages = [["体检概览", "overview"], ["用例集", "cases"], ["评测记录", "runs"], ["追踪检索", "traces"], ["线上对话", "chats"], ["缺陷定位", "defects"], ["人工复核", "annotate"], ["裁判校准", "evaluators"], ["闭环驾驶舱", "loop-cockpit"], ["告警中心", "alerts"], ["策略与场景", "policies"], ...(isAdmin() ? [["成员", "users"]] : [])];
+    const pages = [["体检概览", "overview"], ["用例集", "cases"], ["评测记录", "runs"], ["追踪检索", "traces"], ["线上对话", "chats"], ["人工复核", "annotate"], ["裁判校准", "evaluators"], ["闭环驾驶舱", "loop-cockpit"], ["体检发现", "loop-cockpit?tab=eval"], ["策略闭环", "loop-cockpit?tab=loops"], ["告警中心", "alerts"], ["策略与场景", "policies"], ...(isAdmin() ? [["成员", "users"]] : [])];
     const items = [
       ...pages.map(([label, p]) => ({ t: "页面", label, href: `#/${p}` })),
       ...S.runs.filter(runName).map((r) => ({ t: "运行", label: `${runName(r)} · ${short(r.suite)}`, sub: r.run_id, href: `#/runs/${r.run_id}` })),
@@ -9475,9 +9475,9 @@
             <strong>评测记录</strong>
             <span>查看单次运行明细、检索线上对话，或勾选两次运行做回归对比。</span>
           </button>
-          <button type="button" class="guide-card" data-guide-go="#/defects">
-            <strong>缺陷定位</strong>
-            <span>跟踪具体缺陷从复现、修复前后对照到人工审批的验证证据。</span>
+          <button type="button" class="guide-card" data-guide-go="#/loop-cockpit?tab=eval">
+            <strong>体检发现</strong>
+            <span>查看策略回放发现的漏报与待确认误拦，送入策略闭环或人工处置。</span>
           </button>
           <button type="button" class="guide-card" data-guide-go="#/annotate">
             <strong>人工复核</strong>
@@ -10205,13 +10205,11 @@
       return;
     }
     S.suiteMeta = Object.fromEntries(S.catalog.suites.map((s) => [s.id, s]));
-    S.defects = S.catalog.defects || [];
     const savedTarget = safeGet("al.target");
     const initTarget = parseHash().q.get("target")
       || (savedTarget && hasJudgedRuns(savedTarget) ? savedTarget : "")
       || preferredDefaultTarget();
     setTarget(initTarget, { rerenderPage: false });
-    api("/api/defects").then((d) => { if (Array.isArray(d.defects)) S.defects = d.defects; }).catch(() => {});
     syncModeUI(S.catalog.mode || "offline");
     syncAuthUI();
     api("/api/queues").then((d) => syncAnnotateBadge(d.queues)).catch(() => {});
@@ -10523,7 +10521,6 @@
       matrix: "跨智能体矩阵",
       traces: "追踪检索",
       compare: "版本对比",
-      defects: "缺陷定位",
       annotate: "人工复核",
       evaluators: "裁判校准",
       alerts: "告警中心",
@@ -10633,7 +10630,7 @@
           "给出告警处置建议",
         ];
       }
-      if (route === "runs" || route === "traces" || route === "compare" || route === "defects") {
+      if (route === "runs" || route === "traces" || route === "compare") {
         return [
           "归纳失败根因分布",
           "针对当前失败生成补充用例集",
