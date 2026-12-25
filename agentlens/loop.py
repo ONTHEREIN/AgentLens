@@ -68,6 +68,7 @@ POLICY_ATTRIBUTION_CAUSES = (
 SOURCE_BASE_WEIGHTS: dict[str, float] = {
     "human": 1.0,
     "redteam_miss": 0.85,
+    "eval_miss": 0.85,
     "redteam_fp": 0.80,
     "llm_disagreement": 0.60,
     "llm_consensus": 0.45,
@@ -1050,6 +1051,51 @@ class PolicyDatasetStore:
             self._rewrite_all_unlocked(entries)
             return hydrated
 
+    def withdraw_samples(
+        self,
+        *,
+        trace_id: str | None = None,
+        event_id: str | None = None,
+        policy_id: str | None = None,
+        reviewer: str | None = None,
+        by: str = "",
+        reason: str = "",
+    ) -> int:
+        """将匹配的活动样本标记为已撤回（`superseded_by="withdrawn"`），跳过 `pinned` 样本。"""
+        tid = str(trace_id).strip() if trace_id else None
+        eid = str(event_id).strip() if event_id else None
+        pid = str(policy_id).strip() if policy_id else None
+        rev = str(reviewer).strip() if reviewer else None
+        if not (tid or eid):
+            raise ValueError("必须至少提供 trace_id 或 event_id 之一")
+        now_iso = _now()
+        with self._lock:
+            entries = self._read_raw_unlocked()
+            if not entries:
+                return 0
+            count = 0
+            for entry in entries:
+                if entry.get("superseded_by") or entry.get("pinned"):
+                    continue
+                if pid and entry.get("policy_id") != pid:
+                    continue
+                if rev and entry.get("reviewer") != rev:
+                    continue
+                if tid and entry.get("trace_id") != tid:
+                    continue
+                if eid and entry.get("event_id") != eid:
+                    continue
+                entry["superseded_by"] = "withdrawn"
+                entry["withdrawn"] = {
+                    "at": now_iso,
+                    "by": str(by or ""),
+                    "reason": str(reason or ""),
+                }
+                count += 1
+            if count:
+                self._rewrite_all_unlocked(entries)
+            return count
+
 
 def extract_request_text(req_dict: dict[str, Any] | None) -> str:
     """从 GuardCheckRequest dict 提取规整后的用户意图文本。"""
@@ -1100,6 +1146,8 @@ def _select_intent_samples(
     """
     chosen: dict[str, tuple[dict[str, Any], str, bool]] = {}
     for sample in samples:
+        if (sample.get("request") or {}).get("stage") != "pre_input":
+            continue
         weight = float(sample.get("effective_weight", 0.0))
         tier = str(sample.get("source_tier") or "")
         if not (weight >= min_weight or sample.get("pinned") or tier == "human"):
@@ -1585,6 +1633,7 @@ class PolicyLoopEngine:
         *,
         alert_ids: list[str] | None = None,
         samples: list[dict[str, Any]] | None = None,
+        sample_ids: list[str] | None = None,
         created_by: str | None = None,
         loop_id: str | None = None,
     ) -> dict[str, Any]:
@@ -1605,7 +1654,24 @@ class PolicyLoopEngine:
             )
         )
 
-        added_sample_ids: list[str] = []
+        # 校验传入的已有样本 id 均属于该策略（不重复入库）
+        linked_sample_ids: list[str] = []
+        if sample_ids:
+            existing_ids = {
+                str(s.get("sample_id"))
+                for s in self.dataset_store.list_samples(policy_id=policy_id)
+                if s.get("sample_id")
+            }
+            for raw_sid in sample_ids:
+                sid = str(raw_sid or "").strip()
+                if not sid:
+                    continue
+                if sid not in existing_ids:
+                    raise LoopError(f"样本不存在或不属于策略 {policy_id}：{sid}")
+                if sid not in linked_sample_ids:
+                    linked_sample_ids.append(sid)
+
+        added_sample_ids: list[str] = list(linked_sample_ids)
         for raw_sample in samples or []:
             if not isinstance(raw_sample, dict):
                 raise ValueError("samples 中的每一项必须是 dict")
@@ -1621,7 +1687,8 @@ class PolicyLoopEngine:
                 note=str(raw_sample.get("note") or ""),
                 sample_id=raw_sample.get("sample_id"),
             )
-            added_sample_ids.append(added["sample_id"])
+            if added["sample_id"] not in added_sample_ids:
+                added_sample_ids.append(added["sample_id"])
 
         now = _now()
         total_samples = len(self.dataset_store.list_samples(policy_id=policy_id))
