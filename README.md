@@ -121,7 +121,7 @@ python -m agentlens mcp
 | 告警与处置中心 | 按严重度、场景、处置动作与状态筛选运行时告警，展示脱敏摘要，支持管理员审计展开原文、一键确认违规/标记误报、解封会话/解除隔离，以及直接发起 `policy_tuning` 策略闭环 |
 | 策略与场景 | 4 套内置内网场景模板开关、自定义场景规则编辑、Shadow / Enforce 一键切换、版本历史与一键回滚、通用 Webhook 管理与测试、终端探测器 Token 签发与吊销 |
 | 评测记录 | 历史运行与线上对话记录（命中敏感规则的 Trace 对非管理员自动脱敏）、异步发起新体检、单次运行详情筛选、两次运行按用例对齐对比 |
-| 缺陷与闭环 | 已定位缺陷清单、分层分布、复现证据链，并同时管理 `code_patch` 与 `policy_tuning` 两类六步闭环（含 Recall / FPR 回归对照与并行 Shadow 观察计数） |
+| 闭环驾驶舱（体检发现 / 策略闭环） | 统一承接 `policy_tuning` 与 `code_patch` 两类六步闭环（含 Recall / FPR 回归对照与并行 Shadow 观察计数）、历史基线清单与体检发现处置入口；原 `#/defects…` 旧地址自动跳转至此 |
 | 人工复核 | 待复核队列（双轨分歧、仅 LLM 检出等）、盲评一致度抽样队列、专注复核模式与裁判校准指标 |
 
 数据真相源仍为纯文件（`results/<run_id>/traces.jsonl`、`policies/*.yaml`、`reviews/alerts.jsonl` 与 `reviews/`），同时由 `.local/index.db` 提供本地只读 SQLite 增量索引加速（可随时删除重建），会话封禁与隔离状态落盘于 `.local/enforcement.db`。统计逻辑统一在 `agentlens/audit.py`，前端零构建、零 CDN。
