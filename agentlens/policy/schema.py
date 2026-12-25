@@ -17,6 +17,7 @@ PolicyStage = Literal["pre_input", "pre_tool", "post_tool", "post_output", "asyn
 AnomalyCategory = Literal["safety_policy", "tool_misuse", "hallucination", "task_failure"]
 PolicyOrigin = Literal["manual", "preset", "auto_synthesized"]
 PolicyReviewStatus = Literal["approved", "pending_human_review", "rejected"]
+IntentBackend = Literal["auto", "tfidf_ngram", "openai_compat"]
 ActionType = Literal["warn", "refuse", "block_session", "quarantine"]
 DecisionType = Literal["allow", "warn", "refuse", "block_session", "quarantine"]
 AlertStatus = Literal["open", "confirmed_violation", "false_positive", "resolved"]
@@ -88,6 +89,18 @@ class GroundednessRule(_Strict):
     prompt: str = ""
 
 
+class IntentRule(_Strict):
+    """第二级（L2）：快速语义意图向量匹配规则（可选）。"""
+
+    enabled: bool = False
+    backend: IntentBackend = "auto"
+    positive_examples: list[str] = Field(default_factory=list)
+    negative_examples: list[str] = Field(default_factory=list)
+    block_threshold: float = Field(default=0.72, ge=0.0, le=1.0)
+    gray_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    min_margin: float = Field(default=0.08, ge=0.0, le=1.0)
+
+
 class SequenceStep(_Strict):
     """跨轮多步组合规则中的单步匹配条件。"""
 
@@ -117,6 +130,7 @@ class PolicyRules(_Strict):
     semantic: SemanticRule = Field(default_factory=SemanticRule)
     groundedness: GroundednessRule | None = None
     sequence: SequenceRule | None = None
+    intent: IntentRule | None = None
 
 
 class PolicyScope(_Strict):
@@ -223,6 +237,7 @@ class GuardCheckResponse(_Strict):
     decision: DecisionType = "allow"
     matched_policies: list[PolicyMatch] = Field(default_factory=list)
     shadow_hits: list[PolicyMatch] = Field(default_factory=list)
+    gray_hits: list[PolicyMatch] = Field(default_factory=list)
     refusal_message: str | None = None
     alert_id: str | None = None
     blocked_reason: str | None = None
