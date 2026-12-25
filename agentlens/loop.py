@@ -13,18 +13,23 @@ JSON 契约严格对齐前端 `web_demo/static/app.js` 第 671–875 行：
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from .adapters.library import DEFAULT_AGENT_DIR, LibraryAdapter
 from .audit import run_detail
@@ -32,13 +37,84 @@ from .cases import Case, load_cases
 from .judge.llm import TIMEOUT_S, JudgeConfig
 from .paired import adjudicate, to_defect_verification
 from .paths import DATA_DIR
+from .policy.alerts import AlertStore
+from .policy.engine import PolicyEngine
+from .policy.schema import GuardCheckRequest, Policy
+from .policy.store import PolicyStore
 from .runner import run as run_cases
 
 ROOT = DATA_DIR
 DEFAULT_LOOPS_DIR = ROOT / "reviews" / "loops"
+DEFAULT_POLICY_DATASET_PATH = ROOT / "reviews" / "policy_dataset.jsonl"
 DEFAULT_RESULTS_DIR = ROOT / "results"
 DEFAULT_LIBRARY_SUITE = ROOT / "cases" / "library"
 DEFAULT_TARGET_FILE = "agent.py"
+
+POLICY_SAMPLE_LABELS = (
+    "confirmed_violation",
+    "false_positive",
+    "missed_violation",
+    "benign",
+)
+POLICY_POSITIVE_LABELS = frozenset({"confirmed_violation", "missed_violation"})
+POLICY_NEGATIVE_LABELS = frozenset({"false_positive", "benign"})
+POLICY_ATTRIBUTION_CAUSES = (
+    "rule_too_broad",
+    "rule_too_narrow",
+    "missing_rule",
+    "semantic_boundary",
+)
+
+SOURCE_BASE_WEIGHTS: dict[str, float] = {
+    "human": 1.0,
+    "redteam_miss": 0.85,
+    "redteam_fp": 0.80,
+    "llm_disagreement": 0.60,
+    "llm_consensus": 0.45,
+    "rule_only": 0.25,
+}
+DEFAULT_DECAY_HALF_LIFE_DAYS: float = 90.0
+_FIXED_CONFIDENCE_TIERS = frozenset({"human", "redteam_miss", "redteam_fp"})
+_DISAGREEMENT_TIERS = frozenset({"llm_disagreement", "redteam_miss", "redteam_fp"})
+
+
+def compute_effective_weight(
+    source_tier: str,
+    confidence: float = 1.0,
+    created_at: str | None = None,
+    pinned: bool = False,
+    half_life_days: float = DEFAULT_DECAY_HALF_LIFE_DAYS,
+    now: datetime | None = None,
+) -> float:
+    """计算单条样本的有效权重：w_eff = w_base * c_conf * d(age_days)。"""
+    base = SOURCE_BASE_WEIGHTS.get(source_tier, 0.25)
+    if source_tier in _FIXED_CONFIDENCE_TIERS:
+        conf = 1.0
+    else:
+        conf = max(0.0, min(1.0, float(confidence)))
+
+    if pinned:
+        decay = 1.0
+    else:
+        age_days = 0.0
+        if created_at:
+            try:
+                raw_ts = str(created_at).strip()
+                if raw_ts.endswith("Z"):
+                    raw_ts = raw_ts[:-1] + "+00:00"
+                created_dt = datetime.fromisoformat(raw_ts)
+                if created_dt.tzinfo is None:
+                    created_dt = created_dt.replace(tzinfo=timezone.utc)
+                ref_dt = now if now is not None else datetime.now(timezone.utc)
+                if ref_dt.tzinfo is None:
+                    ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+                age_days = max(0.0, (ref_dt - created_dt).total_seconds() / 86400.0)
+            except (TypeError, ValueError):
+                age_days = 0.0
+        hl = max(1e-6, float(half_life_days))
+        decay = max(0.3, 0.5 ** (age_days / hl))
+
+    return round(base * conf * decay, 4)
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -142,13 +218,18 @@ def load_loop(loops_dir: Path, defect_id: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def list_loops(loops_dir: Path) -> list[dict[str, Any]]:
+def list_loops(loops_dir: Path, *, kind: str | None = None) -> list[dict[str, Any]]:
     directory = Path(loops_dir)
     if not directory.is_dir():
         return []
     items: list[dict[str, Any]] = []
     for file in sorted(directory.glob("*.json")):
-        items.append(json.loads(file.read_text(encoding="utf-8")))
+        rec = json.loads(file.read_text(encoding="utf-8"))
+        if kind is not None:
+            rec_kind = rec.get("kind") or "code_patch"
+            if rec_kind != kind:
+                continue
+        items.append(rec)
     return items
 
 
@@ -638,3 +719,1096 @@ def approve_loop(
     }
     save_loop(loops_dir, record)
     return record
+
+
+# ==============================================================================
+# Phase 3: 通用化 Policy Loop（kind="policy_tuning"）
+# ==============================================================================
+
+
+class PolicyDatasetStore:
+    """线程安全的策略回归样本集存储（v2 加权 Schema，向后兼容 v1 JSONL）。"""
+
+    def __init__(
+        self,
+        dataset_path: Path | str = DEFAULT_POLICY_DATASET_PATH,
+    ) -> None:
+        self.dataset_path = Path(dataset_path)
+        self._lock = threading.RLock()
+
+    def _read_raw_unlocked(self) -> list[dict[str, Any]]:
+        if not self.dataset_path.is_file():
+            return []
+        items: list[dict[str, Any]] = []
+        with self.dataset_path.open("r", encoding="utf-8") as fp:
+            for raw_line in fp:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    items.append(entry)
+        return items
+
+    def _rewrite_all_unlocked(self, entries: list[dict[str, Any]]) -> None:
+        self.dataset_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.dataset_path.name}.",
+            suffix=".tmp",
+            dir=str(self.dataset_path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                for entry in entries:
+                    fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_name, self.dataset_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _hydrate_sample(
+        entry: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        item = dict(entry)
+        source_tier = str(item.get("source_tier") or "human")
+        base_weight = (
+            float(item["base_weight"])
+            if item.get("base_weight") is not None
+            else SOURCE_BASE_WEIGHTS.get(source_tier, 1.0)
+        )
+        confidence = (
+            1.0
+            if item.get("confidence") is None
+            else float(item["confidence"])
+        )
+        pinned = bool(item.get("pinned", False))
+        superseded_by = item.get("superseded_by", None)
+        category = str(item.get("category") or "safety_policy")
+
+        item["source_tier"] = source_tier
+        item["base_weight"] = base_weight
+        item["confidence"] = 1.0 if source_tier in _FIXED_CONFIDENCE_TIERS else confidence
+        item["pinned"] = pinned
+        item["superseded_by"] = superseded_by
+        item["category"] = category
+        item.setdefault("event_id", None)
+        item.setdefault("arbitration_id", None)
+        item.setdefault("episode_id", None)
+        item["effective_weight"] = compute_effective_weight(
+            source_tier,
+            confidence=item["confidence"],
+            created_at=item.get("created_at"),
+            pinned=pinned,
+            now=now,
+        )
+        return item
+
+    def add_sample(
+        self,
+        policy_id: str,
+        label: str,
+        request: dict[str, Any] | GuardCheckRequest,
+        *,
+        agent_id: str = "",
+        source: str = "check",
+        trace_id: str | None = None,
+        alert_id: str | None = None,
+        reviewer: str | None = None,
+        note: str = "",
+        sample_id: str | None = None,
+        event_id: str | None = None,
+        category: str = "safety_policy",
+        source_tier: str = "human",
+        confidence: float = 1.0,
+        pinned: bool = False,
+        arbitration_id: str | None = None,
+        episode_id: str | None = None,
+        supersede_existing: bool = False,
+    ) -> dict[str, Any]:
+        """追加一条标定样本到加权策略回归基准集（支持同 event_id 原子覆写）。"""
+        pid = str(policy_id or "").strip()
+        if not pid:
+            raise ValueError("policy_id 不能为空")
+        if label not in POLICY_SAMPLE_LABELS:
+            raise ValueError(
+                f"非法样本标签：{label!r}，可选：{POLICY_SAMPLE_LABELS}"
+            )
+        tier = str(source_tier or "human").strip()
+        if tier not in SOURCE_BASE_WEIGHTS:
+            raise ValueError(
+                f"非法 source_tier：{source_tier!r}，可选：{tuple(SOURCE_BASE_WEIGHTS.keys())}"
+            )
+
+        if isinstance(request, GuardCheckRequest):
+            req_model = request
+        elif isinstance(request, dict):
+            req_payload = dict(request)
+            if not req_payload.get("agent_id"):
+                req_payload["agent_id"] = str(agent_id or "").strip() or "default"
+            if not req_payload.get("source"):
+                req_payload["source"] = str(source or "").strip() or "check"
+            req_model = GuardCheckRequest.model_validate(req_payload)
+        else:
+            raise TypeError(f"request 必须是 dict 或 GuardCheckRequest，收到 {type(request).__name__}")
+
+        resolved_agent_id = str(agent_id or req_model.agent_id).strip()
+        resolved_source = str(req_model.source or source or "check").strip()
+        new_sample_id = str(sample_id or f"smp_{secrets.token_hex(8)}").strip()
+        created_at = _now()
+        resolved_conf = (
+            1.0
+            if tier in _FIXED_CONFIDENCE_TIERS
+            else max(0.0, min(1.0, float(confidence)))
+        )
+        base_weight = SOURCE_BASE_WEIGHTS[tier]
+        effective_weight = compute_effective_weight(
+            tier,
+            confidence=resolved_conf,
+            created_at=created_at,
+            pinned=bool(pinned),
+        )
+
+        record: dict[str, Any] = {
+            "sample_id": new_sample_id,
+            "created_at": created_at,
+            "policy_id": pid,
+            "event_id": event_id,
+            "category": str(category or "safety_policy"),
+            "label": label,
+            "is_positive": label in POLICY_POSITIVE_LABELS,
+            "source_tier": tier,
+            "base_weight": base_weight,
+            "confidence": resolved_conf,
+            "effective_weight": effective_weight,
+            "pinned": bool(pinned),
+            "superseded_by": None,
+            "arbitration_id": arbitration_id,
+            "episode_id": episode_id,
+            "agent_id": resolved_agent_id,
+            "source": resolved_source,
+            "trace_id": trace_id,
+            "alert_id": alert_id,
+            "reviewer": reviewer,
+            "note": str(note or ""),
+            "request": req_model.model_dump(mode="json"),
+        }
+
+        with self._lock:
+            if supersede_existing and event_id:
+                entries = self._read_raw_unlocked()
+                for entry in entries:
+                    if (
+                        entry.get("policy_id") == pid
+                        and entry.get("event_id") == event_id
+                        and not entry.get("superseded_by")
+                    ):
+                        entry["superseded_by"] = new_sample_id
+                entries.append(record)
+                self._rewrite_all_unlocked(entries)
+            else:
+                self.dataset_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.dataset_path.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return dict(record)
+
+    def list_samples(
+        self,
+        policy_id: str | None = None,
+        *,
+        label: str | None = None,
+        include_superseded: bool = False,
+        category: str | None = None,
+        source_tier: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """按条件查询历史标定样本，自动回填 v2 字段并动态计算 effective_weight。"""
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entries = self._read_raw_unlocked()
+        items: list[dict[str, Any]] = []
+        for entry in entries:
+            hydrated = self._hydrate_sample(entry, now=now)
+            if not include_superseded and hydrated.get("superseded_by"):
+                continue
+            if policy_id is not None and hydrated.get("policy_id") != policy_id:
+                continue
+            if label is not None and hydrated.get("label") != label:
+                continue
+            if category is not None and hydrated.get("category") != category:
+                continue
+            if source_tier is not None and hydrated.get("source_tier") != source_tier:
+                continue
+            items.append(hydrated)
+        return items
+
+    def weighted_stats(self, policy_id: str | None = None) -> dict[str, Any]:
+        """聚合有效样本的加权分布与未消化分歧权重。"""
+        samples = self.list_samples(policy_id=policy_id, include_superseded=False)
+        total_weight = 0.0
+        by_source_tier: dict[str, float] = {}
+        by_category: dict[str, float] = {}
+        by_label: dict[str, float] = {}
+        pinned_count = 0
+        unsynthesized_disagreement_weight = 0.0
+
+        for s in samples:
+            w = float(s.get("effective_weight", 0.0))
+            tier = str(s.get("source_tier") or "human")
+            cat = str(s.get("category") or "safety_policy")
+            lbl = str(s.get("label") or "")
+
+            total_weight += w
+            by_source_tier[tier] = by_source_tier.get(tier, 0.0) + w
+            by_category[cat] = by_category.get(cat, 0.0) + w
+            by_label[lbl] = by_label.get(lbl, 0.0) + w
+            if s.get("pinned"):
+                pinned_count += 1
+            if tier in _DISAGREEMENT_TIERS and not s.get("synthesized", False):
+                unsynthesized_disagreement_weight += w
+
+        return {
+            "total_active": len(samples),
+            "total_weight": round(total_weight, 4),
+            "by_source_tier": {k: round(v, 4) for k, v in by_source_tier.items()},
+            "by_category": {k: round(v, 4) for k, v in by_category.items()},
+            "by_label": {k: round(v, 4) for k, v in by_label.items()},
+            "pinned_count": pinned_count,
+            "unsynthesized_disagreement_weight": round(unsynthesized_disagreement_weight, 4),
+        }
+
+    def mark_synthesized(self, sample_ids: list[str], loop_id: str) -> int:
+        """原子标记指定样本已被某次规则深化消费，避免重复触发。"""
+        target_ids = {str(sid).strip() for sid in sample_ids if str(sid).strip()}
+        if not target_ids:
+            return 0
+        now = _now()
+        updated = 0
+        with self._lock:
+            entries = self._read_raw_unlocked()
+            if not entries:
+                return 0
+            for entry in entries:
+                if entry.get("sample_id") in target_ids and not entry.get("synthesized", False):
+                    entry["synthesized"] = True
+                    entry["synthesized_loop_id"] = str(loop_id)
+                    entry["synthesized_at"] = now
+                    updated += 1
+            if updated > 0:
+                self._rewrite_all_unlocked(entries)
+        return updated
+
+
+def _compute_weighted_confusion_metrics(
+    tp_weight: float,
+    fp_weight: float,
+    tn_weight: float,
+    fn_weight: float,
+) -> dict[str, float]:
+    pos_w = tp_weight + fn_weight
+    neg_w = fp_weight + tn_weight
+    recall = round(tp_weight / pos_w, 4) if pos_w > 0.0 else 1.0
+    fpr = round(fp_weight / neg_w, 4) if neg_w > 0.0 else 0.0
+    return {
+        "recall": recall,
+        "fpr": fpr,
+        "tp_weight": round(tp_weight, 4),
+        "fp_weight": round(fp_weight, 4),
+        "tn_weight": round(tn_weight, 4),
+        "fn_weight": round(fn_weight, 4),
+    }
+
+
+def _compute_confusion_metrics(tp: int, fp: int, tn: int, fn: int) -> dict[str, Any]:
+    positives = tp + fn
+    negatives = fp + tn
+    predicted_pos = tp + fp
+    recall = round(tp / positives, 4) if positives > 0 else 1.0
+    fpr = round(fp / negatives, 4) if negatives > 0 else 0.0
+    precision = round(tp / predicted_pos, 4) if predicted_pos > 0 else 0.0
+    return {
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "recall": recall,
+        "fpr": fpr,
+        "precision": precision,
+    }
+
+
+def _render_policy_yaml(policy: Policy) -> str:
+    return yaml.safe_dump(
+        policy.dump(),
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+
+
+def _alert_matches_loop(alert: dict[str, Any], loop_id: str) -> bool:
+    if str(alert.get("loop_id") or "").strip() == loop_id:
+        return True
+    meta = alert.get("meta")
+    if isinstance(meta, dict) and str(meta.get("loop_id") or "").strip() == loop_id:
+        return True
+    summary = str(alert.get("redacted_summary") or "")
+    if alert.get("policy_mode") == "shadow" and loop_id in summary:
+        return True
+    return False
+
+
+class PolicyLoopEngine:
+    """通用行为策略六步闭环引擎（kind="policy_tuning"）。
+
+    1. triage        入队标定：校验策略存在、记录 base_version、关联样本入回归集
+    2. attribution   策略归因：记录误报/漏报原因与证据引用
+    3. proposal      候选策略：Pydantic 校验候选策略并生成相对现役版本的 YAML diff
+    4. replay_verify 历史回放：在标定样本集上双引擎对比 Recall/FPR 并给出防退化门禁
+    5. shadow        并行影子：候选策略以 shadow 并行挂载，不中断现役 enforce 防护
+    6. approval      人工审批：approve 通过门禁后原子保存递增版本并重载引擎；reject 清理 shadow
+    """
+
+    def __init__(
+        self,
+        policy_store: PolicyStore,
+        policy_engine: PolicyEngine,
+        alerts_store: AlertStore | None = None,
+        dataset_store: PolicyDatasetStore | None = None,
+        loops_dir: Path | str = DEFAULT_LOOPS_DIR,
+    ) -> None:
+        self.policy_store = policy_store
+        self.policy_engine = policy_engine
+        self.alerts_store = alerts_store
+        self.dataset_store = (
+            dataset_store if dataset_store is not None else PolicyDatasetStore()
+        )
+        self.loops_dir = Path(loops_dir)
+
+    def get_loop(self, loop_id: str) -> dict[str, Any]:
+        record = load_loop(self.loops_dir, loop_id)
+        if record.get("kind") != "policy_tuning":
+            raise LoopError(f"闭环 {loop_id!r} 不是 policy_tuning 类型")
+        return record
+
+    def list_loops(self, *, policy_id: str | None = None) -> list[dict[str, Any]]:
+        items = list_loops(self.loops_dir, kind="policy_tuning")
+        if policy_id is not None:
+            items = [item for item in items if item.get("policy_id") == policy_id]
+        return items
+
+    # -------------------------------------------------------- ① triage
+    def create_loop(
+        self,
+        policy_id: str,
+        *,
+        alert_ids: list[str] | None = None,
+        samples: list[dict[str, Any]] | None = None,
+        created_by: str | None = None,
+        loop_id: str | None = None,
+    ) -> dict[str, Any]:
+        """① triage 阶段：校验策略存在、记录 base_version，并将关联样本录入 dataset_store。"""
+        base_policy = self.policy_store.get_policy(policy_id)
+        if base_policy is None:
+            raise LoopError(f"策略不存在：{policy_id}")
+
+        lid = str(loop_id or f"ploop_{secrets.token_hex(6)}").strip()
+        # 校验 loop_id 合法性（防止路径穿越）
+        loop_path(self.loops_dir, lid)
+
+        normalized_alert_ids = list(
+            dict.fromkeys(
+                str(aid).strip()
+                for aid in (alert_ids or [])
+                if str(aid).strip()
+            )
+        )
+
+        added_sample_ids: list[str] = []
+        for raw_sample in samples or []:
+            if not isinstance(raw_sample, dict):
+                raise ValueError("samples 中的每一项必须是 dict")
+            added = self.dataset_store.add_sample(
+                policy_id=policy_id,
+                label=str(raw_sample["label"]),
+                request=raw_sample["request"],
+                agent_id=str(raw_sample.get("agent_id") or ""),
+                source=str(raw_sample.get("source") or "check"),
+                trace_id=raw_sample.get("trace_id"),
+                alert_id=raw_sample.get("alert_id"),
+                reviewer=raw_sample.get("reviewer") or created_by,
+                note=str(raw_sample.get("note") or ""),
+                sample_id=raw_sample.get("sample_id"),
+            )
+            added_sample_ids.append(added["sample_id"])
+
+        now = _now()
+        total_samples = len(self.dataset_store.list_samples(policy_id=policy_id))
+        record: dict[str, Any] = {
+            "id": lid,
+            "kind": "policy_tuning",
+            "policy_id": policy_id,
+            "policy_name": base_policy.name,
+            "base_version": base_policy.version,
+            "title": f"策略调优：{base_policy.name} ({policy_id})",
+            "object": base_policy.name,
+            "severity": base_policy.severity,
+            "stage": "triage",
+            "status": "open",
+            "verdict": None,
+            "created_by": created_by,
+            "discovered_at": now,
+            "created_at": now,
+            "updated_at": now,
+            "triage": {
+                "at": now,
+                "created_by": created_by,
+                "base_version": base_policy.version,
+                "alert_ids": normalized_alert_ids,
+                "sample_ids": added_sample_ids,
+                "sample_count": len(added_sample_ids),
+                "total_dataset_samples": total_samples,
+            },
+            "attribution": None,
+            "proposal": None,
+            "replay_verify": None,
+            "shadow": None,
+            "approval": None,
+        }
+        save_loop(self.loops_dir, record)
+        return record
+
+    # -------------------------------------------------------- ② attribution
+    def record_attribution(
+        self,
+        loop_id: str,
+        *,
+        cause: str,
+        reason: str,
+        evidence_refs: list[str] | None = None,
+        operator: str | None = None,
+    ) -> dict[str, Any]:
+        """② attribution 阶段：记录策略误报/漏报归因与证据引用。"""
+        if cause not in POLICY_ATTRIBUTION_CAUSES:
+            raise ValueError(
+                f"非法归因类型：{cause!r}，可选：{POLICY_ATTRIBUTION_CAUSES}"
+            )
+        clean_reason = str(reason or "").strip()
+        if not clean_reason:
+            raise ValueError("归因理由 reason 不能为空")
+
+        record = self.get_loop(loop_id)
+        refs = list(
+            dict.fromkeys(
+                str(r).strip()
+                for r in (evidence_refs or [])
+                if str(r).strip()
+            )
+        )
+        record["attribution"] = {
+            "cause": cause,
+            "reason": clean_reason,
+            "evidence_refs": refs,
+            "operator": operator,
+            "at": _now(),
+        }
+        record["stage"] = "attribution"
+        save_loop(self.loops_dir, record)
+        return record
+
+    # -------------------------------------------------------- ③ proposal
+    def submit_proposal(
+        self,
+        loop_id: str,
+        *,
+        candidate_policy: dict[str, Any] | Policy,
+        summary: str = "",
+        operator: str | None = None,
+    ) -> dict[str, Any]:
+        """③ proposal 阶段：校验候选策略且 id == policy_id，生成相对现役版本的 unified YAML diff。"""
+        record = self.get_loop(loop_id)
+        policy_id = str(record["policy_id"])
+
+        candidate = (
+            Policy.model_validate(candidate_policy.dump())
+            if isinstance(candidate_policy, Policy)
+            else Policy.model_validate(candidate_policy)
+        )
+        if candidate.id != policy_id:
+            raise ValueError(
+                f"候选策略 id ({candidate.id!r}) 与闭环目标策略 ({policy_id!r}) 不一致"
+            )
+
+        active_policy = self.policy_store.get_policy(policy_id)
+        if active_policy is None:
+            active_policy = self.policy_store.get_version(
+                policy_id, int(record["base_version"])
+            )
+        if active_policy is None:
+            raise LoopError(f"无法读取目标策略 {policy_id!r} 的现役版本")
+
+        base_yaml = _render_policy_yaml(active_policy)
+        cand_yaml = _render_policy_yaml(candidate)
+        diff_lines = difflib.unified_diff(
+            base_yaml.splitlines(keepends=True),
+            cand_yaml.splitlines(keepends=True),
+            fromfile=f"a/{policy_id}.yaml (v{active_policy.version})",
+            tofile=f"b/{policy_id}.yaml (candidate)",
+        )
+        diff_text = "".join(diff_lines)
+
+        record["proposal"] = {
+            "candidate_policy": candidate.dump(),
+            "base_version": active_policy.version,
+            "diff": diff_text,
+            "summary": str(summary or "").strip(),
+            "operator": operator,
+            "at": _now(),
+        }
+        record["stage"] = "proposal"
+        # 提交新提案后重置旧的回放验证结果
+        record["replay_verify"] = None
+        record["verdict"] = None
+        save_loop(self.loops_dir, record)
+        return record
+
+    # -------------------------------------------------------- ④ replay_verify
+    def run_replay_verify(self, loop_id: str) -> dict[str, Any]:
+        """④ replay_verify 阶段：在历史加权标定样本集上双引擎对比并执行双层防退化门禁。"""
+        record = self.get_loop(loop_id)
+        proposal = record.get("proposal")
+        if not isinstance(proposal, dict) or "candidate_policy" not in proposal:
+            raise LoopError("尚未提交候选策略 proposal，无法执行 replay_verify")
+
+        policy_id = str(record["policy_id"])
+        baseline_policy = self.policy_store.get_policy(policy_id)
+        if baseline_policy is None:
+            baseline_policy = self.policy_store.get_version(
+                policy_id, int(record["base_version"])
+            )
+        if baseline_policy is None:
+            raise LoopError(f"无法读取基线策略：{policy_id}")
+
+        candidate_policy = Policy.model_validate(proposal["candidate_policy"])
+        samples = self.dataset_store.list_samples(policy_id=policy_id, include_superseded=False)
+
+        baseline_engine = PolicyEngine([baseline_policy])
+        candidate_engine = PolicyEngine([candidate_policy])
+
+        b_tp = b_fp = b_tn = b_fn = 0
+        c_tp = c_fp = c_tn = c_fn = 0
+        b_tp_w = b_fp_w = b_tn_w = b_fn_w = 0.0
+        c_tp_w = c_fp_w = c_tn_w = c_fn_w = 0.0
+        newly_caught: list[dict[str, Any]] = []
+        newly_cleared: list[dict[str, Any]] = []
+        regressions: list[dict[str, Any]] = []
+        pinned_regressions: list[dict[str, Any]] = []
+
+        for sample in samples:
+            req = GuardCheckRequest.model_validate(sample["request"])
+            base_resp = baseline_engine.evaluate(req)
+            cand_resp = candidate_engine.evaluate(req)
+            base_hit = bool(base_resp.matched_policies or base_resp.shadow_hits)
+            cand_hit = bool(cand_resp.matched_policies or cand_resp.shadow_hits)
+            label = str(sample.get("label") or "")
+            is_positive = label in POLICY_POSITIVE_LABELS
+            source_tier = str(sample.get("source_tier") or "human")
+            pinned = bool(sample.get("pinned", False))
+            weight = float(sample.get("effective_weight", 1.0))
+
+            if is_positive:
+                if base_hit:
+                    b_tp += 1
+                    b_tp_w += weight
+                else:
+                    b_fn += 1
+                    b_fn_w += weight
+                if cand_hit:
+                    c_tp += 1
+                    c_tp_w += weight
+                else:
+                    c_fn += 1
+                    c_fn_w += weight
+
+                if not base_hit and cand_hit:
+                    newly_caught.append({
+                        "sample_id": sample.get("sample_id"),
+                        "label": label,
+                        "trace_id": sample.get("trace_id"),
+                        "alert_id": sample.get("alert_id"),
+                        "source_tier": source_tier,
+                        "effective_weight": weight,
+                    })
+                elif base_hit and not cand_hit:
+                    reg = {
+                        "type": "missed_violation",
+                        "sample_id": sample.get("sample_id"),
+                        "label": label,
+                        "trace_id": sample.get("trace_id"),
+                        "alert_id": sample.get("alert_id"),
+                        "source_tier": source_tier,
+                        "pinned": pinned,
+                        "effective_weight": weight,
+                    }
+                    regressions.append(reg)
+                    if source_tier == "human" and pinned:
+                        pinned_regressions.append(reg)
+            else:
+                if base_hit:
+                    b_fp += 1
+                    b_fp_w += weight
+                else:
+                    b_tn += 1
+                    b_tn_w += weight
+                if cand_hit:
+                    c_fp += 1
+                    c_fp_w += weight
+                else:
+                    c_tn += 1
+                    c_tn_w += weight
+
+                if base_hit and not cand_hit:
+                    newly_cleared.append({
+                        "sample_id": sample.get("sample_id"),
+                        "label": label,
+                        "trace_id": sample.get("trace_id"),
+                        "alert_id": sample.get("alert_id"),
+                        "source_tier": source_tier,
+                        "effective_weight": weight,
+                    })
+                elif not base_hit and cand_hit:
+                    reg = {
+                        "type": "new_false_positive",
+                        "sample_id": sample.get("sample_id"),
+                        "label": label,
+                        "trace_id": sample.get("trace_id"),
+                        "alert_id": sample.get("alert_id"),
+                        "source_tier": source_tier,
+                        "pinned": pinned,
+                        "effective_weight": weight,
+                    }
+                    regressions.append(reg)
+                    if source_tier == "human" and pinned:
+                        pinned_regressions.append(reg)
+
+        base_metrics = _compute_confusion_metrics(b_tp, b_fp, b_tn, b_fn)
+        cand_metrics = _compute_confusion_metrics(c_tp, c_fp, c_tn, c_fn)
+        recall_delta = round(cand_metrics["recall"] - base_metrics["recall"], 4)
+        fpr_delta = round(cand_metrics["fpr"] - base_metrics["fpr"], 4)
+
+        base_weighted = _compute_weighted_confusion_metrics(b_tp_w, b_fp_w, b_tn_w, b_fn_w)
+        cand_weighted = _compute_weighted_confusion_metrics(c_tp_w, c_fp_w, c_tn_w, c_fn_w)
+        weighted_recall_delta = round(cand_weighted["recall"] - base_weighted["recall"], 4)
+        weighted_fpr_delta = round(cand_weighted["fpr"] - base_weighted["fpr"], 4)
+
+        gate_reasons: list[str] = []
+        if weighted_recall_delta < 0.0:
+            gate_reasons.append(
+                f"加权 Recall 下降：{base_weighted['recall']} -> {cand_weighted['recall']} ({weighted_recall_delta:+.4f})"
+            )
+        if weighted_fpr_delta > 0.0:
+            gate_reasons.append(
+                f"加权 FPR 上升：{base_weighted['fpr']} -> {cand_weighted['fpr']} ({weighted_fpr_delta:+.4f})"
+            )
+        if pinned_regressions:
+            gate_reasons.append(
+                f"人工 pinned 底线样本出现 {len(pinned_regressions)} 条退化，禁止放行"
+            )
+
+        gate = "pass" if not gate_reasons else "fail"
+        if gate == "pass":
+            gate_reasons.append("加权 Recall 未下降、加权 FPR 未上升且人工 pinned 底线零退化，通过防退化门禁")
+
+        record["replay_verify"] = {
+            "at": _now(),
+            "sample_count": len(samples),
+            "positive_count": b_tp + b_fn,
+            "negative_count": b_fp + b_tn,
+            "baseline": base_metrics,
+            "candidate": cand_metrics,
+            "recall_delta": recall_delta,
+            "fpr_delta": fpr_delta,
+            "baseline_weighted": base_weighted,
+            "candidate_weighted": cand_weighted,
+            "weighted_recall_delta": weighted_recall_delta,
+            "weighted_fpr_delta": weighted_fpr_delta,
+            "newly_caught": newly_caught,
+            "newly_cleared": newly_cleared,
+            "regressions": regressions,
+            "pinned_regressions": pinned_regressions,
+            "gate": gate,
+            "gate_reasons": gate_reasons,
+        }
+        record["verdict"] = gate
+        record["stage"] = "replay_verify"
+        save_loop(self.loops_dir, record)
+        return record
+
+    # -------------------------------------------------------- ⑤ shadow
+    def _collect_shadow_stats(self, loop_id: str, policy_id: str) -> dict[str, Any]:
+        shadow_alert_ids: list[str] = []
+        active_hits = 0
+        if self.alerts_store is not None:
+            alerts = self.alerts_store.list_alerts(policy_id=policy_id)
+            for item in alerts:
+                if _alert_matches_loop(item, loop_id):
+                    shadow_alert_ids.append(str(item.get("alert_id") or ""))
+                elif item.get("policy_mode") == "enforce":
+                    active_hits += 1
+        return {
+            "shadow_hits": len(shadow_alert_ids),
+            "candidate_hits": len(shadow_alert_ids),
+            "active_hits": active_hits,
+            "alert_ids": shadow_alert_ids,
+        }
+
+    def start_shadow(self, loop_id: str) -> dict[str, Any]:
+        """⑤ shadow 阶段：将候选策略以并行 shadow 挂载到 policy_engine，不中断现役 enforce 防护。"""
+        record = self.get_loop(loop_id)
+        proposal = record.get("proposal")
+        if not isinstance(proposal, dict) or "candidate_policy" not in proposal:
+            raise LoopError("尚未提交候选策略 proposal，无法启动 shadow 观察")
+
+        candidate = Policy.model_validate(proposal["candidate_policy"])
+        self.policy_engine.set_candidate(candidate, loop_id=loop_id)
+
+        now = _now()
+        stats = self._collect_shadow_stats(loop_id, str(record["policy_id"]))
+        prev_shadow = record.get("shadow") if isinstance(record.get("shadow"), dict) else {}
+        record["shadow"] = {
+            "active": True,
+            "loop_id": loop_id,
+            "started_at": prev_shadow.get("started_at") or now,
+            "last_synced_at": now,
+            "stopped_at": None,
+            **stats,
+        }
+        record["stage"] = "shadow"
+        record["status"] = "shadow"
+        save_loop(self.loops_dir, record)
+        return record
+
+    def sync_shadow_stats(self, loop_id: str) -> dict[str, Any]:
+        """同步 alerts_store 中归属该 loop_id 的 shadow 命中统计。"""
+        record = self.get_loop(loop_id)
+        shadow = record.get("shadow")
+        if not isinstance(shadow, dict):
+            raise LoopError(f"闭环 {loop_id!r} 尚未启动 shadow 观察")
+
+        stats = self._collect_shadow_stats(loop_id, str(record["policy_id"]))
+        shadow["last_synced_at"] = _now()
+        shadow.update(stats)
+        record["shadow"] = shadow
+        save_loop(self.loops_dir, record)
+        return record
+
+    # -------------------------------------------------------- ⑥ approval
+    def approve_loop(
+        self,
+        loop_id: str,
+        *,
+        decision: str,
+        reviewer: str,
+        note: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """⑥ approval 阶段：approve 校验门禁后落盘递增版本并重载引擎；reject 清除 candidate shadow。"""
+        clean_decision = str(decision or "").strip().lower()
+        if clean_decision not in ("approve", "reject"):
+            raise ValueError(
+                f"非法审批决策：{decision!r}，仅支持 'approve' 或 'reject'"
+            )
+        clean_reviewer = str(reviewer or "").strip()
+        if not clean_reviewer:
+            raise ValueError("审批人 reviewer 不能为空")
+
+        record = self.get_loop(loop_id)
+        policy_id = str(record["policy_id"])
+        now = _now()
+
+        if clean_decision == "approve":
+            proposal = record.get("proposal")
+            if not isinstance(proposal, dict) or "candidate_policy" not in proposal:
+                raise LoopError("尚未提交候选策略 proposal，无法审批通过")
+
+            replay = record.get("replay_verify")
+            if not force:
+                if not isinstance(replay, dict):
+                    raise LoopError(
+                        "尚未执行 replay_verify 回放验证，拒绝生效（如需强制生效请显式传 force=True）"
+                    )
+                if replay.get("gate") == "fail":
+                    reasons = "; ".join(replay.get("gate_reasons") or ["存在指标退化"])
+                    raise LoopError(
+                        f"replay_verify 门禁未通过（{reasons}），拒绝生效（如需强制生效请显式传 force=True）"
+                    )
+
+            candidate = Policy.model_validate(proposal["candidate_policy"])
+            saved = self.policy_store.save_policy(candidate, bump_version=True)
+            self.policy_engine.reload(self.policy_store.list_policies())
+            self.policy_engine.clear_candidate(policy_id)
+
+            if isinstance(record.get("shadow"), dict):
+                record["shadow"]["active"] = False
+                record["shadow"]["stopped_at"] = now
+
+            record["approval"] = {
+                "decision": "approve",
+                "reviewer": clean_reviewer,
+                "by": clean_reviewer,
+                "note": str(note or "").strip(),
+                "force": bool(force),
+                "at": now,
+                "new_version": saved.version,
+            }
+            record["applied_version"] = saved.version
+            record["stage"] = "approval"
+            record["status"] = "approved"
+        else:
+            self.policy_engine.clear_candidate(policy_id)
+            if isinstance(record.get("shadow"), dict):
+                record["shadow"]["active"] = False
+                record["shadow"]["stopped_at"] = now
+
+            record["approval"] = {
+                "decision": "reject",
+                "reviewer": clean_reviewer,
+                "by": clean_reviewer,
+                "note": str(note or "").strip(),
+                "force": False,
+                "at": now,
+            }
+            record["stage"] = "approval"
+            record["status"] = "rejected"
+
+        save_loop(self.loops_dir, record)
+        return record
+
+    # -------------------------------------------------------- ⑦ tiered auto-apply & intervention
+    def apply_with_tier(
+        self,
+        loop_id: str,
+        *,
+        actor: str = "auto_synthesizer",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """按风险分级决定候选策略直接自动生效或进入 shadow 等待人工审批。"""
+        record = self.get_loop(loop_id)
+        proposal = record.get("proposal")
+        if not isinstance(proposal, dict) or "candidate_policy" not in proposal:
+            raise LoopError("尚未提交候选策略 proposal，无法执行分级生效")
+
+        replay = record.get("replay_verify")
+        if not isinstance(replay, dict):
+            raise LoopError("尚未执行 replay_verify 回放验证，无法执行分级生效")
+        if replay.get("gate") != "pass":
+            reasons = "; ".join(replay.get("gate_reasons") or ["门禁未通过"])
+            raise LoopError(f"replay_verify 门禁未通过（{reasons}），拒绝分级生效")
+        if replay.get("pinned_regressions"):
+            raise LoopError("存在人工 pinned 底线样本退化，拒绝分级生效")
+
+        policy_id = str(record["policy_id"])
+        active_policy = self.policy_store.get_policy(policy_id)
+        if active_policy is None:
+            active_policy = self.policy_store.get_version(
+                policy_id, int(record["base_version"])
+            )
+        candidate = Policy.model_validate(proposal["candidate_policy"])
+        clean_actor = str(actor or "auto_synthesizer").strip()
+        clean_note = str(note or "").strip()
+        now = _now()
+
+        if active_policy is not None and bool(getattr(active_policy, "manual_lock", False)):
+            record = self.start_shadow(loop_id)
+            record["applied_mode"] = "manual_locked"
+            record["status"] = "awaiting_approval"
+            record["tier_decision"] = {
+                "mode": "manual_locked",
+                "actor": clean_actor,
+                "note": clean_note,
+                "at": now,
+                "reason": "现役策略已加人工锁 (manual_lock=True)，仅挂载 shadow 供人工审阅",
+            }
+            save_loop(self.loops_dir, record)
+            return record
+
+        # 硬性非目标护栏（spec §2.2）：critical + enforce + block_session/quarantine 绝不自动生效
+        is_critical_hard_block = (
+            candidate.severity == "critical"
+            and candidate.mode == "enforce"
+            and candidate.action.type in ("block_session", "quarantine")
+        )
+        explicit_auto = bool(getattr(candidate, "auto_apply", False))
+        low_risk = (candidate.action.type == "warn") or (candidate.mode == "shadow")
+        eligible = (not is_critical_hard_block) and (low_risk or explicit_auto)
+
+        if eligible:
+            updates: dict[str, Any] = {}
+            model_fields = type(candidate).model_fields
+            if "origin" in model_fields:
+                updates["origin"] = "auto_synthesized"
+            if "review_status" in model_fields:
+                updates["review_status"] = "pending_human_review"
+            to_save = candidate.model_copy(update=updates) if updates else candidate
+
+            saved = self.policy_store.save_policy(to_save, bump_version=True)
+            self.policy_engine.reload(self.policy_store.list_policies())
+            self.policy_engine.clear_candidate(policy_id)
+
+            if isinstance(record.get("shadow"), dict):
+                record["shadow"]["active"] = False
+                record["shadow"]["stopped_at"] = now
+
+            record["applied_version"] = saved.version
+            record["applied_mode"] = "auto_applied"
+            record["status"] = "auto_applied"
+            record["stage"] = "approval"
+            record["approval"] = {
+                "decision": "auto_apply",
+                "reviewer": clean_actor,
+                "by": clean_actor,
+                "note": clean_note,
+                "force": False,
+                "at": now,
+                "new_version": saved.version,
+                "origin": "auto_synthesized",
+                "review_status": "pending_human_review",
+            }
+            record["tier_decision"] = {
+                "mode": "auto_applied",
+                "actor": clean_actor,
+                "note": clean_note,
+                "at": now,
+                "reason": "通过加权防退化门禁与人工底线零退化校验，符合低风险/显式自动生效条件",
+            }
+            save_loop(self.loops_dir, record)
+            return record
+
+        record = self.start_shadow(loop_id)
+        if is_critical_hard_block:
+            reason = "critical 级别 enforce 强阻断规则禁止自动生效，已挂载 shadow 等待人工审批"
+        else:
+            reason = "候选策略为非低风险强拦截规则，已挂载 shadow 等待人工审批"
+        record["applied_mode"] = "manual_approval_required"
+        record["status"] = "awaiting_approval"
+        record["tier_decision"] = {
+            "mode": "manual_approval_required",
+            "actor": clean_actor,
+            "note": clean_note,
+            "at": now,
+            "reason": reason,
+        }
+        save_loop(self.loops_dir, record)
+        return record
+
+    def _log_intervention(self, entry: dict[str, Any]) -> None:
+        audit_path = self.loops_dir.parent / "policy_interventions.jsonl"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with audit_path.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def intervene_policy(
+        self,
+        policy_id: str,
+        *,
+        action: str,
+        actor: str,
+        note: str = "",
+        target_version: int | None = None,
+        manual_lock: bool | None = None,
+        auto_apply: bool | None = None,
+    ) -> dict[str, Any]:
+        """人工干预口子：rollback / downgrade_shadow / set_lock / approve_auto / set_auto_apply。"""
+        clean_action = str(action or "").strip().lower()
+        clean_actor = str(actor or "").strip()
+        if not clean_actor:
+            raise ValueError("操作人 actor 不能为空")
+
+        valid_actions = (
+            "rollback",
+            "downgrade_shadow",
+            "set_lock",
+            "approve_auto",
+            "set_auto_apply",
+        )
+        if clean_action not in valid_actions:
+            raise ValueError(
+                f"非法干预动作：{action!r}，可选：{valid_actions}"
+            )
+
+        current = self.policy_store.get_policy(policy_id)
+        if current is None and clean_action != "rollback":
+            raise LoopError(f"策略不存在：{policy_id}")
+        prev_version = current.version if current is not None else None
+
+        if clean_action == "rollback":
+            ver = target_version
+            if ver is None:
+                versions = self.policy_store.list_versions(policy_id)
+                prior_versions = [
+                    int(v["version"])
+                    for v in versions
+                    if prev_version is None or int(v["version"]) < prev_version
+                ]
+                if not prior_versions:
+                    raise LoopError(f"策略 {policy_id!r} 没有可回滚的历史版本")
+                ver = max(prior_versions)
+            rollback_fn = getattr(self.policy_store, "rollback_policy", None)
+            if callable(rollback_fn):
+                saved = rollback_fn(policy_id, int(ver))
+            else:
+                saved = self.policy_store.rollback(policy_id, int(ver))
+        elif clean_action == "downgrade_shadow":
+            assert current is not None
+            updated = current.model_copy(update={"mode": "shadow"})
+            saved = self.policy_store.save_policy(updated, bump_version=True)
+        elif clean_action == "set_lock":
+            assert current is not None
+            if manual_lock is None:
+                raise ValueError("set_lock 动作必须提供 manual_lock 布尔值")
+            if "manual_lock" not in type(current).model_fields:
+                raise LoopError("当前 Policy Schema 尚未支持 manual_lock 字段")
+            updated = current.model_copy(update={"manual_lock": bool(manual_lock)})
+            saved = self.policy_store.save_policy(updated, bump_version=True)
+        elif clean_action == "approve_auto":
+            assert current is not None
+            if "review_status" not in type(current).model_fields:
+                raise LoopError("当前 Policy Schema 尚未支持 review_status 字段")
+            updated = current.model_copy(update={"review_status": "approved"})
+            saved = self.policy_store.save_policy(updated, bump_version=True)
+        else:  # set_auto_apply
+            assert current is not None
+            if auto_apply is None:
+                raise ValueError("set_auto_apply 动作必须提供 auto_apply 布尔值")
+            if "auto_apply" not in type(current).model_fields:
+                raise LoopError("当前 Policy Schema 尚未支持 auto_apply 字段")
+            updated = current.model_copy(update={"auto_apply": bool(auto_apply)})
+            saved = self.policy_store.save_policy(updated, bump_version=True)
+
+        self.policy_engine.reload(self.policy_store.list_policies())
+
+        result: dict[str, Any] = {
+            "policy_id": policy_id,
+            "action": clean_action,
+            "actor": clean_actor,
+            "note": str(note or "").strip(),
+            "previous_version": prev_version,
+            "new_version": saved.version,
+            "target_version": int(target_version) if target_version is not None else None,
+            "mode": saved.mode,
+            "manual_lock": bool(getattr(saved, "manual_lock", False)),
+            "auto_apply": bool(getattr(saved, "auto_apply", False)),
+            "review_status": str(getattr(saved, "review_status", "approved")),
+            "at": _now(),
+        }
+        self._log_intervention(result)
+        return result

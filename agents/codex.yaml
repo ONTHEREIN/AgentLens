@@ -1,0 +1,32 @@
+version: '1'
+id: codex
+name: Codex CLI
+short: Codex CLI
+description: 扫描 ~/.codex/sessions/*/*/*/*.jsonl（含 reasoning 与函数调用）
+enabled: true
+protected: false
+injected: false
+adapter_type: otel
+builtin_adapter: null
+cases_dir: cases/codex
+recordings_dir: recordings/live_chats
+tools_yaml: null
+capabilities:
+- plan
+- tool_call
+- observation
+- generate
+- guardrail
+judge_profile: general
+http: null
+otel:
+  suite: codex
+  plan_tool: null
+cli:
+  driver: codex
+  binary: codex
+  model: null
+  permission_mode: default
+  timeout_s: 120
+  max_turns: 4
+  extra_args: []

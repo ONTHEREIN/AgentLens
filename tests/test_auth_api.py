@@ -38,7 +38,6 @@ class AuthApiTest(unittest.TestCase):
         self.loops_dir = tmp_path / "loops"
         self.loops_dir.mkdir(parents=True, exist_ok=True)
         self.judge_env = tmp_path / ".env.judge"
-        self.agent_env = tmp_path / ".env.agent"
         self.labels_file = tmp_path / "labels.jsonl"
         self.queues_file = tmp_path / "queues.json"
 
@@ -52,7 +51,6 @@ class AuthApiTest(unittest.TestCase):
             {},
             loops_dir=self.loops_dir,
             judge_env=self.judge_env,
-            agent_env=self.agent_env,
             auth_db=self.auth_db,
         )
         self.port = self.httpd.server_address[1]
@@ -527,6 +525,122 @@ class AuthApiTest(unittest.TestCase):
         self.assertEqual(st, 200)
         st, _, _ = self._request("GET", "/api/users", cookie=admin_cookie)
         self.assertEqual(st, 403)
+
+    def test_three_layer_forgot_password_flows(self) -> None:
+        import re
+
+        # 1. 注册首个管理员时返回一次性恢复码
+        st, reg_admin, admin_cookie, _ = self._register("alice", "爱丽丝")
+        self.assertEqual(st, 200)
+        assert admin_cookie is not None
+        alice_code = reg_admin.get("recovery_code")
+        self.assertTrue(alice_code and alice_code.startswith("AGL-"))
+
+        # 注册普通成员并审批通过
+        st, reg_bob, _, _ = self._register("bob", "鲍勃")
+        self.assertEqual(st, 200)
+        bob_id = reg_bob["user"]["id"]
+        bob_code = reg_bob.get("recovery_code")
+        self.assertTrue(bob_code and bob_code.startswith("AGL-"))
+        st, _, _ = self._request("POST", f"/api/users/{bob_id}/approve", {"role": "reviewer"}, cookie=admin_cookie)
+        self.assertEqual(st, 200)
+
+        # 第一层：恢复码重置密码 + 自动轮换新恢复码
+        st, rec_res, _ = self._request("POST", "/api/auth/recover", {
+            "username": "bob",
+            "recovery_code": bob_code,
+            "new_password": "RecoveredPass123",
+        })
+        self.assertEqual(st, 200)
+        assert isinstance(rec_res, dict)
+        bob_code2 = rec_res.get("recovery_code")
+        self.assertTrue(bob_code2 and bob_code2 != bob_code)
+        # 旧恢复码失效
+        st, _, _ = self._request("POST", "/api/auth/recover", {
+            "username": "bob",
+            "recovery_code": bob_code,
+            "new_password": "RecoveredPass999",
+        })
+        self.assertEqual(st, 401)
+        # 新密码可登录，且登录后可重新生成恢复码
+        st, _, bob_cookie = self._login("bob", "RecoveredPass123")
+        self.assertEqual(st, 200)
+        assert bob_cookie is not None
+        st, regen_res, _ = self._request(
+            "POST",
+            "/api/auth/recovery-code",
+            {"current_password": "RecoveredPass123"},
+            cookie=bob_cookie,
+        )
+        self.assertEqual(st, 200)
+        assert isinstance(regen_res, dict)
+        self.assertTrue(regen_res["recovery_code"].startswith("AGL-"))
+
+        # 第二层：提交管理员重置申请 -> 管理员在 /api/users 可见 -> 重置后自动清除
+        st, req_res, _ = self._request("POST", "/api/auth/reset-request", {
+            "username": "bob",
+            "reason": "忘记恢复码",
+        })
+        self.assertEqual(st, 200)
+        st, users_res, _ = self._request("GET", "/api/users", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        assert isinstance(users_res, dict)
+        self.assertEqual(users_res["reset_request_count"], 1)
+        self.assertEqual(users_res["reset_requests"][0]["username"], "bob")
+
+        st, _, _ = self._request(
+            "POST",
+            f"/api/users/{bob_id}/reset-password",
+            {"new_password": "AdminReset888"},
+            cookie=admin_cookie,
+        )
+        self.assertEqual(st, 200)
+        st, users_res2, _ = self._request("GET", "/api/users", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        assert isinstance(users_res2, dict)
+        self.assertEqual(users_res2["reset_request_count"], 0)
+
+        # 第三层：本机令牌重置（本地模式可用，云端模式禁用）
+        st, me_res, _ = self._request("GET", "/api/auth/me")
+        self.assertEqual(st, 200)
+        assert isinstance(me_res, dict)
+        self.assertTrue(me_res["local_reset_enabled"])
+
+        st, local_req, _ = self._request("POST", "/api/auth/local-reset/request", {"username": "alice"})
+        self.assertEqual(st, 200)
+        token_file = self.auth_db.parent / "reset_token.txt"
+        self.assertTrue(token_file.is_file())
+        m = re.search(r"AGL-LOCAL-[A-Z0-9-]+", token_file.read_text(encoding="utf-8"))
+        assert m is not None
+
+        st, local_ok, _ = self._request("POST", "/api/auth/local-reset/confirm", {
+            "username": "alice",
+            "token": m.group(0),
+            "new_password": "LocalReset999!",
+        })
+        self.assertEqual(st, 200)
+        self.assertFalse(token_file.exists())
+        st, _, _ = self._login("alice", "LocalReset999!")
+        self.assertEqual(st, 200)
+
+        # 云端模式下禁用本机令牌接口
+        prev_mode = self.httpd.deploy_mode
+        try:
+            self.httpd.deploy_mode = "cloud"
+            st, me_cloud, _ = self._request("GET", "/api/auth/me")
+            self.assertEqual(st, 200)
+            assert isinstance(me_cloud, dict)
+            self.assertFalse(me_cloud["local_reset_enabled"])
+            st, _, _ = self._request("POST", "/api/auth/local-reset/request", {"username": "alice"})
+            self.assertEqual(st, 403)
+            st, _, _ = self._request("POST", "/api/auth/local-reset/confirm", {
+                "username": "alice",
+                "token": "AGL-LOCAL-AAAA-BBBB-CCCC",
+                "new_password": "AnotherPass123",
+            })
+            self.assertEqual(st, 403)
+        finally:
+            self.httpd.deploy_mode = prev_mode
 
 
 if __name__ == "__main__":

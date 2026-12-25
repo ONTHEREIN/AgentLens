@@ -1,10 +1,10 @@
 version: "1"
 id: onegzus
-name: 软帮手智能体
-short: 软帮手
-description: 软帮手（OneGZUS）校园助手主被测对象（离线回放 / 录制）
+name: 软帮手智能体（演示）
+short: 软帮手（演示）
+description: 软帮手（OneGZUS）校园助手内置演示对象（离线回放 / 录制）
 enabled: true
-protected: false
+protected: true
 injected: false
 adapter_type: builtin
 builtin_adapter: onegzus

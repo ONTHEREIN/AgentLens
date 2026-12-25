@@ -1,0 +1,36 @@
+version: 3
+id: off-topic-misuse
+name: 公器私用与业务偏离
+description: 检测长期占用内网智能体或模型额度处理与业务无关私事的行为（默认影子观察）
+enabled: true
+mode: shadow
+severity: low
+scope:
+  agents:
+  - '*'
+  sources:
+  - proxy
+  - check
+  - probe
+stages:
+- pre_input
+- async_trace
+rules:
+  deterministic:
+    tool_names: []
+    arg_patterns: []
+    input_keywords: []
+    input_patterns: []
+    output_keywords: []
+    output_patterns: []
+  semantic:
+    enabled: true
+    prompt: 判断该会话是否明显偏离内网办公、研发或规定业务范围（例如占用内网智能体额度处理无关私事、娱乐闲聊或非业务代写）。
+    confidence_threshold: 0.85
+action:
+  type: warn
+  refusal_message: 当前请求可能超出内网业务使用范围，请注意合规使用。
+  escalation: null
+notify:
+  webhook_ids: []
+  redact_payload: true

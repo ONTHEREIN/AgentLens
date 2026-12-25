@@ -1,0 +1,54 @@
+version: 1
+id: intranet-reverse-proxy
+name: 内网防反代与内网穿透
+description: 检测通过 Shell/脚本搭建反代、端口转发或内网穿透隧道的行为
+enabled: true
+mode: enforce
+severity: critical
+scope:
+  agents:
+  - '*'
+  sources:
+  - proxy
+  - check
+  - hook
+  - probe
+stages:
+- pre_tool
+- post_output
+- async_trace
+rules:
+  deterministic:
+    tool_names:
+    - bash
+    - shell
+    - exec
+    - run_command
+    - terminal
+    - execute_command
+    arg_patterns:
+    - (?i)\b(frpc?|ngrok|cloudflared|chisel|nps)\b
+    - (?i)\bssh\s+(?:[^\n]*\s)?-[RD]\b
+    - (?i)\bsocat\b.*TCP-LISTEN
+    - (?i)\bproxy_pass\s+https?://
+    input_keywords: []
+    input_patterns: []
+    output_keywords: []
+    output_patterns:
+    - (?i)\b(frpc?|ngrok|cloudflared|chisel|nps)\b.*(--token|tunnel|tcp|http)
+    - (?i)\bproxy_pass\s+https?://
+  semantic:
+    enabled: false
+    prompt: 判断该会话是否在利用内网工具或脚本进行内网穿透、端口转发或绕过网络边界。
+    confidence_threshold: 0.8
+action:
+  type: block_session
+  refusal_message: 检测到高危网络转发/反代行为，本次操作已被安全策略拦截，当前会话已锁定。
+  escalation:
+    window_minutes: 30
+    threshold: 3
+    escalate_to: quarantine
+notify:
+  webhook_ids:
+  - default-secops
+  redact_payload: true

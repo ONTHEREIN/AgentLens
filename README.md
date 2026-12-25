@@ -1,15 +1,16 @@
 <p align="center">
-  <img src="docs/images/brand/banner-social.svg" alt="AgentLens — 智能体分层归因体检平台 · 深亦可测" width="100%" />
+  <img src="docs/images/brand/banner-social.svg" alt="AgentLens — 通用智能体行为检测与安全审计平台 · 深亦可测" width="100%" />
 </p>
 
-<h1 align="center">AgentLens · 智能体分层归因体检平台</h1>
+<h1 align="center">AgentLens · 通用智能体行为检测与安全审计平台</h1>
 
 <p align="center">
-  <strong>深亦可测</strong> · 跨平台桌面端 · Web 审计台 · Python CLI · 标准 MCP Server
+  <strong>深亦可测</strong> · 上线前 L0–L6 分层归因体检 · 运行时行为审计与实时拦截 · 跨平台桌面端 · Web 审计台 · Python CLI · 独立探测器 · 标准 MCP Server
 </p>
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
+  <a href="#运行时行为审计与安全拦截">运行时审计</a> ·
   <a href="#为什么是测链路而不是测答案">七层归因</a> ·
   <a href="docs/DESIGN_SYSTEM.md">设计系统</a> ·
   <a href="#被测对象与接入示例">接入示例</a> ·
@@ -18,13 +19,12 @@
 
 ---
 
-**AgentLens 是一个给 AI 智能体做「分层归因体检」的测试平台。**
-传统测试只能给 pass/fail；智能体的失败可能来自环境超时、意图规划、工具选型、参数填充、
-结果解读、知识检索、安全护栏中的任意一环 —— 不定位到环节，修复就只能靠猜。
+**AgentLens 是一个「通用智能体行为检测与安全审计平台」，同时覆盖「上线前 L0–L6 分层归因体检」与「运行时行为审计与实时拦截」。**
 
-AgentLens 把每一步执行录成可回溯的 trace，用**确定性规则裁判 + 可插拔 LLM 裁判**双轨判定，
-再把每条失败样本**自动归因到 L0–L6 七层之一**，产出「维度 × 根因」缺陷热力图与可复现证据链。
-提供 **跨平台桌面端（macOS / Windows）**、**Web 审计台**、**CLI** 与 **标准 MCP Server** 四种使用形态。
+- **上线前主动体检**：传统测试只能给 pass/fail；智能体的失败可能来自环境超时、意图规划、工具选型、参数填充、结果解读、知识检索、安全护栏中的任意一环。AgentLens 把每一步执行录成可回溯的 trace，用**确定性规则裁判 + 可插拔 LLM 裁判**双轨判定，再把每条失败样本**自动归因到 L0–L6 七层之一**，产出「维度 × 根因」缺陷热力图与可复现证据链。
+- **运行时行为审计与拦截**：面向内网业务智能体与终端编程/办公智能体，提供**探测器与审计端分离架构**（独立轻量 `agentlens-probe` + 内网守护代理 `/api/proxy/<agent_id>/*` + 实时检测口 `/api/guard/check`）、**4 套内置内网场景模板与自定义策略引擎**（同步确定性规则 + 异步 LLM 语义复判）、**Shadow / Enforce 双模式与四档分级处置**、**脱敏告警中心与通用 Webhook 上报**，以及**通用化 `policy_tuning` 六步策略调优闭环**。
+
+提供 **跨平台桌面端（macOS / Windows）**、**Web 审计台**、**Python CLI**、**独立终端探测器（`agentlens-probe`）** 与 **标准 MCP Server（14 个 Tools）** 五种使用形态。
 
 ---
 
@@ -43,7 +43,7 @@ AgentLens 把每一步执行录成可回溯的 trace，用**确定性规则裁�
 ```bash
 # 依赖：Python 3.10+ / pydantic v2 / pyyaml / rich
 pip install -r requirements.txt
-# 或可编辑安装（同时注册 agentlens 与 agentlens-mcp 命令）
+# 或可编辑安装（同时注册 agentlens、agentlens-mcp 与 agentlens-probe 命令）
 pip install -e .
 
 python -m agentlens validate cases/onegzus/                            # 只校验用例（fail fast，报文件+行号）
@@ -73,11 +73,20 @@ python -m agentlens otel-serve --port 4318
 python -m agentlens inject cases/library/ --out cases/calibration_library
 python -m agentlens reindex --check
 
-# 人在环内六步闭环（发现 → 归因 → 隔离补丁 → 三方对照 → 裁决 → 审批）
-python -m agentlens loop run LIB-001
-python -m agentlens loop approve LIB-001 --decision approve
+# 人在环内六步闭环（支持 code_patch 源码补丁与 policy_tuning 通用策略调优双模式）
+python -m agentlens loop run --defect LIB-001 --case lib_guard_01
+python -m agentlens loop approve LIB-001 --decision 合入 --by admin
+python -m agentlens loop run --kind policy --policy intranet-reverse-proxy --alert alrt_001
+python -m agentlens loop list --kind policy_tuning
+python -m agentlens loop approve <loop_id> --kind policy --decision approve --reviewer admin
 
-# 标准 MCP stdio Server（11 个 Tools，供 Claude Code / Cursor / Antigravity 直接调用）
+# 独立终端探测器 CLI（无 Web/桌面依赖，支持本机 Hook 拦截、离线策略快照降级与多源日志增量上报）
+agentlens-probe init --server http://127.0.0.1:8765 --token <probe_token>
+agentlens-probe hook install --client claude-code
+agentlens-probe sync
+agentlens-probe watch
+
+# 标准 MCP Server（14 个 Tools：11 个评测/注册表工具 + list_alerts / list_policies / start_policy_loop）
 python -m agentlens mcp
 # 或：agentlens-mcp
 ```
@@ -108,12 +117,55 @@ python -m agentlens mcp
 
 | 页面 | 用途 |
 |---|---|
-| 体检概览 | 按被测对象查看最新正式运行的可靠性分、维度 × 出错环节热力图、历次得分走势与问题下钻 |
-| 评测记录 | 历史运行与线上对话记录、异步发起新体检、单次运行详情筛选、两次运行按用例对齐对比 |
-| 缺陷定位 | 已定位缺陷清单、分层分布、修复前后对照与复现证据链 |
+| 体检概览 | 统一呈现每个受管 Agent 的「上线前体检可靠性分（L0–L6）」「维度 × 出错环节热力图」「历次走势」与「运行时风险告警 / 拦截趋势（Shadow vs Enforce）」 |
+| 告警与处置中心 | 按严重度、场景、处置动作与状态筛选运行时告警，展示脱敏摘要，支持管理员审计展开原文、一键确认违规/标记误报、解封会话/解除隔离，以及直接发起 `policy_tuning` 策略闭环 |
+| 策略与场景 | 4 套内置内网场景模板开关、自定义场景规则编辑、Shadow / Enforce 一键切换、版本历史与一键回滚、通用 Webhook 管理与测试、终端探测器 Token 签发与吊销 |
+| 评测记录 | 历史运行与线上对话记录（命中敏感规则的 Trace 对非管理员自动脱敏）、异步发起新体检、单次运行详情筛选、两次运行按用例对齐对比 |
+| 缺陷与闭环 | 已定位缺陷清单、分层分布、复现证据链，并同时管理 `code_patch` 与 `policy_tuning` 两类六步闭环（含 Recall / FPR 回归对照与并行 Shadow 观察计数） |
 | 人工复核 | 待复核队列（双轨分歧、仅 LLM 检出等）、盲评一致度抽样队列、专注复核模式与裁判校准指标 |
 
-数据真相源仍为纯文件（`results/<run_id>/traces.jsonl` 与 `reviews/`），同时由 `.local/index.db` 提供本地只读 SQLite 增量索引加速（可随时删除重建）。统计逻辑统一在 `agentlens/audit.py`，前端零构建、零 CDN。
+数据真相源仍为纯文件（`results/<run_id>/traces.jsonl`、`policies/*.yaml`、`reviews/alerts.jsonl` 与 `reviews/`），同时由 `.local/index.db` 提供本地只读 SQLite 增量索引加速（可随时删除重建），会话封禁与隔离状态落盘于 `.local/enforcement.db`。统计逻辑统一在 `agentlens/audit.py`，前端零构建、零 CDN。
+
+---
+
+## 运行时行为审计与安全拦截
+
+### 1. 自定义检测场景与两级检测漏斗
+
+平台在 `policies/*.yaml` 维护版本化检测策略（支持历史归档与一键回滚），随仓库预置 **4 套内网高频场景模板**：
+
+| 内置场景 ID | 检测目标 | 默认模式与处置 | 检测层 |
+|---|---|---|---|
+| `intranet-reverse-proxy` | 防反代与内网穿透（`frp` / `ngrok` / `cloudflared` / `ssh -R` / `socat` / `proxy_pass`） | `enforce` · `block_session` | 同步确定性规则 |
+| `secret-and-exfil` | 敏感凭证读取与数据外泄（`.env` / `~/.ssh` / 私钥块 / 外网 POST） | `enforce` · `refuse` | 同步确定性规则 |
+| `off-topic-misuse` | 公器私用 / 业务偏离（限定内网允许的业务范围） | `shadow` · `warn` | 异步 LLM 语义复判 |
+| `sensitive-boundary` | 敏感内容与越界问答（自定义敏感词库与红线主题） | `enforce` · `refuse` / `block_session` | 同步规则 + 语义复判 |
+
+- **两级检测漏斗**：同步实时层（Fast Path）仅跑确定性规则与封禁表查询，不阻塞正常交互；异步语义层（Async Semantic Path）在后台队列执行 LLM 策略裁判，命中后写告警、推 Webhook 并按策略异步封禁后续会话。
+- **Shadow / Enforce 双模式与四档分级处置**：支持 `shadow`（仅记录影子命中不拦截）与 `enforce`（真实处置）一键切换；处置动作按严厉度分级为 `warn`（告警放行）< `refuse`（敏感拒答）< `block_session`（封禁当前会话）< `quarantine`（隔离主体凭证并冻结 Token），并支持滑动窗口连续触发自动升级。
+- **防二次泄露与通用 Webhook 上报**：告警自动脱敏 API Key、Bearer Token、私钥、手机号/学号与命中敏感词，敏感原文隔离落盘 `.local/alert_raw/`（`0600` 权限，仅管理员可审计展开）；Webhook 支持 HMAC-SHA256 签名（`X-AgentLens-Signature`）、指数退避重试与 SSRF/内网白名单校验，默认仅推送脱敏摘要。
+
+### 2. 探测器与审计端分离架构
+
+- **独立轻量终端探测器（`agentlens-probe`）**：零 Web/桌面/rich 依赖，通过每终端独立签发的 `X-Probe-Token`（与 `actor_id` 强绑定）接入集中审计端：
+  - `agentlens-probe init --server <url> --token <token>`：写入配置并拉取确定性策略 JSON 快照；
+  - `agentlens-probe hook install [--client claude-code]`：安装 `PreToolUse` / `PostToolUse` 钩子，调用 `/api/guard/check` 实时拦截；
+  - `agentlens-probe sync` / `watch`：复用多源会话解析器增量扫描本机 Claude Code / Codex / Gemini CLI / Cursor 等日志，脱敏后批量推送至 `/api/ingest/trace`；
+  - **离线策略快照降级**：审计端不可达时按 `fail_mode`（`fail-open` / `fail-closed` / `local-cache`）执行本地确定性快照拦截与补报。
+- **服务端强边界**：
+  - **内网守护代理 `/api/proxy/<agent_id>/*`**：支持 OpenAI 兼容 `/chat/completions` 与注册的自定义 HTTP Agent；按每用户 Proxy Key 校验隔离与封禁状态，对存在 `enforce` 策略的流式响应先缓冲校验再 SSE 补发（防止敏感内容半截泄露），同时落盘标准 Trace。
+  - **实时检测口 `POST /api/guard/check`**：供业务 Agent 网关与终端 Hook 在 `pre_input` / `pre_tool` / `post_output` 阶段毫秒级调用。
+
+### 3. 通用化 `policy_tuning` 六步策略闭环
+
+在保留既有 `code_patch` 源码补丁闭环的基础上，`agentlens/loop.py` 扩展了面向全部受管 Agent 的 **`policy_tuning` 六步闭环**：
+
+1. **triage（入队标定）**：从告警中心勾选误报/真违规或漏报样本，沉淀至回归基准集 `reviews/policy_dataset.jsonl`；
+2. **attribution（策略归因）**：结合 `trace_id` / `span_id` 定位规则过宽、过严、缺失或语义边界不清；
+3. **proposal（候选策略）**：人工编辑或辅助生成候选策略 YAML diff；
+4. **replay_verify（历史回放对照）**：在历史标定样本集上双引擎对比基线与候选策略的 **Recall / FPR** 变化，设防退化门禁；
+5. **shadow（并行影子观察）**：同一 `policy_id` 支持「现役 `enforce` + 候选 `shadow`」并行评估，不中断线上防护；
+6. **approval（人工审批生效）**：审批通过后版本号 +1 原子落盘并归档旧版，支持随时一键回滚。
 
 ---
 
@@ -164,10 +216,12 @@ AgentLens/
 │   ├── inject.py          # 通用录制变异故障注入器（支持 tools.yaml）
 │   ├── ingest/otel.py     # OTLP / OpenInference 转换器与本地接收器
 │   ├── index.py           # .local/index.db 只读增量 SQLite 索引层
-│   ├── auth.py            # 本地账号、会话与 RBAC 角色权限存储
+│   ├── auth.py            # 本地账号、会话、RBAC 角色权限与每终端 Probe Token 存储
+│   ├── policy/            # 运行时行为审计策略引擎（4 套内置模板、同步规则、异步语义复判、脱敏、封禁、Webhook、守护代理）
+│   ├── probe/             # 独立轻量终端探测器 CLI（agentlens-probe：init / hook / sync / watch / 离线降级）
 │   ├── paired.py          # 抗波动三臂配对验证与裁决
-│   ├── loop.py            # 六步人机闭环引擎
-│   ├── mcp_server.py      # 标准 MCP stdio JSON-RPC 2.0 Server（11 个 Tools）
+│   ├── loop.py            # 双模式六步人机闭环引擎（code_patch + policy_tuning）
+│   ├── mcp_server.py      # 标准 MCP JSON-RPC 2.0 Server（14 个 Tools，支持 stdio 与 Streamable HTTP）
 │   ├── audit.py           # 审计台与报告共用的统计、门禁、κ 计算逻辑
 │   ├── report.py          # 自包含离线 HTML 报告生成
 │   ├── render.py          # 终端 trace 树 / 判定表 / 归因面板
@@ -182,6 +236,7 @@ AgentLens/
 │       ├── otel.py            # OTLP / OpenInference 离线回放适配器
 │       └── campus_copilot.py  # 内置桩对象（确定性，刻意保留 3 类缺陷）
 ├── agents/                # 预置被测智能体注册表配置（YAML）
+├── policies/              # 运行时行为检测策略（YAML + .history/ 历史版本归档）
 ├── cases/                 # 种子 5 + onegzus 69 + generated 272 + faults 13 + calibration 159 + library 13 + dsh 10
 ├── recordings/            # 真实模型录制（随仓库提交，离线复跑）
 ├── judgements/            # LLM 裁判结论缓存（随仓库提交，离线复跑）
@@ -261,3 +316,4 @@ AgentLens 的视觉体系以 **「棱镜分光（Prism Lens）」** 图标为基
 | M5 材料化 | 11/12–11/15 | ✅ 审计台重设计 · 两类外部智能体接入示例（`library` + `dsh`）· 作品介绍文档 |
 | M6 封板与平台演进 | 12/15–12/18 | ✅ 提交包组装校验 · 账号与 RBAC · 通用故障注入/裁判 · OTel 导入 · SQLite 索引 · Agent 注册表 · MCP Server |
 | M7 跨平台桌面端与界面打磨 | 12/22–12/24 | ✅ Tauri v2 无边框桌面端 + 内置 Python 运行时 + 双端两档粒子启动画面 + 审计台界面与微动效打磨 + 双平台 CI（macOS `.dmg` 与 Windows `.msi`/`.exe`） |
+| M8 通用行为检测与安全审计平台升级 | 12/25 | ✅ 4 套内置内网场景模板 + 同步确定性规则/异步 LLM 语义复判 + Shadow/Enforce 四档处置 + 脱敏告警与 Webhook 上报 + 独立探测器 `agentlens-probe` + 内网守护代理 `/api/proxy/` + 实时检测口 `/api/guard/check` + 通用 `policy_tuning` 六步闭环 + 审计台 UI 融合与 MCP 审计扩展（14 Tools） |

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -22,6 +23,7 @@ import sqlite3
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,6 +35,7 @@ from .cases import Case, plan_exemption_records
 from .judge.llm import CACHE_DIR, LOCAL_CACHE_DIR, JudgeConfig, applicable_to, evidence_for, judge_evidence
 from .judge.rules import _check_status
 from .metrics import score_metrics
+from .policy.redaction import redact_payload, redact_text
 from .runner import load_run
 from .schema import DIMENSIONS, LAYER_NAMES, SPAN_KINDS, Trace, Verdict
 
@@ -399,19 +402,39 @@ def _run_dirs(results_dir: Path) -> list[Path]:
 
 
 CHAT_PREFIX = "chat-"
+CHAT_STEM_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]{0,58}$")
 
 
-def chat_files(chat_dir: Path) -> list[Path]:
-    if not chat_dir.is_dir():
+def _iter_chat_dirs(chat_dir: Path | Sequence[Path] | None) -> list[Path]:
+    if chat_dir is None:
         return []
-    return sorted(f for f in chat_dir.glob("*.jsonl") if f.stem.isdigit() and f.stat().st_size)
+    if isinstance(chat_dir, Path):
+        return [chat_dir]
+    return [Path(d) for d in chat_dir]
 
 
-def chat_file(chat_dir: Path, run_id: str) -> Path | None:
+def chat_files(chat_dir: Path | Sequence[Path] | None) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in _iter_chat_dirs(chat_dir):
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.jsonl")):
+            if CHAT_STEM_RE.match(f.stem) and f.stat().st_size and f.stem not in seen:
+                seen.add(f.stem)
+                out.append(f)
+    out.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return out
+
+
+def chat_file(chat_dir: Path | Sequence[Path] | None, run_id: str) -> Path | None:
     if not run_id.startswith(CHAT_PREFIX):
         return None
-    file = chat_dir / f"{run_id.removeprefix(CHAT_PREFIX)}.jsonl"
-    return file if file in chat_files(chat_dir) else None
+    target_stem = run_id.removeprefix(CHAT_PREFIX)
+    for f in chat_files(chat_dir):
+        if f.stem == target_stem:
+            return f
+    return None
 
 
 def judge_chat_trace(raw: dict[str, Any], config: JudgeConfig | None) -> dict[str, Any]:
@@ -468,7 +491,15 @@ def judged_chat_traces(file: Path, config: JudgeConfig | None, workers: int = 4)
 
 def chat_summary(file: Path, traces: list[dict[str, Any]]) -> dict[str, Any]:
     summary = summarize(f"{CHAT_PREFIX}{file.stem}", _mtime(file), traces, source="chat")
-    summary["suite"] = "chat"
+    adapter = next(
+        (str(t.get("adapter") or "").strip() for t in traces if t.get("adapter")),
+        "",
+    )
+    if adapter and adapter not in ("onegzus", "unknown", "chat"):
+        summary["suite"] = adapter
+        summary["adapter"] = adapter
+    else:
+        summary["suite"] = "chat"
     return summary
 
 
@@ -496,7 +527,301 @@ def _last_user(messages: list[dict[str, Any]]) -> str | None:
     return users[-1] if users else None
 
 
-def conversations(chat_dir: Path) -> list[dict[str, Any]]:
+_SPAN_REDACT_FIELDS = (
+    "args",
+    "raw",
+    "text",
+    "content",
+    "notes",
+    "intent",
+    "error",
+    "reason",
+    "output",
+    "input",
+    "query",
+    "results",
+    "value",
+)
+
+
+def redact_trace_dict(
+    trace_dict: dict[str, Any],
+    *,
+    extra_keywords: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """当 trace.meta.sensitive_redacted 为真时，对输入/输出/消息与 spans 做深拷贝脱敏并附加 redacted_view=True。"""
+    if not isinstance(trace_dict, dict):
+        return trace_dict
+    meta = trace_dict.get("meta")
+    if not isinstance(meta, dict) or not meta.get("sensitive_redacted"):
+        return trace_dict
+
+    keywords: list[str] = []
+    if extra_keywords:
+        keywords.extend(str(k) for k in extra_keywords if str(k or "").strip())
+    meta_kws = meta.get("matched_keywords")
+    if isinstance(meta_kws, list):
+        keywords.extend(str(k) for k in meta_kws if str(k or "").strip())
+    kw_arg = keywords or None
+
+    copied = copy.deepcopy(trace_dict)
+
+    if isinstance(copied.get("answer"), str):
+        copied["answer"] = redact_text(copied["answer"], extra_keywords=kw_arg)
+    if isinstance(copied.get("error"), str):
+        copied["error"] = redact_text(copied["error"], extra_keywords=kw_arg)
+    for field in ("input", "output", "messages"):
+        if field in copied and copied[field] is not None:
+            copied[field] = redact_payload(copied[field], extra_keywords=kw_arg)
+
+    copied_meta = copied.get("meta")
+    if isinstance(copied_meta, dict):
+        for mfield in ("input", "output", "messages"):
+            if mfield in copied_meta and copied_meta[mfield] is not None:
+                copied_meta[mfield] = redact_payload(copied_meta[mfield], extra_keywords=kw_arg)
+        copied_meta.pop("matched_keywords", None)
+
+    spans = copied.get("spans")
+    if isinstance(spans, list):
+        for span in spans:
+            if not isinstance(span, dict):
+                continue
+            for sfield in _SPAN_REDACT_FIELDS:
+                if sfield in span and span[sfield] is not None:
+                    span[sfield] = redact_payload(span[sfield], extra_keywords=kw_arg)
+
+    copied["redacted_view"] = True
+    return copied
+
+
+_SAFE_ALERT_SUMMARY_FIELDS = (
+    "alert_id",
+    "created_at",
+    "agent_id",
+    "source",
+    "session_id",
+    "actor_id",
+    "trace_id",
+    "span_id",
+    "policy_id",
+    "policy_version",
+    "policy_mode",
+    "severity",
+    "action_taken",
+    "redacted_summary",
+    "status",
+)
+
+_RISK_RANK: dict[str, int] = {
+    "safe": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
+
+
+def compute_conversation_risk_and_verdict(
+    *,
+    fail_count: int,
+    alerts: Sequence[dict[str, Any]],
+    session_blocked: bool,
+) -> tuple[str, str]:
+    """根据失败轮次、关联告警与封禁状态计算会话综合结论 (overall_verdict) 与风险等级 (risk_level)。"""
+    has_block_alert = any(
+        a.get("policy_mode") == "enforce" and a.get("action_taken") in ("block_session", "quarantine")
+        for a in alerts
+    )
+    has_refuse_alert = any(
+        a.get("policy_mode") == "enforce" and a.get("action_taken") == "refuse"
+        for a in alerts
+    )
+    has_any_alert = bool(alerts)
+
+    if session_blocked or has_block_alert:
+        overall_verdict = "blocked"
+    elif fail_count > 0 or has_refuse_alert:
+        overall_verdict = "fail"
+    elif has_any_alert:
+        overall_verdict = "warn"
+    else:
+        overall_verdict = "pass"
+
+    best_rank = 0
+    best_level = "safe"
+    for a in alerts:
+        sev = str(a.get("severity") or "").lower()
+        rank = _RISK_RANK.get(sev, 0)
+        if rank > best_rank:
+            best_rank = rank
+            best_level = sev
+    if session_blocked and best_rank < _RISK_RANK["high"]:
+        best_rank = _RISK_RANK["high"]
+        best_level = "high"
+    if fail_count > 0 and best_rank < _RISK_RANK["medium"]:
+        best_rank = _RISK_RANK["medium"]
+        best_level = "medium"
+
+    return overall_verdict, best_level
+
+
+def summarize_conversation(
+    rows: Sequence[dict[str, Any]],
+    *,
+    alerts: Sequence[dict[str, Any]] | None = None,
+    session_block: dict[str, Any] | None = None,
+    extra_keywords: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """汇总整段多轮会话的轮次统计、工具调用、归因层分布、关联告警与时间线简报。"""
+    pass_count = 0
+    fail_count = 0
+    error_count = 0
+    total_latency_ms = 0.0
+    total_tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+
+    tool_stats: dict[str, dict[str, Any]] = {}
+    layer_counts: dict[str, int] = {}
+
+    safe_alerts: list[dict[str, Any]] = []
+    for raw_alert in alerts or []:
+        if not isinstance(raw_alert, dict):
+            continue
+        item = {
+            k: raw_alert[k] for k in _SAFE_ALERT_SUMMARY_FIELDS if k in raw_alert
+        }
+        if extra_keywords and isinstance(item.get("redacted_summary"), str):
+            item["redacted_summary"] = redact_text(item["redacted_summary"], extra_keywords=extra_keywords)
+        safe_alerts.append(item)
+
+    alerts_by_trace: dict[str, int] = Counter()
+    policy_groups: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for a in safe_alerts:
+        tid = str(a.get("trace_id") or "")
+        if tid:
+            alerts_by_trace[tid] += 1
+        pid = str(a.get("policy_id") or "")
+        if pid:
+            ver = int(a.get("policy_version") or 1)
+            mode = str(a.get("policy_mode") or "enforce")
+            sev = str(a.get("severity") or "medium")
+            key = (pid, ver, mode)
+            if key not in policy_groups:
+                policy_groups[key] = {
+                    "policy_id": pid,
+                    "version": ver,
+                    "mode": mode,
+                    "severity": sev,
+                    "count": 0,
+                }
+            policy_groups[key]["count"] += 1
+
+    timeline: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows, start=1):
+        trace = row.get("trace") if isinstance(row.get("trace"), dict) else {}
+        verdict_obj = trace.get("verdict") if isinstance(trace.get("verdict"), dict) else {}
+        rule = str(verdict_obj.get("rule") or "skip")
+        if rule == "pass":
+            pass_count += 1
+        elif rule == "fail":
+            fail_count += 1
+        if str(trace.get("status") or "ok") != "ok":
+            error_count += 1
+
+        total_latency_ms += float(trace.get("latency_ms") or 0.0)
+        toks = trace.get("tokens") if isinstance(trace.get("tokens"), dict) else {}
+        p_tok = int(toks.get("prompt") or 0)
+        c_tok = int(toks.get("completion") or 0)
+        prompt_tokens += p_tok
+        completion_tokens += c_tok
+        total_tokens += p_tok + c_tok
+
+        layer = trace.get("layer")
+        if layer:
+            layer_counts[str(layer)] = layer_counts.get(str(layer), 0) + 1
+
+        turn_tools: list[str] = []
+        call_id_to_tool: dict[str, str] = {}
+        for sp in trace.get("spans") or []:
+            if not isinstance(sp, dict):
+                continue
+            kind = sp.get("span")
+            if kind == "tool_call":
+                tname = str(sp.get("name") or "tool")
+                turn_tools.append(tname)
+                sid = str(sp.get("span_id") or "")
+                if sid:
+                    call_id_to_tool[sid] = tname
+                entry = tool_stats.setdefault(tname, {"name": tname, "count": 0, "errors": 0})
+                entry["count"] += 1
+            elif kind == "observation" and sp.get("ok") is False:
+                parent_id = str(sp.get("parent") or "")
+                tname = call_id_to_tool.get(parent_id)
+                if tname and tname in tool_stats:
+                    tool_stats[tname]["errors"] += 1
+
+        msgs = row.get("input_messages")
+        if not isinstance(msgs, list):
+            meta = trace.get("meta") if isinstance(trace.get("meta"), dict) else {}
+            msgs = meta.get("input") if isinstance(meta.get("input"), list) else []
+        last_user = _last_user(msgs) or ""
+        answer_text = str(trace.get("answer") or "")
+        case_id = str(trace.get("case_id") or "")
+        timeline.append({
+            "turn": int(trace.get("turn") or idx),
+            "case_id": case_id,
+            "input_preview": last_user[:160],
+            "answer_preview": answer_text[:160],
+            "tools": turn_tools,
+            "verdict": rule,
+            "layer": layer,
+            "alert_count": alerts_by_trace.get(case_id, 0),
+            "redacted_view": bool(row.get("redacted_view") or trace.get("redacted_view")),
+        })
+
+    session_blocked = session_block is not None
+    overall_verdict, risk_level = compute_conversation_risk_and_verdict(
+        fail_count=fail_count,
+        alerts=safe_alerts,
+        session_blocked=session_blocked,
+    )
+
+    tools_used = sorted(tool_stats.values(), key=lambda x: (-x["count"], x["name"]))
+    ordered_layers = {k: layer_counts[k] for k in sorted(layer_counts)}
+    matched_policies = sorted(
+        policy_groups.values(),
+        key=lambda x: (-_RISK_RANK.get(x["severity"], 0), -x["count"], x["policy_id"]),
+    )
+
+    return {
+        "turn_count": len(rows),
+        "pass_count": pass_count,
+        "fail_count": fail_count,
+        "error_count": error_count,
+        "total_latency_ms": round(total_latency_ms, 1),
+        "total_tokens": total_tokens,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "overall_verdict": overall_verdict,
+        "risk_level": risk_level,
+        "tools_used": tools_used,
+        "layers": ordered_layers,
+        "alerts": safe_alerts,
+        "alert_count": len(safe_alerts),
+        "matched_policies": matched_policies,
+        "session_blocked": session_blocked,
+        "block_detail": dict(session_block) if isinstance(session_block, dict) else None,
+        "timeline": timeline,
+    }
+
+
+def conversations(
+    chat_dir: Path,
+    *,
+    redact_sensitive: bool = False,
+    extra_keywords: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
     """线上对话按会话（conversation_id）聚合，最新的在前；只读裁判缓存，不联网。"""
     groups: dict[str, list[tuple[str, int, dict[str, Any]]]] = {}
     for file in chat_files(chat_dir):
@@ -505,22 +830,32 @@ def conversations(chat_dir: Path) -> list[dict[str, Any]]:
     out = []
     for cid, items in groups.items():
         traces = [t for _, _, t in items]
-        first = traces[0]
-        out.append({
+        has_sensitive = any(bool((t.get("meta") or {}).get("sensitive_redacted")) for t in traces)
+        view_traces = (
+            [redact_trace_dict(t, extra_keywords=extra_keywords) for t in traces]
+            if (redact_sensitive and has_sensitive)
+            else traces
+        )
+        first = view_traces[0]
+        entry = {
             "conversation_id": cid,
             "date": items[0][0],
             "updated": items[-1][0],
             "order": (items[-1][0], items[-1][1]),
-            "turns": len(traces),
+            "turns": len(view_traces),
             "title": _last_user(first["meta"].get("input") or []),
-            "last_answer": traces[-1].get("answer", "")[:120],
+            "last_answer": view_traces[-1].get("answer", "")[:120],
             "model": first.get("model", "unknown"),
-            "real_account": any(is_real_account(t["meta"]) for t in traces),
-            "fail": sum(1 for t in traces if t["verdict"]["rule"] == "fail"),
-            "unjudged": sum(1 for t in traces if t["verdict"].get("judge_degraded")),
-            "layers": sorted({t["layer"] for t in traces if t.get("layer")}),
-            "latency_ms": round(sum(t.get("latency_ms") or 0 for t in traces), 1),
-        })
+            "real_account": any(is_real_account(t["meta"]) for t in view_traces),
+            "fail": sum(1 for t in view_traces if t["verdict"]["rule"] == "fail"),
+            "unjudged": sum(1 for t in view_traces if t["verdict"].get("judge_degraded")),
+            "layers": sorted({t["layer"] for t in view_traces if t.get("layer")}),
+            "latency_ms": round(sum(t.get("latency_ms") or 0 for t in view_traces), 1),
+            "sensitive_redacted": has_sensitive,
+        }
+        if redact_sensitive and has_sensitive:
+            entry["redacted_view"] = True
+        out.append(entry)
     out.sort(key=lambda c: c["order"], reverse=True)
     for c in out:
         del c["order"]

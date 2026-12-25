@@ -1,22 +1,23 @@
-version: "1"
+version: '1'
 id: dsh
 name: DeepSeek Harness
 short: DeepSeek Harness
-description: DeepSeek Harness 通用编程与办公智能体（会话日志离线回放）
+description: 扫描 ~/.dsh/sessions/*/*/session.v*.jsonl[.zstd]
 enabled: true
 protected: false
 injected: false
-adapter_type: builtin
-builtin_adapter: dsh
+adapter_type: otel
+builtin_adapter: null
 cases_dir: cases/dsh
-recordings_dir: recordings/dsh
+recordings_dir: recordings/live_chats
 tools_yaml: null
 capabilities:
-  - plan
-  - tool_call
-  - observation
-  - retrieve
-  - generate
-  - guardrail
-  - memory
-judge_profile: campus
+- plan
+- tool_call
+- observation
+- generate
+judge_profile: general
+http: null
+otel:
+  suite: dsh
+  plan_tool: null

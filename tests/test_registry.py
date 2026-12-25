@@ -95,16 +95,16 @@ class TestRepoBuiltinConfigs(unittest.TestCase):
         reg = AgentRegistry(REPO_ROOT)
         agents = reg.list_agents(include_disabled=True)
         by_id = {a.id: a for a in agents}
-        self.assertTrue({"campus_copilot", "onegzus", "library", "dsh"}.issubset(by_id.keys()))
-        self.assertTrue(by_id["campus_copilot"].protected)
-        self.assertFalse(by_id["onegzus"].protected)
-        self.assertEqual(by_id["library"].tools_yaml, "cases/library/tools.yaml")
+        self.assertEqual(set(by_id.keys()), {"onegzus"})
+        self.assertTrue(by_id["onegzus"].protected)
+        self.assertEqual(by_id["onegzus"].name, "软帮手智能体（演示）")
+        self.assertEqual(by_id["onegzus"].short, "软帮手（演示）")
 
-    def test_campus_copilot_adapter_and_test_agent(self) -> None:
+    def test_onegzus_adapter_and_test_agent(self) -> None:
         reg = AgentRegistry(REPO_ROOT)
-        adapter = reg.build_adapter("campus_copilot")
-        self.assertEqual(adapter.name, "campus_copilot")
-        result = reg.test_agent("campus_copilot")
+        adapter = reg.build_adapter("onegzus")
+        self.assertEqual(adapter.name, "onegzus")
+        result = reg.test_agent("onegzus")
         self.assertTrue(result["ok"])
         self.assertGreater(result["cases_count"], 0)
 
@@ -236,11 +236,12 @@ class TestAgentRegistryOperations(unittest.TestCase):
     def test_fallback_when_agents_dir_missing(self) -> None:
         agents = self.registry.list_agents()
         ids = {a.id for a in agents}
-        self.assertEqual(ids, {"campus_copilot", "onegzus", "library", "dsh"})
-        cc = self.registry.get_agent("campus_copilot")
-        self.assertIsNotNone(cc)
-        assert cc is not None
-        self.assertTrue(cc.protected)
+        self.assertEqual(ids, {"onegzus"})
+        og = self.registry.get_agent("onegzus")
+        self.assertIsNotNone(og)
+        assert og is not None
+        self.assertTrue(og.protected)
+        self.assertIn("（演示）", og.name)
 
     def test_fallback_builtins_survive_first_write_in_fresh_root(self) -> None:
         # 回退态下第一次写入：agents/ 目录由此诞生，内置对象不能随之“消失”
@@ -248,10 +249,10 @@ class TestAgentRegistryOperations(unittest.TestCase):
         self.registry.create_agent(self._otel_spec("custom_bot"))
 
         ids = [a.id for a in self.registry.list_agents(include_disabled=True)]
-        self.assertEqual(ids, ["campus_copilot", "custom_bot", "dsh", "library", "onegzus"])
-        cc = self.registry.get_agent("campus_copilot")
-        assert cc is not None
-        self.assertTrue(cc.protected)
+        self.assertEqual(ids, ["custom_bot", "onegzus"])
+        og = self.registry.get_agent("onegzus")
+        assert og is not None
+        self.assertTrue(og.protected)
 
         # 落盘的默认定义必须与回退定义逐字段一致
         for default in DEFAULT_BUILTIN_SPECS:
@@ -260,13 +261,13 @@ class TestAgentRegistryOperations(unittest.TestCase):
 
         # 受保护的内置对象依然不可删；同名 spec 也不能覆盖它
         with self.assertRaises(RegistryError) as prot_ctx:
-            self.registry.delete_agent("campus_copilot", confirm_id="campus_copilot")
+            self.registry.delete_agent("onegzus", confirm_id="onegzus")
         self.assertEqual(prot_ctx.exception.status_code, 400)
         self.assertIn("禁止删除", prot_ctx.exception.message)
         with self.assertRaises(RegistryError) as dup_ctx:
             self.registry.create_agent(
-                {"id": "campus_copilot", "name": "冒名顶替", "adapter_type": "builtin",
-                 "builtin_adapter": "campus_copilot", "cases_dir": "cases", "protected": False}
+                {"id": "onegzus", "name": "冒名顶替", "adapter_type": "builtin",
+                 "builtin_adapter": "onegzus", "cases_dir": "cases/onegzus", "protected": False}
             )
         self.assertEqual(dup_ctx.exception.status_code, 409)
 
@@ -274,22 +275,23 @@ class TestAgentRegistryOperations(unittest.TestCase):
         self.registry.set_enabled("onegzus", False)
         self.assertEqual(
             [a.id for a in self.registry.list_agents(include_disabled=True)],
-            ["campus_copilot", "dsh", "library", "onegzus"],
+            ["onegzus"],
         )
         self.assertFalse(self.registry.get_agent("onegzus").enabled)  # type: ignore[union-attr]
 
-        self.registry.delete_agent("dsh")
+        self.registry.create_agent(self._otel_spec("temp_bot"))
+        self.registry.delete_agent("temp_bot")
         self.assertEqual(
             [a.id for a in self.registry.list_agents(include_disabled=True)],
-            ["campus_copilot", "library", "onegzus"],
+            ["onegzus"],
         )
-        self.assertIsNone(self.registry.get_agent("dsh"))
+        self.assertIsNone(self.registry.get_agent("temp_bot"))
 
     def test_existing_empty_agents_dir_is_not_seeded(self) -> None:
         # 已存在的空目录即“没有注册任何对象”，不补写内置默认定义
         self._use_empty_registry()
         self.assertEqual(self.registry.list_agents(include_disabled=True), [])
-        self.assertIsNone(self.registry.get_agent("campus_copilot"))
+        self.assertIsNone(self.registry.get_agent("onegzus"))
         self.registry.create_agent(self._otel_spec("only_bot"))
         self.assertEqual([a.id for a in self.registry.list_agents(include_disabled=True)], ["only_bot"])
         self.assertEqual(sorted(p.name for p in self.registry.agents_dir.iterdir()), ["only_bot.yaml"])
@@ -300,12 +302,12 @@ class TestAgentRegistryOperations(unittest.TestCase):
             self.registry.create_agent({"id": "Bad_ID", "name": "x", "adapter_type": "otel", "cases_dir": "cases/x"})
         with self.assertRaises(RegistryError):  # 回退态下内置对象已存在
             self.registry.create_agent(
-                {"id": "library", "name": "x", "adapter_type": "otel", "cases_dir": "cases/x"}
+                {"id": "onegzus", "name": "x", "adapter_type": "otel", "cases_dir": "cases/x"}
             )
         with self.assertRaises(RegistryError):  # 非 http 对象不接受 api_key
             self.registry.create_agent(self._otel_spec("otel_bot"), api_key=secret)
         with self.assertRaises(RegistryError):
-            self.registry.delete_agent("campus_copilot", confirm_id="campus_copilot")
+            self.registry.delete_agent("onegzus", confirm_id="onegzus")
         with self.assertRaises(RegistryError):
             self.registry.update_agent("nope_bot", {"name": "x"})
 

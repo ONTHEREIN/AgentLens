@@ -352,21 +352,25 @@ class BuiltinJudgeCacheHitTest(unittest.TestCase):
 
     def _replay_cache_only(self, agent_id: str) -> tuple[int, int]:
         """回放该对象的全部用例并统计 (用上 LLM 裁判的条数, 降级条数)。"""
-        registry = AgentRegistry(self.REPO_ROOT)
-        spec = registry.get_agent(agent_id)
-        self.assertIsNotNone(spec, f"{agent_id} 未注册")
-        assert spec is not None
-        if not (self.REPO_ROOT / spec.recordings_dir or "").is_dir():
+        from agentlens.adapters.dsh import DshAdapter
+        from agentlens.adapters.library import LibraryAdapter
+
+        adapter_map = {
+            "library": (LibraryAdapter(record=False), "cases/library", "recordings/library"),
+            "dsh": (DshAdapter(record=False), "cases/dsh", "recordings/dsh"),
+        }
+        adapter, cases_rel, rec_rel = adapter_map[agent_id]
+        if not (self.REPO_ROOT / rec_rel).is_dir():
             self.skipTest(f"仓库缺少 {agent_id} 的录制数据")
         cache_dir = judge_llm.CACHE_DIR
         before = {p.name for p in cache_dir.glob("*.json")}
         with tempfile.TemporaryDirectory(prefix="agentlens_cache_hit_") as tmp:
             result = runner.run(
-                load_cases(self.REPO_ROOT / spec.cases_dir),
-                registry.build_adapter(agent_id),
+                load_cases(self.REPO_ROOT / cases_rel),
+                adapter,
                 out_dir=Path(tmp),
                 llm_judge=True,
-                judge_profile=spec.judge_profile,
+                judge_profile="campus",
                 judge_cache_only=True,
             )
         self.assertEqual({p.name for p in cache_dir.glob("*.json")}, before, "只查缓存模式不得写入 judgements/")
@@ -374,7 +378,12 @@ class BuiltinJudgeCacheHitTest(unittest.TestCase):
         degraded = sum(1 for _, t in result.pairs if t.verdict.judge_degraded)
         return judged, degraded
 
-    def test_library_and_dsh_hit_historical_judgements(self) -> None:
+    def test_builtin_onegzus_uses_campus_profile_and_cache_hits(self) -> None:
+        registry = AgentRegistry(self.REPO_ROOT)
+        spec = registry.get_agent("onegzus")
+        self.assertIsNotNone(spec, "onegzus 未注册")
+        assert spec is not None
+        self.assertEqual(spec.judge_profile, "campus")
         if not (self.REPO_ROOT / "judgements").is_dir():
             self.skipTest("仓库缺少历史裁判缓存 judgements/")
         # 下限取自 2026-12-22 的实测：library 11 条、dsh 8 条用到 LLM 裁判

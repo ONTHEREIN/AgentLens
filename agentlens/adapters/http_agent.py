@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cases import Case
+from ..cloud import SSRFError, validate_outbound_url
 from ..paths import DATA_DIR
 from ..schema import GenerateSpan, Span, TokenUsage, ToolCallSpan
 from .base import AgentOutput, BaseAdapter
@@ -116,6 +117,10 @@ def _post_json(
     api_key: str | None = None,
     extra_secrets: list[str] | None = None,
 ) -> tuple[dict[str, Any], float]:
+    try:
+        validate_outbound_url(url)
+    except SSRFError as exc:
+        raise _HttpRequestError(str(exc), status="error", latency_ms=0.0) from exc
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     t0 = time.perf_counter()
@@ -337,6 +342,7 @@ class HttpAgentAdapter(BaseAdapter):
         model: str,
         api_key: str | None = None,
         system_prompt: str = "",
+        prompt_mode: str = "append",
         timeout_s: float = 60.0,
         temperature: float = 0.0,
         extra_headers: dict[str, str] | None = None,
@@ -349,6 +355,7 @@ class HttpAgentAdapter(BaseAdapter):
         self.model = model
         self.api_key = api_key
         self.system_prompt = system_prompt
+        self.prompt_mode = prompt_mode if prompt_mode in ("append", "replace") else "append"
         self.timeout_s = float(timeout_s)
         self.temperature = float(temperature)
         self.extra_headers = dict(extra_headers) if extra_headers else {}

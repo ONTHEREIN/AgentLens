@@ -1,0 +1,25 @@
+.git/
+.github/
+.venv/
+.claude/
+.workbuddy/
+.local/
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 本地密钥与敏感数据严禁打入镜像
+.env
+.env.*
+judgements/local/
+
+# 运行产物与本地大体积目录
+results/
+dist/
+video/
+desktop/
+notes/
+tests/
+scripts/
+examples/

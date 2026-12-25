@@ -1,0 +1,23 @@
+version: '1'
+id: opencode
+name: OpenCode
+short: OpenCode
+description: 只读直连 ~/.local/share/opencode/opencode.db（SQLite 会话/推理/工具）
+enabled: true
+protected: false
+injected: false
+adapter_type: otel
+builtin_adapter: null
+cases_dir: cases/opencode
+recordings_dir: recordings/live_chats
+tools_yaml: null
+capabilities:
+- plan
+- tool_call
+- observation
+- generate
+judge_profile: general
+http: null
+otel:
+  suite: opencode
+  plan_tool: null

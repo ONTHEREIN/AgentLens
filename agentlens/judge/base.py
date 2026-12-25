@@ -27,11 +27,35 @@ class JudgeProfileError(Exception):
     """Domain Profile 加载或校验失败。"""
 
 
+SUPPORTED_PROTOCOLS: tuple[str, ...] = ("completion", "response", "anthropic")
+_PROTOCOL_ALIASES: dict[str, str] = {
+    "completion": "completion",
+    "completions": "completion",
+    "chat_completions": "completion",
+    "openai": "completion",
+    "response": "response",
+    "responses": "response",
+    "anthropic": "anthropic",
+    "messages": "anthropic",
+    "claude": "anthropic",
+}
+
+
+def normalize_protocol(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return "completion"
+    if val in _PROTOCOL_ALIASES:
+        return _PROTOCOL_ALIASES[val]
+    raise ValueError(f"不支持的协议：{raw!r}（仅支持 completion / response / anthropic）")
+
+
 @dataclass
 class JudgeConfig:
     api_key: str
     model: str
     base_url: str
+    protocol: str = "completion"
 
     @classmethod
     def load(cls) -> JudgeConfig | None:
@@ -45,7 +69,12 @@ class JudgeConfig:
         if not key or not model:
             return None
         base = env.get("AGENTLENS_JUDGE_BASE_URL") or "https://api.openai.com/v1"
-        return cls(api_key=key, model=model, base_url=base.rstrip("/"))
+        raw_proto = env.get("AGENTLENS_JUDGE_PROTOCOL") or "completion"
+        try:
+            proto = normalize_protocol(raw_proto)
+        except ValueError:
+            proto = "completion"
+        return cls(api_key=key, model=model, base_url=base.rstrip("/"), protocol=proto)
 
 
 class JudgeProfile(BaseModel):

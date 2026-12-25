@@ -319,6 +319,8 @@ fn start_backend_blocking(app: &AppHandle, workspace: PathBuf) -> Result<String,
         .arg("127.0.0.1")
         .arg("--port")
         .arg("0")
+        .arg("--preferred-port")
+        .arg("8765")
         .arg("--init-workspace")
         .arg("--seed-dir")
         .arg(&seed_dir)

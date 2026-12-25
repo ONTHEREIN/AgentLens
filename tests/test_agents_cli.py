@@ -28,7 +28,7 @@ VENV_PYTHON = REPO_ROOT / ".venv" / "bin" / "python"
 PYTHON_BIN = str(VENV_PYTHON if VENV_PYTHON.exists() else Path(sys.executable))
 
 # agents/ 目录不存在时注册表回退到的内置对象（按 id 排序）
-BUILTIN_AGENT_IDS = ["campus_copilot", "dsh", "library", "onegzus"]
+BUILTIN_AGENT_IDS = ["onegzus"]
 
 
 def _closed_local_port() -> int:
@@ -277,7 +277,7 @@ class AgentsCliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(
             [a["id"] for a in json.loads(out)],
-            ["campus_copilot", "dsh", "good_bot", "library", "onegzus"],
+            ["good_bot", "onegzus"],
         )
         self.assertIn("agents/broken_bot.yaml 解析失败", err)
         self.assertNotIn("解析失败", out)
@@ -306,7 +306,7 @@ class AgentsCliTest(unittest.TestCase):
         self.assertEqual(self.list_ids("--all"), BUILTIN_AGENT_IDS)
 
         # 回退对象可直接 show
-        shown = self.show("campus_copilot")
+        shown = self.show("onegzus")
         self.assertTrue(shown["protected"])
         self.assertEqual(shown["adapter_type"], "builtin")
         self.assertFalse(shown["has_secret"])
@@ -352,7 +352,7 @@ class AgentsCliTest(unittest.TestCase):
         self.assertNotIn("api_key", shown)
         self.assertNotIn("api_key", shown["http"])
         self.assertNotIn(secret, out)
-        self.assertEqual(self.list_ids(), ["campus_copilot", "cli_bot", *BUILTIN_AGENT_IDS[1:]])
+        self.assertEqual(self.list_ids(), ["cli_bot", *BUILTIN_AGENT_IDS])
 
         # update：改名 / 换模型 / 换 profile / 改能力；不带 --api-key 时原密钥保留
         out = self.ok(
@@ -430,7 +430,7 @@ class AgentsCliTest(unittest.TestCase):
              "env:"),
             (["add", "cli_bot", "--name", "重复", "--type", "otel"], "已存在"),
             # 回退态下内置对象已存在：不能借 add 覆盖受保护对象
-            (["add", "campus_copilot", "--name", "冒名顶替", "--type", "builtin"], "已存在"),
+            (["add", "onegzus", "--name", "冒名顶替", "--type", "builtin"], "已存在"),
             (["add", "escape_bot", "--name", "x", "--type", "otel", "--cases", "../outside"],
              "越出仓库目录"),
             (["add", "bad_cap", "--name", "x", "--type", "otel", "--capabilities", "generate,nope"],
@@ -463,7 +463,7 @@ class AgentsCliTest(unittest.TestCase):
         # 密钥从未落盘
         self.assertEqual(
             sorted(p.name for p in (self.root / "agents").iterdir()),
-            ["campus_copilot.yaml", "cli_bot.yaml", "dsh.yaml", "library.yaml", "onegzus.yaml"],
+            ["cli_bot.yaml", "onegzus.yaml"],
         )
         self.assertFalse(self.secrets_file.exists())
 
@@ -677,7 +677,7 @@ class AgentsCliTest(unittest.TestCase):
 
     def test_remove_default_protected_and_confirmed_cleanup(self) -> None:
         # 回退态：受保护对象不可删；被拒绝的删除不在磁盘上创建 agents/
-        self.rejected(self.agents("remove", "campus_copilot", "--yes"), "受保护")
+        self.rejected(self.agents("remove", "onegzus", "--yes"), "受保护")
         self.assertFalse((self.root / "agents").exists())
 
         # 默认删除：只删注册配置，磁盘上的用例 / 录制保留
@@ -725,7 +725,7 @@ class AgentsCliTest(unittest.TestCase):
 
         # 删完之后内置对象仍在，受保护对象依然不可删
         self.assertEqual(self.list_ids("--all"), BUILTIN_AGENT_IDS)
-        self.rejected(self.agents("remove", "campus_copilot", "--yes", "--delete-cases"), "受保护")
+        self.rejected(self.agents("remove", "onegzus", "--yes", "--delete-cases"), "受保护")
 
 
 if __name__ == "__main__":

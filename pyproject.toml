@@ -17,9 +17,11 @@ dependencies = [
 [project.scripts]
 agentlens = "agentlens.cli:main"
 agentlens-mcp = "agentlens.mcp_server:main"
+agentlens-probe = "agentlens.probe.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agentlens*"]
 
 [tool.setuptools.package-data]
 "agentlens.judge" = ["profiles/*.yaml"]
+"agentlens.policy" = ["presets/*.yaml"]

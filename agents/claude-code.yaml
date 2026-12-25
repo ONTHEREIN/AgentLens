@@ -1,0 +1,32 @@
+version: '1'
+id: claude-code
+name: Claude Code
+short: Claude Code
+description: 扫描 ~/.claude/projects/*/*.jsonl（含思考、工具调用与返回）
+enabled: true
+protected: false
+injected: false
+adapter_type: otel
+builtin_adapter: null
+cases_dir: cases/claude-code
+recordings_dir: recordings/live_chats
+tools_yaml: null
+capabilities:
+- plan
+- tool_call
+- observation
+- generate
+- guardrail
+judge_profile: general
+http: null
+otel:
+  suite: claude-code
+  plan_tool: null
+cli:
+  driver: claude-code
+  binary: claude
+  model: null
+  permission_mode: default
+  timeout_s: 120
+  max_turns: 4
+  extra_args: []

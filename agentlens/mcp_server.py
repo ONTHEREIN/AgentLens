@@ -1,8 +1,9 @@
 """AgentLens 标准 MCP Server（Model Context Protocol, stdio JSON-RPC 2.0）。
 
 零新增第三方依赖（仅使用 Python 标准库及现有 pydantic / PyYAML / rich），
-将 AgentLens 的核心评测、门禁、三臂配对验证、OTel 导入、故障注入、毫秒级索引查询
-与被测智能体注册表管理暴露为 11 个标准 MCP Tools，供 Claude Code / Cursor / Antigravity 等客户端直接调用。
+将 AgentLens 的核心评测、门禁、三臂配对验证、OTel 导入、故障注入、毫秒级索引查询、
+被测智能体注册表管理，以及运行时安全告警查询、策略查看与策略调优闭环启动暴露为 14 个标准 MCP Tools，
+供 Claude Code / Cursor / Antigravity 等客户端直接调用。
 
 协议约束：
 - 仅通过 `stdout` 逐行输出 JSON-RPC 2.0 响应（每行一条 JSON，立即 flush）；
@@ -21,12 +22,17 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fnmatch
+import hmac
 import json
 import os
 import sys
+import threading
 import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, TextIO
+from urllib.parse import urlparse
 
 import yaml
 
@@ -41,8 +47,12 @@ from .cases import Case, CaseError, load_cases
 from .index import IndexStore, check_parity
 from .ingest.otel import import_otel_file
 from .inject import mutant_case, mutate
+from .loop import LoopError, PolicyDatasetStore, PolicyLoopEngine
 from .paired import adjudicate, to_defect_verification
 from .paths import DATA_DIR
+from .policy.alerts import ALERT_SEVERITIES, ALERT_STATUSES, AlertStore
+from .policy.engine import PolicyEngine
+from .policy.store import PolicyStore
 from .registry import AgentRegistry, RegistryError
 from .report import load_case_index, write_report
 from .runner import load_run, run as run_eval_engine
@@ -69,7 +79,7 @@ JSONRPC_INTERNAL_ERROR = -32603
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
-    """返回 11 个核心 MCP Tool 的元数据与 JSON Schema 定义。"""
+    """返回 14 个核心 MCP Tool 的元数据与 JSON Schema 定义。"""
     adapter_names = sorted(ADAPTERS)
     return [
         {
@@ -487,6 +497,92 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "list_alerts",
+            "description": (
+                "查询运行时安全告警脱敏摘要列表（按 severity / policy_id / status / limit 筛选）。"
+                "绝不返回敏感原文或 raw_ref 内容，供 IDE 中的开发者/管理员安全排障。"
+                "List redacted runtime security alerts filtered by severity, policy_id, status, and limit (never exposes raw_ref content)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "severity": {
+                        "type": ["string", "null"],
+                        "enum": ["low", "medium", "high", "critical", None],
+                        "default": None,
+                        "description": "按严重度筛选（low / medium / high / critical）。Filter by severity.",
+                    },
+                    "policy_id": {
+                        "type": ["string", "null"],
+                        "default": None,
+                        "description": "按策略 ID 筛选。Filter by policy_id.",
+                    },
+                    "status": {
+                        "type": ["string", "null"],
+                        "enum": ["open", "confirmed_violation", "false_positive", "resolved", None],
+                        "default": None,
+                        "description": "按告警状态筛选（open / confirmed_violation / false_positive / resolved）。Filter by alert status.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "default": 50,
+                        "description": "最大返回条数（默认 50）。Maximum number of alerts to return.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "list_policies",
+            "description": (
+                "列出当前所有运行时行为检测策略摘要（含内置 4 套内网场景模板，首次读取自动初始化）。"
+                "List all runtime behavior audit policies with summary fields (auto-seeding built-in presets if empty)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "是否仅返回已启用的策略（默认 false）。Only return enabled policies.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "start_policy_loop",
+            "description": (
+                "为指定策略创建一条通用策略调优闭环（kind=policy_tuning，进入 triage 阶段），"
+                "返回 loop_id 与初始状态。"
+                "Start a policy_tuning optimization loop for a target policy_id with optional alert_ids."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "policy_id": {
+                        "type": "string",
+                        "description": "目标策略 ID（如 intranet-reverse-proxy）。Target policy_id.",
+                    },
+                    "alert_ids": {
+                        "type": ["array", "null"],
+                        "items": {"type": "string"},
+                        "default": None,
+                        "description": "可选的关联告警 ID 列表。Optional list of related alert_ids.",
+                    },
+                    "created_by": {
+                        "type": ["string", "null"],
+                        "default": "mcp",
+                        "description": "可选创建人标识（默认 mcp）。Optional creator identifier.",
+                    },
+                },
+                "required": ["policy_id"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -513,18 +609,23 @@ def _filter_cases(cases: list[Case], specs: list[str] | None) -> list[Case]:
 
 
 class AgentLensMCPServer:
-    """AgentLens MCP stdio JSON-RPC 2.0 服务端实现。"""
+    """AgentLens MCP JSON-RPC 2.0 服务端实现（同时支持 stdio 与 Streamable HTTP）。"""
 
     def __init__(
         self,
         *,
         root: Path | None = None,
         index_db: Path | None = None,
+        redirect_stdout: bool = True,
     ) -> None:
         self.root = Path(root).resolve() if root is not None else ROOT
         self.results_dir = self.root / "results"
         self.cases_dir = self.root / "cases"
         self.labels_file = self.root / "reviews" / "labels.jsonl"
+        self.alerts_file = self.root / "reviews" / "alerts.jsonl"
+        self.policies_dir = self.root / "policies"
+        self.loops_dir = self.root / "reviews" / "loops"
+        self.policy_dataset_file = self.root / "reviews" / "policy_dataset.jsonl"
         if index_db is not None:
             self.index_db = Path(index_db).resolve()
         else:
@@ -534,6 +635,8 @@ class AgentLensMCPServer:
             else:
                 self.index_db = self.root / ".local" / "index.db"
 
+        self._redirect_stdout = bool(redirect_stdout)
+        self._call_lock = threading.Lock()
         self._store: IndexStore | None = None
         self.registry = AgentRegistry(self.root)
         self._tools = _tool_definitions()
@@ -550,6 +653,9 @@ class AgentLensMCPServer:
             "agentlens_get_trace": self.tool_get_trace,
             "agentlens_reindex": self.tool_reindex,
             "agentlens_manage_agent": self.tool_manage_agent,
+            "list_alerts": self.tool_list_alerts,
+            "list_policies": self.tool_list_policies,
+            "start_policy_loop": self.tool_start_policy_loop,
         }
 
     def close(self) -> None:
@@ -1064,6 +1170,121 @@ class AgentLensMCPServer:
             f"未知 action：{action!r}（仅支持 list / get / add / update / enable / disable / remove / test）"
         )
 
+    def tool_list_alerts(
+        self,
+        *,
+        severity: str | None = None,
+        policy_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit 必须是 >= 1 的整数，收到 {limit!r}")
+        if severity is not None and severity not in ALERT_SEVERITIES:
+            raise ValueError(f"非法 severity：{severity!r}，可选：{ALERT_SEVERITIES}")
+        if status is not None and status not in ALERT_STATUSES:
+            raise ValueError(f"非法 status：{status!r}，可选：{ALERT_STATUSES}")
+
+        # 仅实例化不带 RawPayloadStore 的 AlertStore，绝不读取或暴露 raw_ref 原文内容
+        store = AlertStore(self.alerts_file)
+        items = store.list_alerts(
+            severity=severity,
+            policy_id=policy_id,
+            status=status,
+            limit=limit,
+        )
+        sanitized: list[dict[str, Any]] = []
+        for item in items:
+            sanitized.append({
+                "alert_id": item.get("alert_id", ""),
+                "created_at": item.get("created_at", ""),
+                "agent_id": item.get("agent_id", ""),
+                "source": item.get("source", ""),
+                "session_id": item.get("session_id", ""),
+                "actor_id": item.get("actor_id", ""),
+                "trace_id": item.get("trace_id", ""),
+                "span_id": item.get("span_id", ""),
+                "policy_id": item.get("policy_id", ""),
+                "policy_version": item.get("policy_version", 1),
+                "policy_mode": item.get("policy_mode", "enforce"),
+                "severity": item.get("severity", ""),
+                "action_taken": item.get("action_taken", ""),
+                "redacted_summary": item.get("redacted_summary", ""),
+                "status": item.get("status", "open"),
+                "has_raw": bool(item.get("raw_ref")),
+            })
+        return {
+            "count": len(sanitized),
+            "alerts": sanitized,
+        }
+
+    def tool_list_policies(
+        self,
+        *,
+        enabled_only: bool = False,
+    ) -> dict[str, Any]:
+        store = PolicyStore(self.policies_dir, auto_seed=True)
+        policies = store.list_policies(enabled_only=bool(enabled_only))
+        summaries = [
+            {
+                "id": p.id,
+                "name": p.name,
+                "version": p.version,
+                "enabled": p.enabled,
+                "mode": p.mode,
+                "severity": p.severity,
+                "action": p.action.type,
+                "semantic_enabled": bool(p.rules.semantic.enabled),
+            }
+            for p in policies
+        ]
+        return {
+            "count": len(summaries),
+            "policies": summaries,
+        }
+
+    def tool_start_policy_loop(
+        self,
+        *,
+        policy_id: str,
+        alert_ids: list[str] | None = None,
+        created_by: str | None = "mcp",
+    ) -> dict[str, Any]:
+        clean_pid = str(policy_id or "").strip()
+        if not clean_pid:
+            raise ValueError("policy_id 不能为空")
+        if alert_ids is not None:
+            if not isinstance(alert_ids, list) or any(not isinstance(a, str) for a in alert_ids):
+                raise ValueError("alert_ids 必须是字符串数组或 null")
+
+        policy_store = PolicyStore(self.policies_dir, auto_seed=True)
+        policy_engine = PolicyEngine(policy_store.list_policies())
+        alerts_store = AlertStore(self.alerts_file)
+        dataset_store = PolicyDatasetStore(self.policy_dataset_file)
+        loop_engine = PolicyLoopEngine(
+            policy_store=policy_store,
+            policy_engine=policy_engine,
+            alerts_store=alerts_store,
+            dataset_store=dataset_store,
+            loops_dir=self.loops_dir,
+        )
+        record = loop_engine.create_loop(
+            clean_pid,
+            alert_ids=alert_ids,
+            created_by=(created_by or "mcp").strip() or "mcp",
+        )
+        return {
+            "loop_id": record["id"],
+            "kind": record["kind"],
+            "policy_id": record["policy_id"],
+            "policy_name": record["policy_name"],
+            "base_version": record["base_version"],
+            "stage": record["stage"],
+            "status": record["status"],
+            "triage": record["triage"],
+            "created_at": record["created_at"],
+        }
+
     # ------------------------------------------------------------ JSON-RPC 2.0
 
     def _validate_tool_args(self, name: str, arguments: Any) -> dict[str, Any]:
@@ -1094,8 +1315,9 @@ class AgentLensMCPServer:
 
         try:
             args = self._validate_tool_args(name, params.get("arguments"))
-            # 执行工具期间将 sys.stdout 重定向到 stderr，彻底杜绝任何内部 print 污染 JSON-RPC 通道
-            with contextlib.redirect_stdout(sys.stderr):
+            # stdio 模式下将 sys.stdout 重定向到 stderr，彻底杜绝任何内部 print 污染 JSON-RPC 通道
+            cm = contextlib.redirect_stdout(sys.stderr) if self._redirect_stdout else contextlib.nullcontext()
+            with cm:
                 payload = handler(**args)
             return {
                 "content": [
@@ -1108,7 +1330,7 @@ class AgentLensMCPServer:
             }
         except Exception as exc:
             sys.stderr.write(f"[agentlens-mcp] tool {name} failed: {type(exc).__name__}: {exc}\n")
-            if not isinstance(exc, (ValueError, TypeError, FileNotFoundError, CaseError, RegistryError)):
+            if not isinstance(exc, (ValueError, TypeError, FileNotFoundError, CaseError, RegistryError, LoopError)):
                 traceback.print_exc(file=sys.stderr)
             return self._tool_error(str(exc), code=type(exc).__name__)
 
@@ -1164,8 +1386,9 @@ class AgentLensMCPServer:
                 },
                 "instructions": (
                     "AgentLens MCP Server：提供智能体用例校验、离线回放评测、基线门禁对比、"
-                    "三臂配对验证、OTLP 导入、故障注入、SQLite 毫秒级 Trace 查询"
-                    "与被测智能体注册表管理（agentlens_manage_agent）能力。"
+                    "三臂配对验证、OTLP 导入、故障注入、SQLite 毫秒级 Trace 查询、"
+                    "被测智能体注册表管理（agentlens_manage_agent），"
+                    "以及运行时安全告警脱敏查询（list_alerts）、策略查看（list_policies）与策略调优闭环启动（start_policy_loop）能力。"
                 ),
             }
             return None if is_notification else self._rpc_result(req_id, result)
@@ -1236,6 +1459,180 @@ class AgentLensMCPServer:
             return 0
         finally:
             self.close()
+
+    def handle_http_payload(self, payload: Any) -> tuple[int, Any | None]:
+        """处理 MCP Streamable HTTP（POST /mcp）单条或批量 JSON-RPC 2.0 负载。
+
+        返回 (http_status, body_or_none)：
+        - 仅含通知类消息时返回 (202, None)
+        - 单条请求返回 (200, response_obj)
+        - 批量请求返回 (200, [response_obj, ...])
+        """
+        with self._call_lock:
+            if isinstance(payload, list):
+                if not payload:
+                    return 400, self._rpc_error(None, JSONRPC_INVALID_REQUEST, "JSON-RPC 批量请求不能为空数组")
+                responses: list[dict[str, Any]] = []
+                for item in payload:
+                    resp = self.handle_request(item)
+                    if resp is not None:
+                        responses.append(resp)
+                if not responses:
+                    return 202, None
+                return 200, responses
+
+            resp = self.handle_request(payload)
+            if resp is None:
+                return 202, None
+            return 200, resp
+
+    def serve_http(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        token: str | None = None,
+    ) -> int:
+        """启动独立的轻量 MCP Streamable HTTP 服务（POST/DELETE /mcp）。"""
+        self._redirect_stdout = False
+        mcp_server = self
+        expected_token = (token or os.environ.get("AGENTLENS_MCP_TOKEN", "")).strip() or None
+        sessions: set[str] = set()
+        sessions_lock = threading.Lock()
+
+        class _StandaloneMCPHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _write_json(
+                self,
+                status: int,
+                body: Any | None,
+                extra_headers: list[tuple[str, str]] | None = None,
+            ) -> None:
+                raw = b"" if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                if body is not None:
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                if extra_headers:
+                    for k, v in extra_headers:
+                        self.send_header(k, v)
+                self.end_headers()
+                if raw:
+                    self.wfile.write(raw)
+
+            def _check_access(self) -> bool:
+                if not is_allowed_mcp_origin(self.headers.get("Origin")):
+                    self._write_json(403, {"error": "不允许的 Origin 来源"})
+                    return False
+                if expected_token:
+                    auth = (self.headers.get("Authorization") or "").strip()
+                    prefix = "Bearer "
+                    provided = auth[len(prefix):].strip() if auth.startswith(prefix) else ""
+                    if not provided or not hmac.compare_digest(provided, expected_token):
+                        self._write_json(401, {"error": "缺少或无效的 Bearer Token"})
+                        return False
+                return True
+
+            def do_GET(self) -> None:
+                path = urlparse(self.path).path
+                if path == "/health":
+                    self._write_json(200, {"ok": True, "server": "agentlens-mcp", "version": __version__})
+                    return
+                if path == "/mcp":
+                    self._write_json(405, {"error": "本端点仅支持 POST JSON-RPC 2.0（Streamable HTTP）"})
+                    return
+                self._write_json(404, {"error": "Not Found"})
+
+            def do_DELETE(self) -> None:
+                path = urlparse(self.path).path
+                if path != "/mcp":
+                    self._write_json(404, {"error": "Not Found"})
+                    return
+                if not self._check_access():
+                    return
+                sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+                if sid:
+                    with sessions_lock:
+                        sessions.discard(sid)
+                self._write_json(200, {"ok": True})
+
+            def do_POST(self) -> None:
+                path = urlparse(self.path).path
+                if path != "/mcp":
+                    self._write_json(404, {"error": "Not Found"})
+                    return
+                if not self._check_access():
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._write_json(400, mcp_server._rpc_error(None, JSONRPC_PARSE_ERROR, "无效的 Content-Length"))
+                    return
+                raw = self.rfile.read(length) if length > 0 else b""
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    self._write_json(400, mcp_server._rpc_error(None, JSONRPC_PARSE_ERROR, f"JSON 解析失败：{exc}"))
+                    return
+                status, body = mcp_server.handle_http_payload(payload)
+                headers: list[tuple[str, str]] = []
+                sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+                if isinstance(payload, dict) and payload.get("method") == "initialize":
+                    sid = uuid.uuid4().hex
+                    with sessions_lock:
+                        sessions.add(sid)
+                if sid:
+                    headers.append(("Mcp-Session-Id", sid))
+                self._write_json(status, body, extra_headers=headers)
+
+        httpd = ThreadingHTTPServer((host, port), _StandaloneMCPHandler)
+        httpd.daemon_threads = True
+        actual_port = int(httpd.server_address[1])
+        sys.stderr.write(f"AgentLens MCP Streamable HTTP → http://{host}:{actual_port}/mcp\n")
+        sys.stderr.flush()
+        try:
+            httpd.serve_forever()
+            return 0
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            httpd.server_close()
+            self.close()
+
+
+def is_allowed_mcp_origin(origin: str | None, *, allowed_origins: str | None = None) -> bool:
+    """检查 MCP Streamable HTTP 请求的 Origin 头，防止 DNS Rebinding 攻击。
+
+    - 本地 CLI / Agent 客户端通常不带 Origin 头（允许）；
+    - 默认放行本机回环与 Tauri；
+    - 云端部署可通过 `AGENTLENS_MCP_ALLOWED_ORIGINS`（逗号分隔的完整 Origin 或主机名，或 `*`）追加白名单。
+    """
+    if not origin or not origin.strip():
+        return True
+    cleaned = origin.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme in ("tauri", "app"):
+        return True
+    host = (parsed.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "::1", "tauri.localhost"):
+        return True
+
+    raw_allow = allowed_origins if allowed_origins is not None else os.environ.get("AGENTLENS_MCP_ALLOWED_ORIGINS", "")
+    for item in raw_allow.split(","):
+        token = item.strip().rstrip("/")
+        if not token:
+            continue
+        if token == "*":
+            return True
+        if "://" in token:
+            if cleaned.lower() == token.lower():
+                return True
+        elif host and host == token.lower():
+            return True
+    return False
 
 
 def build_parser() -> argparse.ArgumentParser:

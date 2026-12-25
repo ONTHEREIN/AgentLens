@@ -22,9 +22,7 @@ ENV_KEYS = (
     "AGENTLENS_JUDGE_API_KEY",
     "AGENTLENS_JUDGE_MODEL",
     "AGENTLENS_JUDGE_BASE_URL",
-    "AGENT_LLM_API_KEY",
-    "AGENT_LLM_MODEL",
-    "AGENT_LLM_BASE_URL",
+    "AGENTLENS_JUDGE_PROTOCOL",
 )
 
 
@@ -35,13 +33,11 @@ class SettingsApiTest(unittest.TestCase):
             os.environ.pop(k, None)
         self._tmp = tempfile.TemporaryDirectory()
         self.judge_env = Path(self._tmp.name) / ".env.judge"
-        self.agent_env = Path(self._tmp.name) / ".env.agent"
         self.auth_db = Path(self._tmp.name) / "auth.db"
         self.httpd = web_server.AgentLensHTTPServer(
             ("127.0.0.1", 0),
             {},
             judge_env=self.judge_env,
-            agent_env=self.agent_env,
             auth_db=self.auth_db,
         )
         self.port = self.httpd.server_address[1]
@@ -112,7 +108,7 @@ class SettingsApiTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["mode"], "offline")
         self.assertFalse(data["judge"]["configured"])
-        self.assertFalse(data["agent"]["configured"])
+        self.assertNotIn("agent", data)
         cat_status, cat = self._request("GET", "/api/catalog")
         self.assertEqual(cat_status, 200)
         self.assertEqual(cat["mode"], "offline")
@@ -151,9 +147,11 @@ class SettingsApiTest(unittest.TestCase):
         status, _ = self._request("POST", "/api/settings", {"mode": "invalid"})
         self.assertEqual(status, 400)
         status2, _ = self._request("POST", "/api/settings", {
-            "agent": {"base_url": "ftp://bad.example.com", "model": "x"},
+            "judge": {"base_url": "ftp://bad.example.com", "model": "x"},
         })
         self.assertEqual(status2, 400)
+        status3, _ = self._request("POST", "/api/settings/test", {"target": "agent"})
+        self.assertEqual(status3, 400)
 
     def test_non_admin_gets_403_on_settings(self) -> None:
         # Unauthenticated gets 401
@@ -188,6 +186,81 @@ class SettingsApiTest(unittest.TestCase):
         self.assertEqual(st_post, 403)
         st_test, _ = self._request("POST", "/api/settings/test", {"target": "judge"}, cookie=rev_cookie)
         self.assertEqual(st_test, 403)
+        st_models, _ = self._request("POST", "/api/settings/models", {"target": "judge"}, cookie=rev_cookie)
+        self.assertEqual(st_models, 403)
+
+    def test_protocol_persistence_and_fetch_models(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        received_headers: list[dict[str, str]] = []
+
+        class _MockProvider(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                received_headers.append({k.lower(): v for k, v in self.headers.items()})
+                if self.path.endswith("/models"):
+                    body = json.dumps({
+                        "data": [{"id": "claude-sonnet-4"}, {"id": "gpt-4.1-mini"}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        mock_srv = HTTPServer(("127.0.0.1", 0), _MockProvider)
+        mock_port = mock_srv.server_address[1]
+        t = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. 保存 anthropic 协议并校验持久化
+            st, data = self._request("POST", "/api/settings", {
+                "judge": {
+                    "base_url": f"http://127.0.0.1:{mock_port}/v1",
+                    "model": "claude-sonnet-4",
+                    "protocol": "anthropic",
+                    "api_key": "sk-ant-test-key",
+                },
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(data["judge"]["protocol"], "anthropic")
+
+            # 2. 非法协议返回 400
+            st_bad, _ = self._request("POST", "/api/settings", {
+                "judge": {"protocol": "invalid-proto"},
+            })
+            self.assertEqual(st_bad, 400)
+
+            # 3. 拉取模型（复用已保存的 key，且按 anthropic 协议发送 x-api-key + anthropic-version）
+            st_m, res_m = self._request("POST", "/api/settings/models", {
+                "target": "judge",
+                "base_url": f"http://127.0.0.1:{mock_port}/v1",
+                "protocol": "anthropic",
+            })
+            self.assertEqual(st_m, 200)
+            self.assertTrue(res_m["ok"])
+            self.assertEqual(res_m["models"], ["claude-sonnet-4", "gpt-4.1-mini"])
+            self.assertEqual(received_headers[-1].get("x-api-key"), "sk-ant-test-key")
+            self.assertEqual(received_headers[-1].get("anthropic-version"), "2023-06-01")
+
+            # 4. 切换 response 协议测试连接（使用 Authorization: Bearer）
+            st_t, res_t = self._request("POST", "/api/settings/test", {
+                "target": "judge",
+                "base_url": f"http://127.0.0.1:{mock_port}/v1",
+                "protocol": "response",
+            })
+            self.assertEqual(st_t, 200)
+            self.assertTrue(res_t["ok"])
+            self.assertEqual(received_headers[-1].get("authorization"), "Bearer sk-ant-test-key")
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":

@@ -131,7 +131,6 @@ class AgentsApiTest(unittest.TestCase):
             None,
             loops_dir=self.tmp_root / "reviews" / "loops",
             judge_env=self.tmp_root / ".env.judge",
-            agent_env=self.tmp_root / ".env.agent",
             auth_db=self.tmp_root / "auth.db",
             index_db=self.tmp_root / "index.db",
             registry=self.registry,
@@ -656,7 +655,7 @@ class AgentsApiTest(unittest.TestCase):
         second = web_server.AgentLensHTTPServer(
             ("127.0.0.1", 0), None,
             loops_dir=self.tmp_root / "reviews" / "loops-startup",
-            judge_env=self.tmp_root / ".env.judge", agent_env=self.tmp_root / ".env.agent",
+            judge_env=self.tmp_root / ".env.judge",
             auth_db=self.tmp_root / "auth-startup.db", index_db=self.tmp_root / "index-startup.db",
             registry=self.registry,
         )

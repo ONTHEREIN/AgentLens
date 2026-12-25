@@ -1,0 +1,326 @@
+"""终端 Agent 实时 Hook 安装器与执行器（Claude Code PreToolUse / PostToolUse）。
+
+严禁导入 `web_demo` 或 `rich`。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, TextIO
+
+from agentlens.probe.client import ProbeClient
+from agentlens.probe.config import ENV_PROBE_HOME, ProbeConfig
+
+PROBE_HOOK_MARKER = "agentlens-probe-hook"
+HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
+BLOCKING_DECISIONS = frozenset({"refuse", "block_session", "quarantine"})
+BLOCK_EXIT_CODE = 2
+
+
+def default_claude_settings_path(home: Path | str | None = None) -> Path:
+    base = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    return base / ".claude" / "settings.json"
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _has_marker(item: Any) -> bool:
+    return PROBE_HOOK_MARKER in json.dumps(item, ensure_ascii=False)
+
+
+def _build_hook_command(
+    stage: str,
+    *,
+    probe_command: str | None = None,
+    probe_home: Path | str | None = None,
+) -> str:
+    if probe_command and probe_command.strip():
+        cmd_prefix = probe_command.strip()
+    else:
+        found = shutil.which("agentlens-probe")
+        if found:
+            cmd_prefix = shlex.quote(found)
+        else:
+            cmd_prefix = f"{shlex.quote(sys.executable)} -m agentlens.probe"
+    env_parts = [f"AGENTLENS_PROBE_HOOK={PROBE_HOOK_MARKER}"]
+    if probe_home is not None:
+        env_parts.append(f"{ENV_PROBE_HOME}={shlex.quote(str(Path(probe_home).expanduser().resolve()))}")
+    return f"{' '.join(env_parts)} {cmd_prefix} hook-run --stage {stage}"
+
+
+def install_claude_code_hook(
+    *,
+    settings_path: Path | str | None = None,
+    home: Path | str | None = None,
+    probe_command: str | None = None,
+    probe_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """在 Claude Code settings.json 中幂等安装 UserPromptSubmit / PreToolUse / PostToolUse 钩子，保留既有配置。"""
+    target = (
+        Path(settings_path).expanduser().resolve()
+        if settings_path is not None
+        else default_claude_settings_path(home)
+    )
+    data: dict[str, Any] = {}
+    if target.is_file():
+        raw = target.read_text(encoding="utf-8")
+        if raw.strip():
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{target} is not a JSON object")
+            data = parsed
+
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError(f"{target} hooks field is not a JSON object")
+
+    stage_by_event = {
+        "UserPromptSubmit": "pre_input",
+        "PreToolUse": "pre_tool",
+        "PostToolUse": "post_output",
+    }
+
+    for event_name, stage in stage_by_event.items():
+        entries = hooks.setdefault(event_name, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{target} hooks.{event_name} field is not a list")
+        # 幂等去重：先移除旧的 probe hook，保留用户自定义 hook
+        entries[:] = [item for item in entries if not _has_marker(item)]
+        entries.append(
+            {
+                "matcher": "",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": _build_hook_command(
+                            stage,
+                            probe_command=probe_command,
+                            probe_home=probe_home,
+                        ),
+                    }
+                ],
+            }
+        )
+
+    _atomic_write_json(target, data)
+    return {
+        "ok": True,
+        "installed": True,
+        "settings_path": str(target),
+        "events": list(HOOK_EVENTS),
+        "marker": PROBE_HOOK_MARKER,
+    }
+
+
+def uninstall_claude_code_hook(
+    *,
+    settings_path: Path | str | None = None,
+    home: Path | str | None = None,
+) -> dict[str, Any]:
+    """从 Claude Code settings.json 中卸载 agentlens-probe 钩子，保留用户既有配置。"""
+    target = (
+        Path(settings_path).expanduser().resolve()
+        if settings_path is not None
+        else default_claude_settings_path(home)
+    )
+    if not target.is_file():
+        return {
+            "ok": True,
+            "installed": False,
+            "removed": 0,
+            "settings_path": str(target),
+        }
+    raw = target.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {
+            "ok": True,
+            "installed": False,
+            "removed": 0,
+            "settings_path": str(target),
+        }
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{target} is not a JSON object")
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return {
+            "ok": True,
+            "installed": False,
+            "removed": 0,
+            "settings_path": str(target),
+        }
+
+    removed = 0
+    for event_name in HOOK_EVENTS:
+        entries = hooks.get(event_name)
+        if not isinstance(entries, list):
+            continue
+        before = len(entries)
+        entries[:] = [item for item in entries if not _has_marker(item)]
+        removed += before - len(entries)
+
+    if removed > 0:
+        _atomic_write_json(target, data)
+
+    return {
+        "ok": True,
+        "installed": False,
+        "removed": removed,
+        "settings_path": str(target),
+    }
+
+
+def is_claude_code_hook_installed(
+    *,
+    settings_path: Path | str | None = None,
+    home: Path | str | None = None,
+) -> bool:
+    target = (
+        Path(settings_path).expanduser().resolve()
+        if settings_path is not None
+        else default_claude_settings_path(home)
+    )
+    if not target.is_file():
+        return False
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    for event_name in HOOK_EVENTS:
+        entries = hooks.get(event_name)
+        if isinstance(entries, list) and any(_has_marker(item) for item in entries):
+            return True
+    return False
+
+
+def _serialize_output(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def parse_claude_hook_stdin(stage: str, stdin_text: str) -> dict[str, Any]:
+    """解析 Claude Code Hook 标准输入 JSON 为 GuardCheckRequest 负载。"""
+    if stage not in ("pre_input", "pre_tool", "post_output"):
+        raise ValueError(
+            f"Unsupported hook stage {stage!r}: expected 'pre_input', 'pre_tool', or 'post_output'"
+        )
+    raw = json.loads(stdin_text)
+    if not isinstance(raw, dict):
+        raise ValueError("Hook stdin payload must be a JSON object")
+
+    session_id = str(raw.get("session_id") or raw.get("sessionId") or "")
+    agent_id = str(raw.get("agent_id") or "claude-code")
+
+    meta: dict[str, Any] = {
+        "hook_event": str(raw.get("hook_event_name") or stage),
+    }
+    if raw.get("cwd"):
+        meta["cwd"] = str(raw["cwd"])
+
+    if stage == "pre_input":
+        prompt_val: Any = None
+        for key in ("prompt", "user_prompt", "input", "message"):
+            if key in raw and raw[key] is not None:
+                prompt_val = raw[key]
+                break
+        return {
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "source": "hook",
+            "stage": "pre_input",
+            "input_text": _serialize_output(prompt_val),
+            "meta": meta,
+        }
+
+    tool_name = str(raw.get("tool_name") or raw.get("toolName") or "")
+    tool_input = raw.get("tool_input") if "tool_input" in raw else raw.get("toolInput")
+    tool_response = (
+        raw.get("tool_response") if "tool_response" in raw else raw.get("toolResponse")
+    )
+
+    payload: dict[str, Any] = {
+        "agent_id": agent_id,
+        "session_id": session_id,
+        "source": "hook",
+        "stage": stage,
+        "tool_name": tool_name or None,
+        "tool_args": tool_input,
+        "meta": meta,
+    }
+    if stage == "post_output":
+        payload["output_text"] = _serialize_output(tool_response)
+    return payload
+
+
+def run_hook_from_stdin(
+    stage: str,
+    config: ProbeConfig,
+    stdin_text: str,
+    *,
+    home: Path | str | None = None,
+    client: ProbeClient | None = None,
+    stderr: TextIO | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """执行一次 Hook 检测：拦截决策返回退出码 2 并将拒答理由写入 stderr，否则返回 0。"""
+    err_stream = stderr if stderr is not None else sys.stderr
+    if not stdin_text or not stdin_text.strip():
+        return 0, {"decision": "allow", "skipped": True, "reason": "empty_stdin"}
+
+    try:
+        payload = parse_claude_hook_stdin(stage, stdin_text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        if config.fail_mode == "fail-closed":
+            msg = f"[agentlens-probe] 无法解析 Hook 输入，按 fail-closed 阻断：{exc}"
+            err_stream.write(msg + "\n")
+            return BLOCK_EXIT_CODE, {"decision": "refuse", "refusal_message": msg}
+        return 0, {"decision": "allow", "skipped": True, "reason": f"invalid_stdin: {exc}"}
+
+    probe_client = client if client is not None else ProbeClient(config, home=home)
+    result = probe_client.check_guard(payload)
+    decision = str(result.get("decision") or "allow")
+
+    if decision in BLOCKING_DECISIONS:
+        reason = (
+            result.get("refusal_message")
+            or result.get("blocked_reason")
+            or f"操作已被 AgentLens 安全策略拦截（decision={decision}）。"
+        )
+        err_stream.write(f"[agentlens-probe] {reason}\n")
+        return BLOCK_EXIT_CODE, result
+
+    return 0, result

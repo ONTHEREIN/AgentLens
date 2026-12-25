@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,9 @@ from .cases import CaseError, load_cases
 from .paths import safe_chmod
 
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+SUITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 RESERVED_AGENT_IDS: frozenset[str] = frozenset({"chat", "all", "default"})
+RESERVED_SUITE_IDS: frozenset[str] = frozenset({"chat", "all", "default", "new", "seed"})
 SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
     "authorization",
     "api-key",
@@ -131,6 +134,19 @@ class HttpAdapterConfig(BaseModel):
         return cleaned
 
 
+def prompt_bucket(prompt_mode: str | None, system_prompt: str | None) -> str:
+    """根据提示词注入模式与内容计算录制隔离桶名。
+
+    无自定义提示词时返回 `"default"`；否则返回 `"{mode}_{sha256_8}"`。
+    """
+    text = (system_prompt or "").strip()
+    if not text:
+        return "default"
+    mode = prompt_mode if prompt_mode in ("append", "replace") else "append"
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    return f"{mode}_{digest}"
+
+
 class OtelAdapterConfig(BaseModel):
     """OTel / OpenInference 离线回放适配器配置。"""
 
@@ -138,6 +154,59 @@ class OtelAdapterConfig(BaseModel):
 
     suite: str | None = None
     plan_tool: str | None = None
+
+
+class CliAdapterConfig(BaseModel):
+    """CLI 主动执行适配器配置（Claude Code / Codex）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    driver: Literal["claude-code", "codex"]
+    binary: str | None = None
+    model: str | None = None
+    permission_mode: str = "default"
+    timeout_s: int = Field(default=120, gt=0, le=600)
+    max_turns: int = Field(default=4, ge=1, le=20)
+    extra_args: list[str] = Field(default_factory=list)
+
+
+class SubSuiteSpec(BaseModel):
+    """同一被测智能体下的自定义子用例集（如冒烟集、专项回归集、拆分子集）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    cases_dir: str
+    description: str = ""
+    injected: bool = False
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if not SUITE_ID_RE.match(value):
+            raise ValueError(
+                f"非法子用例集 id {value!r}：需匹配 {SUITE_ID_RE.pattern}（2~48 位小写字母、数字、-、_）"
+            )
+        if value in RESERVED_SUITE_IDS:
+            raise ValueError(f"子用例集 id {value!r} 为保留名称，禁止使用")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("子用例集名称不能为空")
+        return text
+
+    @field_validator("cases_dir")
+    @classmethod
+    def _validate_cases_dir(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("子用例集目录 cases_dir 不能为空")
+        return text
 
 
 class AgentSpec(BaseModel):
@@ -153,15 +222,17 @@ class AgentSpec(BaseModel):
     enabled: bool = True
     protected: bool = False
     injected: bool = False
-    adapter_type: Literal["builtin", "otel", "http"]
+    adapter_type: Literal["builtin", "otel", "http", "cli"]
     builtin_adapter: str | None = None
     cases_dir: str
     recordings_dir: str | None = None
     tools_yaml: str | None = None
     capabilities: list[str] = Field(default_factory=lambda: list(ALL_CAPABILITIES))
     judge_profile: str = "general"
+    sub_suites: list[SubSuiteSpec] = Field(default_factory=list)
     http: HttpAdapterConfig | None = None
     otel: OtelAdapterConfig | None = None
+    cli: CliAdapterConfig | None = None
 
     @field_validator("id")
     @classmethod
@@ -217,34 +288,29 @@ class AgentSpec(BaseModel):
         elif self.adapter_type == "otel":
             if self.otel is None:
                 self.otel = OtelAdapterConfig(suite=self.id)
+        elif self.adapter_type == "cli":
+            if self.cli is None:
+                raise ValueError("adapter_type='cli' 时必须提供 cli 配置段")
         if not self.short:
             self.short = self.name
+        seen_sub: set[str] = set()
+        for sub in self.sub_suites:
+            if sub.id == self.id:
+                raise ValueError(f"子用例集 id {sub.id!r} 不能与所属智能体 id 相同")
+            if sub.id in seen_sub:
+                raise ValueError(f"子用例集 id 重复：{sub.id!r}")
+            seen_sub.add(sub.id)
         return self
 
 
 DEFAULT_BUILTIN_SPECS: tuple[AgentSpec, ...] = (
     AgentSpec(
-        id="campus_copilot",
-        name="CampusCopilot 桩对象",
-        short="CampusCopilot",
-        description="内置确定性自检桩对象（零网络依赖），用于验证管线与归因演示",
+        id="onegzus",
+        name="软帮手智能体（演示）",
+        short="软帮手（演示）",
+        description="软帮手（OneGZUS）校园助手内置演示对象（离线回放 / 录制）",
         enabled=True,
         protected=True,
-        adapter_type="builtin",
-        builtin_adapter="campus_copilot",
-        cases_dir="cases",
-        recordings_dir=None,
-        tools_yaml=None,
-        capabilities=list(ALL_CAPABILITIES),
-        judge_profile="campus",
-    ),
-    AgentSpec(
-        id="onegzus",
-        name="软帮手智能体",
-        short="软帮手",
-        description="软帮手（OneGZUS）校园助手主被测对象（离线回放 / 录制）",
-        enabled=True,
-        protected=False,
         adapter_type="builtin",
         builtin_adapter="onegzus",
         cases_dir="cases/onegzus",
@@ -252,36 +318,6 @@ DEFAULT_BUILTIN_SPECS: tuple[AgentSpec, ...] = (
         tools_yaml=None,
         capabilities=list(ALL_CAPABILITIES),
         judge_profile="campus",
-    ),
-    AgentSpec(
-        id="library",
-        name="馆藏助手",
-        short="馆藏助手",
-        description="馆藏助手接入示例（单轮 + 多轮记忆，离线回放 / 录制）",
-        enabled=True,
-        protected=False,
-        adapter_type="builtin",
-        builtin_adapter="library",
-        cases_dir="cases/library",
-        recordings_dir="recordings/library",
-        tools_yaml="cases/library/tools.yaml",
-        capabilities=list(ALL_CAPABILITIES),
-        judge_profile="general",
-    ),
-    AgentSpec(
-        id="dsh",
-        name="DeepSeek Harness",
-        short="DeepSeek Harness",
-        description="DeepSeek Harness 通用编程与办公智能体（会话日志离线回放）",
-        enabled=True,
-        protected=False,
-        adapter_type="builtin",
-        builtin_adapter="dsh",
-        cases_dir="cases/dsh",
-        recordings_dir="recordings/dsh",
-        tools_yaml=None,
-        capabilities=list(ALL_CAPABILITIES),
-        judge_profile="general",
     ),
 )
 
@@ -404,7 +440,7 @@ class AgentRegistry:
         """agents/ 不存在时读接口回退到内置默认定义；首次写入前先把默认定义落盘。
 
         否则第一次 add / update / disable 只写出单个文件，目录一旦存在回退就失效，其余内置
-        对象会凭空「消失」（受保护的 campus_copilot 也会变成未找到）。已存在的目录（包括空
+        对象会凭空「消失」（受保护的内置演示对象也会变成未找到）。已存在的目录（包括空
         目录）视为真相源，不补写。
         """
         if self.agents_dir.exists():
@@ -418,6 +454,8 @@ class AgentRegistry:
             _safe_subpath(self.root, spec.recordings_dir, for_delete=False)
         if spec.tools_yaml:
             _safe_subpath(self.root, spec.tools_yaml, for_delete=False)
+        for sub in spec.sub_suites:
+            _safe_subpath(self.root, sub.cases_dir, for_delete=False)
 
     def _read_secrets(self) -> dict[str, str]:
         if not self.secrets_path.is_file():
@@ -631,7 +669,7 @@ class AgentRegistry:
             for key, val in patch.items():
                 if key == "id":
                     continue
-                if key in ("http", "otel") and isinstance(val, dict) and isinstance(merged.get(key), dict):
+                if key in ("http", "otel", "cli") and isinstance(val, dict) and isinstance(merged.get(key), dict):
                     merged[key] = {**merged[key], **val}
                 else:
                     merged[key] = val
@@ -667,6 +705,126 @@ class AgentRegistry:
 
     def set_enabled(self, agent_id: str, enabled: bool) -> AgentSpec:
         return self.update_agent(agent_id, {"enabled": bool(enabled)})
+
+    def _all_suite_ids(self, extra_reserved: set[str] | None = None) -> set[str]:
+        used: set[str] = set(extra_reserved or ())
+        for ag in self.list_agents(include_disabled=True):
+            used.add(ag.id)
+            if ag.id == "campus_copilot" and ag.adapter_type == "builtin":
+                used.add("seed")
+            for sub in ag.sub_suites:
+                used.add(sub.id)
+        return used
+
+    def add_sub_suite(
+        self,
+        agent_id: str,
+        sub: SubSuiteSpec | dict[str, Any],
+        *,
+        forbidden_ids: set[str] | None = None,
+    ) -> tuple[AgentSpec, SubSuiteSpec]:
+        try:
+            validated = sub.model_copy(deep=True) if isinstance(sub, SubSuiteSpec) else SubSuiteSpec.model_validate(sub)
+        except ValidationError as exc:
+            raise RegistryError(_validation_message("子用例集配置校验失败", exc), status_code=400) from exc
+
+        target_dir = _safe_subpath(self.root, validated.cases_dir, for_delete=False)
+
+        with self._lock:
+            current = self.get_agent(agent_id)
+            if current is None:
+                raise RegistryError(f"未找到智能体：{agent_id}", status_code=404)
+            if validated.id in self._all_suite_ids(forbidden_ids):
+                raise RegistryError(f"用例集 id 已存在或已被占用：{validated.id}", status_code=409)
+
+            self._seed_builtin_defaults()
+            target_dir.mkdir(parents=True, exist_ok=True)
+            updated = current.model_copy(deep=True)
+            updated.sub_suites.append(validated)
+            self._write_spec(updated)
+            return updated, validated
+
+    def update_sub_suite(
+        self,
+        agent_id: str,
+        suite_id: str,
+        patch: dict[str, Any],
+    ) -> tuple[AgentSpec, SubSuiteSpec]:
+        if not isinstance(patch, dict):
+            raise RegistryError("patch 必须是字典对象", status_code=400)
+        if "id" in patch and patch["id"] != suite_id:
+            raise RegistryError("不允许修改子用例集 id", status_code=400)
+
+        with self._lock:
+            current = self.get_agent(agent_id)
+            if current is None:
+                raise RegistryError(f"未找到智能体：{agent_id}", status_code=404)
+            idx = next((i for i, s in enumerate(current.sub_suites) if s.id == suite_id), None)
+            if idx is None:
+                raise RegistryError(f"未找到子用例集：{suite_id}", status_code=404)
+
+            merged = current.sub_suites[idx].model_dump(mode="python")
+            for k in ("name", "cases_dir", "description", "injected"):
+                if k in patch:
+                    merged[k] = patch[k]
+            try:
+                updated_sub = SubSuiteSpec.model_validate(merged)
+            except ValidationError as exc:
+                raise RegistryError(_validation_message("子用例集配置校验失败", exc), status_code=400) from exc
+
+            target_dir = _safe_subpath(self.root, updated_sub.cases_dir, for_delete=False)
+            self._seed_builtin_defaults()
+            target_dir.mkdir(parents=True, exist_ok=True)
+            updated = current.model_copy(deep=True)
+            updated.sub_suites[idx] = updated_sub
+            self._write_spec(updated)
+            return updated, updated_sub
+
+    def delete_sub_suite(
+        self,
+        agent_id: str,
+        suite_id: str,
+        *,
+        delete_files: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            current = self.get_agent(agent_id)
+            if current is None:
+                raise RegistryError(f"未找到智能体：{agent_id}", status_code=404)
+            idx = next((i for i, s in enumerate(current.sub_suites) if s.id == suite_id), None)
+            if idx is None:
+                raise RegistryError(f"未找到子用例集：{suite_id}", status_code=404)
+
+            removed = current.sub_suites[idx]
+            target_dir: Path | None = None
+            if delete_files:
+                target_dir = _safe_subpath(self.root, removed.cases_dir, for_delete=True)
+                # 若仍有其它智能体或子用例集引用同一目录，禁止物理删除
+                for ag in self.list_agents(include_disabled=True):
+                    if _safe_subpath(self.root, ag.cases_dir) == target_dir:
+                        raise RegistryError("该目录仍被主用例集引用，无法删除磁盘文件", status_code=409)
+                    for other_sub in ag.sub_suites:
+                        if ag.id == agent_id and other_sub.id == suite_id:
+                            continue
+                        if _safe_subpath(self.root, other_sub.cases_dir) == target_dir:
+                            raise RegistryError(f"该目录仍被子用例集 {other_sub.id} 引用，无法删除磁盘文件", status_code=409)
+
+            self._seed_builtin_defaults()
+            updated = current.model_copy(deep=True)
+            updated.sub_suites.pop(idx)
+            self._write_spec(updated)
+
+            deleted_path: str | None = None
+            if target_dir is not None and target_dir.exists():
+                shutil.rmtree(target_dir)
+                deleted_path = str(target_dir.relative_to(self.root))
+
+            return {
+                "id": suite_id,
+                "agent_id": agent_id,
+                "deleted": True,
+                "deleted_path": deleted_path,
+            }
 
     def delete_agent(
         self,
@@ -755,6 +913,38 @@ class AgentRegistry:
         if spec.adapter_type == "builtin":
             return self._build_builtin_adapter(spec, **overrides)
 
+        if spec.adapter_type == "cli" or (overrides.get("for_eval") and spec.cli is not None):
+            assert spec.cli is not None
+            from .adapters.cli_agent import CliAgentAdapter
+
+            rec_override = overrides.get("recordings_dir")
+            rec_dir = (
+                Path(rec_override)
+                if rec_override is not None
+                else (
+                    _safe_subpath(self.root, spec.recordings_dir)
+                    if spec.recordings_dir
+                    else (self.root / "recordings" / "cli" / spec.id)
+                )
+            )
+            prompt_mode = overrides.get("prompt_mode") or "append"
+            system_prompt = overrides.get("system_prompt")
+            return CliAgentAdapter(
+                name=spec.id,
+                driver=spec.cli.driver,
+                binary=spec.cli.binary,
+                model=spec.cli.model,
+                permission_mode=spec.cli.permission_mode,
+                timeout_s=spec.cli.timeout_s,
+                max_turns=spec.cli.max_turns,
+                extra_args=tuple(spec.cli.extra_args),
+                recordings_dir=rec_dir,
+                record=bool(overrides.get("record", False)),
+                system_prompt=system_prompt,
+                prompt_mode=prompt_mode,
+                capabilities=tuple(spec.capabilities),
+            )
+
         if spec.adapter_type == "otel":
             from .adapters.otel import OtelAdapter
 
@@ -789,19 +979,38 @@ class AgentRegistry:
                     else (self.root / "recordings" / spec.id)
                 )
             )
-            return HttpAgentAdapter(
-                name=spec.id,
-                base_url=spec.http.base_url,
-                model=spec.http.model,
-                api_key=self.resolve_secret(spec.http.secret_ref),
-                system_prompt=spec.http.system_prompt,
-                timeout_s=spec.http.timeout_s,
-                temperature=spec.http.temperature,
-                extra_headers=dict(spec.http.extra_headers),
-                recordings_dir=rec_dir,
-                record=bool(overrides.get("record", False)),
-                capabilities=tuple(spec.capabilities),
-            )
+            raw_prompt_mode = overrides.get("prompt_mode")
+            prompt_override = overrides.get("system_prompt")
+            prompt_mode = raw_prompt_mode or "append"
+            if prompt_mode not in ("append", "replace"):
+                raise RegistryError(f"非法 prompt_mode：{prompt_mode!r}", status_code=400)
+            base_prompt = spec.http.system_prompt or ""
+            if prompt_override is not None:
+                override_text = str(prompt_override)
+                if prompt_mode == "replace":
+                    effective_prompt = override_text
+                elif base_prompt and override_text:
+                    effective_prompt = f"{base_prompt.rstrip()}\n\n{override_text.lstrip()}"
+                else:
+                    effective_prompt = override_text or base_prompt
+            else:
+                effective_prompt = base_prompt
+            http_kwargs: dict[str, Any] = {
+                "name": spec.id,
+                "base_url": spec.http.base_url,
+                "model": spec.http.model,
+                "api_key": self.resolve_secret(spec.http.secret_ref),
+                "system_prompt": effective_prompt,
+                "timeout_s": spec.http.timeout_s,
+                "temperature": spec.http.temperature,
+                "extra_headers": dict(spec.http.extra_headers),
+                "recordings_dir": rec_dir,
+                "record": bool(overrides.get("record", False)),
+                "capabilities": tuple(spec.capabilities),
+            }
+            if raw_prompt_mode is not None or prompt_override is not None:
+                http_kwargs["prompt_mode"] = prompt_mode
+            return HttpAgentAdapter(**http_kwargs)
 
         raise RegistryError(f"不支持的适配器类型：{spec.adapter_type}", status_code=400)
 
@@ -898,6 +1107,21 @@ class AgentRegistry:
                 "cases_count": cases_count,
                 "cases_detail": cases_detail,
                 **conn,
+            }
+
+        if spec.adapter_type == "cli":
+            assert spec.cli is not None
+            binary_name = spec.cli.binary or ("claude" if spec.cli.driver == "claude-code" else "codex")
+            found = shutil.which(binary_name) is not None or Path(binary_name).is_file()
+            cli_detail = f"CLI {binary_name} {'已找到' if found else '未找到'}"
+            return {
+                "ok": cases_ok and found,
+                "id": spec.id,
+                "adapter_type": "cli",
+                "cases_dir": spec.cases_dir,
+                "cases_ok": cases_ok,
+                "cases_count": cases_count,
+                "detail": f"{cases_detail}；{cli_detail}",
             }
 
         if spec.adapter_type == "otel":

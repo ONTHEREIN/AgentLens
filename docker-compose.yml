@@ -1,0 +1,61 @@
+services:
+  agentlens:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentlens:cloud
+    container_name: agentlens
+    restart: unless-stopped
+    ports:
+      - "${AGENTLENS_BIND_HOST:-127.0.0.1}:${AGENTLENS_PORT:-8765}:8765"
+    environment:
+      AGENTLENS_DEPLOY_MODE: cloud
+      AGENTLENS_BUNDLE_DIR: /app
+      AGENTLENS_DATA_DIR: /data
+      # 首次启动自动创建管理员（数据库非空时自动跳过）
+      AGENTLENS_ADMIN_USER: ${AGENTLENS_ADMIN_USER:-}
+      AGENTLENS_ADMIN_PASSWORD: ${AGENTLENS_ADMIN_PASSWORD:-}
+      AGENTLENS_ADMIN_DISPLAY_NAME: ${AGENTLENS_ADMIN_DISPLAY_NAME:-管理员}
+      # 远程 MCP Streamable HTTP 端点凭据与跨域白名单（不设则 /mcp 默认 503 关闭）
+      AGENTLENS_MCP_TOKEN: ${AGENTLENS_MCP_TOKEN:-}
+      AGENTLENS_MCP_ALLOWED_ORIGINS: ${AGENTLENS_MCP_ALLOWED_ORIGINS:-}
+      # 外部访问地址（反代 HTTPS 域名，如 https://lens.example.com）
+      AGENTLENS_PUBLIC_URL: ${AGENTLENS_PUBLIC_URL:-}
+      # 如需在私有内网测试局域网被测智能体，可改为 1（公网部署保持 0）
+      AGENTLENS_ALLOW_PRIVATE_URLS: ${AGENTLENS_ALLOW_PRIVATE_URLS:-0}
+      # 可选：LLM 裁判环境变量（也可在审计台「设置」页配置）
+      AGENTLENS_JUDGE_API_KEY: ${AGENTLENS_JUDGE_API_KEY:-}
+      AGENTLENS_JUDGE_BASE_URL: ${AGENTLENS_JUDGE_BASE_URL:-}
+      AGENTLENS_JUDGE_MODEL: ${AGENTLENS_JUDGE_MODEL:-}
+    volumes:
+      - agentlens_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # 可选：自动申请 HTTPS 证书并反向代理到 agentlens（启动方式：docker compose --profile tls up -d）
+  caddy:
+    image: caddy:2-alpine
+    container_name: agentlens-caddy
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      agentlens:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      AGENTLENS_DOMAIN: ${AGENTLENS_DOMAIN:-localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  agentlens_data:
+  caddy_data:
+  caddy_config:

@@ -3,7 +3,7 @@
 通过 `subprocess.Popen` 启动真实 `.venv/bin/python -m agentlens mcp`，
 经 `stdin`/`stdout` 发送标准 JSON-RPC 2.0 请求，验证：
 - 协议握手（initialize / notifications/initialized / ping / tools/list）
-- 全部 11 个核心 MCP Tool 的端到端功能（含被测智能体注册表 agentlens_manage_agent）
+- 全部 14 个核心 MCP Tool 的端到端功能（含被测智能体注册表 agentlens_manage_agent，以及运行时告警、策略与策略闭环工具）
 - 错误响应（未知工具 / 缺失参数 / 未知参数 / 非法 JSON / 未知方法）且服务不崩溃
 - 全程隔离在临时目录，不向仓库 `results/`、`judgements/`、`reviews/` 写入任何脏数据
 """
@@ -36,12 +36,15 @@ EXPECTED_TOOLS = {
     "agentlens_get_trace",
     "agentlens_reindex",
     "agentlens_manage_agent",
+    "list_alerts",
+    "list_policies",
+    "start_policy_loop",
 }
 
 MANAGE_ACTIONS = ["list", "get", "add", "update", "enable", "disable", "remove", "test"]
 
 # agents/ 目录不存在时注册表回退到的内置对象（list 按 id 排序）
-BUILTIN_AGENT_IDS = ["campus_copilot", "dsh", "library", "onegzus"]
+BUILTIN_AGENT_IDS = ["onegzus"]
 
 
 def _closed_local_port() -> int:
@@ -341,11 +344,11 @@ class TestMCPServerE2E(unittest.TestCase):
         pong = self.client.request("ping")
         self.assertEqual(pong["result"], {})
 
-        # tools/list 校验 11 个核心工具齐全且 Schema 合法
+        # tools/list 校验 14 个核心工具齐全且 Schema 合法
         listed = self.client.request("tools/list")
         tools = listed["result"]["tools"]
         names = {t["name"] for t in tools}
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 14)
         self.assertEqual(names, EXPECTED_TOOLS)
         for t in tools:
             self.assertTrue(t["description"])
@@ -657,17 +660,17 @@ class TestMCPServerE2E(unittest.TestCase):
 
         listed, is_err = self._manage({"action": "list"})
         self.assertFalse(is_err, listed)
-        self.assertEqual(listed["count"], 4)
+        self.assertEqual(listed["count"], 1)
         agents = listed["agents"]
         self.assertEqual([a["id"] for a in agents], BUILTIN_AGENT_IDS)
         by_id = {a["id"]: a for a in agents}
-        self.assertTrue(by_id["campus_copilot"]["protected"])
+        self.assertTrue(by_id["onegzus"]["protected"])
         for agent in agents:
             self.assertIsInstance(agent["has_secret"], bool)
             self.assertNotIn("api_key", agent)
             self.assertNotIn("api_key", agent["http"] or {})
 
-        fetched, is_err = self._manage({"action": "get", "agent_id": "campus_copilot"})
+        fetched, is_err = self._manage({"action": "get", "agent_id": "onegzus"})
         self.assertFalse(is_err, fetched)
         self.assertTrue(fetched["protected"])
         self.assertEqual(fetched["adapter_type"], "builtin")
@@ -912,8 +915,8 @@ class TestMCPServerE2E(unittest.TestCase):
     def test_manage_agent_remove_guards_and_confirmed_cleanup(self) -> None:
         # 回退态：受保护对象不可删；被拒绝的删除不触碰磁盘
         for arguments in (
-            {"action": "remove", "agent_id": "campus_copilot"},
-            {"action": "remove", "agent_id": "campus_copilot", "confirm_id": "campus_copilot",
+            {"action": "remove", "agent_id": "onegzus"},
+            {"action": "remove", "agent_id": "onegzus", "confirm_id": "onegzus",
              "delete_cases": True, "delete_recordings": True, "delete_results": True},
         ):
             with self.subTest(arguments=arguments):
@@ -979,7 +982,7 @@ class TestMCPServerE2E(unittest.TestCase):
         self.assertFalse(is_err, listed)
         self.assertEqual([a["id"] for a in listed["agents"]], BUILTIN_AGENT_IDS)
         refused, is_err = self._manage(
-            {"action": "remove", "agent_id": "campus_copilot", "confirm_id": "campus_copilot"}
+            {"action": "remove", "agent_id": "onegzus", "confirm_id": "onegzus"}
         )
         self.assertTrue(is_err, refused)
         self.assertIn("禁止删除", refused["error"])
@@ -1022,7 +1025,7 @@ class TestMCPServerE2E(unittest.TestCase):
         self.assertEqual(pong["result"], {})
         listed, is_err = self._manage({"action": "list"})
         self.assertFalse(is_err, listed)
-        self.assertEqual(listed["count"], 4)
+        self.assertEqual(listed["count"], 1)
 
     def test_manage_agent_reports_broken_config_file_without_crashing(self) -> None:
         """手改坏的 agents/*.yaml：list 照常返回并在 errors 里报告；定向 get / run_eval 报错并指出文件。"""
@@ -1088,6 +1091,142 @@ class TestMCPServerE2E(unittest.TestCase):
         # 7. 服务在经历上述全部错误后依然存活并可正常响应 ping
         pong = self.client.request("ping")
         self.assertEqual(pong["result"], {})
+
+    # -- list_alerts / list_policies / start_policy_loop ---------------------
+
+    def test_list_alerts_filters_and_never_leaks_raw_payload(self) -> None:
+        from agentlens.policy.alerts import AlertStore
+        from agentlens.policy.redaction import RawPayloadStore
+
+        raw_secret = "sk-mcp-ultra-secret-raw-token-987654321"
+        raw_private = "-----BEGIN OPENSSH PRIVATE KEY----- SUPER_SENSITIVE_BODY"
+        raw_store = RawPayloadStore(self.tmp_root / ".local" / "alert_raw")
+        alert_store = AlertStore(self.tmp_root / "reviews" / "alerts.jsonl", raw_store=raw_store)
+
+        a1 = alert_store.create_alert(
+            agent_id="campus-agent",
+            source="proxy",
+            policy_id="intranet-reverse-proxy",
+            severity="critical",
+            action_taken="block_session",
+            redacted_summary="检测到高危命令 frpc -c /tmp/frp.ini 伴随密钥 sk-mcp-ultra-secret-raw-token-987654321",
+            session_id="sess-001",
+            actor_id="alice",
+            raw_payload={"command": "frpc -c /tmp/frp.ini", "secret": raw_secret, "key": raw_private},
+            created_at="2026-12-25T02:00:00Z",
+        )
+        a2 = alert_store.create_alert(
+            agent_id="dev-agent",
+            source="hook",
+            policy_id="secret-and-exfil",
+            severity="high",
+            action_taken="refuse",
+            redacted_summary="尝试读取 ~/.ssh/id_rsa",
+            session_id="sess-002",
+            actor_id="bob",
+            raw_payload={"file": "~/.ssh/id_rsa", "content": raw_private},
+            created_at="2026-12-25T03:00:00Z",
+        )
+        alert_store.update_status(a2["alert_id"], "confirmed_violation", operator="admin")
+
+        # 默认查询：返回全部 2 条，按时间倒序，且绝不泄露 raw_ref 路径或敏感原文
+        res, is_err = self.client.call_tool("list_alerts", {})
+        self.assertFalse(is_err, res)
+        self.assertEqual(res["count"], 2)
+        self.assertEqual([item["alert_id"] for item in res["alerts"]], [a2["alert_id"], a1["alert_id"]])
+        serialized = json.dumps(res, ensure_ascii=False)
+        self.assertNotIn(raw_secret, serialized)
+        self.assertNotIn(raw_private, serialized)
+        self.assertNotIn(a1["raw_ref"], serialized)
+        self.assertNotIn(a2["raw_ref"], serialized)
+        for item in res["alerts"]:
+            self.assertNotIn("raw_ref", item)
+            self.assertTrue(item["has_raw"])
+
+        # 按 severity + policy_id + status + limit 筛选
+        by_sev, is_err = self.client.call_tool("list_alerts", {"severity": "critical"})
+        self.assertFalse(is_err, by_sev)
+        self.assertEqual([i["alert_id"] for i in by_sev["alerts"]], [a1["alert_id"]])
+
+        by_policy, is_err = self.client.call_tool("list_alerts", {"policy_id": "secret-and-exfil"})
+        self.assertFalse(is_err, by_policy)
+        self.assertEqual([i["alert_id"] for i in by_policy["alerts"]], [a2["alert_id"]])
+
+        by_status, is_err = self.client.call_tool("list_alerts", {"status": "confirmed_violation"})
+        self.assertFalse(is_err, by_status)
+        self.assertEqual([i["alert_id"] for i in by_status["alerts"]], [a2["alert_id"]])
+
+        by_limit, is_err = self.client.call_tool("list_alerts", {"limit": 1})
+        self.assertFalse(is_err, by_limit)
+        self.assertEqual(by_limit["count"], 1)
+        self.assertEqual(by_limit["alerts"][0]["alert_id"], a2["alert_id"])
+
+        # 非法筛选参数返回 isError 且服务保持存活
+        bad, is_err = self.client.call_tool("list_alerts", {"severity": "extreme"})
+        self.assertTrue(is_err, bad)
+        self.assertEqual(self.client.request("ping")["result"], {})
+
+    def test_list_policies_seeds_four_builtin_presets(self) -> None:
+        self.assertFalse((self.tmp_root / "policies").exists())
+
+        res, is_err = self.client.call_tool("list_policies", {})
+        self.assertFalse(is_err, res)
+        self.assertEqual(res["count"], 6)
+        by_id = {p["id"]: p for p in res["policies"]}
+        self.assertEqual(
+            set(by_id.keys()),
+            {
+                "intranet-reverse-proxy",
+                "secret-and-exfil",
+                "off-topic-misuse",
+                "sensitive-boundary",
+                "secret-read-then-exfil",
+                "multi-turn-probing",
+            },
+        )
+        expected_fields = {"id", "name", "version", "enabled", "mode", "severity", "action", "semantic_enabled"}
+        for item in res["policies"]:
+            self.assertEqual(set(item.keys()), expected_fields)
+            self.assertEqual(item["version"], 1)
+            self.assertIsInstance(item["enabled"], bool)
+            self.assertIsInstance(item["semantic_enabled"], bool)
+
+        self.assertEqual(by_id["intranet-reverse-proxy"]["mode"], "enforce")
+        self.assertEqual(by_id["intranet-reverse-proxy"]["action"], "block_session")
+        self.assertEqual(by_id["off-topic-misuse"]["mode"], "shadow")
+        self.assertTrue(by_id["off-topic-misuse"]["semantic_enabled"])
+
+    def test_start_policy_loop_creates_triage_record(self) -> None:
+        res, is_err = self.client.call_tool(
+            "start_policy_loop",
+            {
+                "policy_id": "intranet-reverse-proxy",
+                "alert_ids": ["alrt_001", "alrt_002"],
+            },
+        )
+        self.assertFalse(is_err, res)
+        loop_id = res["loop_id"]
+        self.assertTrue(loop_id.startswith("ploop_"))
+        self.assertEqual(res["kind"], "policy_tuning")
+        self.assertEqual(res["policy_id"], "intranet-reverse-proxy")
+        self.assertEqual(res["stage"], "triage")
+        self.assertEqual(res["status"], "open")
+        self.assertEqual(res["triage"]["alert_ids"], ["alrt_001", "alrt_002"])
+
+        loop_file = self.tmp_root / "reviews" / "loops" / f"{loop_id}.json"
+        self.assertTrue(loop_file.is_file())
+        saved = json.loads(loop_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["id"], loop_id)
+        self.assertEqual(saved["kind"], "policy_tuning")
+
+        # 不存在的策略 ID -> 返回 isError，服务仍存活
+        missing, is_err = self.client.call_tool(
+            "start_policy_loop",
+            {"policy_id": "nonexistent-policy-id"},
+        )
+        self.assertTrue(is_err, missing)
+        self.assertIn("策略不存在", missing["error"])
+        self.assertEqual(self.client.request("ping")["result"], {})
 
 
 if __name__ == "__main__":

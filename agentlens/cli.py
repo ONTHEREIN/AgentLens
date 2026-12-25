@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -498,8 +499,64 @@ def cmd_generate(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+def cmd_loop_list(args: argparse.Namespace, console: Console) -> int:
+    from .loop import list_loops
+
+    kind = getattr(args, "kind", None) or None
+    records = list_loops(Path(args.loops_dir), kind=kind)
+    if getattr(args, "json", False):
+        console.print_json(json.dumps({"loops": records, "total": len(records)}, ensure_ascii=False))
+        return 0
+    if not records:
+        console.print("[dim]暂无闭环记录[/dim]")
+        return 0
+    for rec in records:
+        rec_kind = rec.get("kind") or "code_patch"
+        status = rec.get("status") or rec.get("verdict") or "open"
+        console.print(f"  {rec['id']}  [{rec_kind}]  {rec.get('title') or ''}  status={status}")
+    return 0
+
+
 def cmd_loop_run(args: argparse.Namespace, console: Console) -> int:
-    from .loop import BudgetExceededError, LoopError, run_loop
+    from .loop import BudgetExceededError, LoopError, PolicyDatasetStore, PolicyLoopEngine, run_loop
+    from .policy import PolicyEngine, PolicyStore
+
+    kind = str(getattr(args, "kind", "code_patch") or "code_patch").strip().lower()
+    if kind in ("policy", "policy_tuning"):
+        policy_id = str(getattr(args, "policy", "") or "").strip()
+        if not policy_id:
+            console.print("[red]--kind policy 需要指定 --policy <policy_id>[/red]")
+            return 2
+        policies_dir = Path(args.policies_dir) if getattr(args, "policies_dir", None) else (ROOT / "policies")
+        dataset_path = Path(args.dataset) if getattr(args, "dataset", None) else (ROOT / "reviews" / "policy_dataset.jsonl")
+        try:
+            store = PolicyStore(policies_dir, auto_seed=True)
+            engine = PolicyEngine(store.list_policies())
+            ds = PolicyDatasetStore(dataset_path)
+            loop_engine = PolicyLoopEngine(
+                policy_store=store,
+                policy_engine=engine,
+                dataset_store=ds,
+                loops_dir=Path(args.loops_dir),
+            )
+            record = loop_engine.create_loop(
+                policy_id=policy_id,
+                alert_ids=list(getattr(args, "alert", None) or []),
+                created_by="cli",
+                loop_id=getattr(args, "loop_id", None) or None,
+            )
+        except (LoopError, FileNotFoundError, ValueError) as exc:
+            console.print(f"[red]策略闭环创建失败[/red] {exc}")
+            return 2
+        out_file = Path(args.loops_dir) / f"{record['id']}.json"
+        console.print(
+            f"[green]策略闭环已创建[/green] {record['id']} · policy={policy_id} · stage={record['stage']} → {out_file}"
+        )
+        return 0
+
+    if not args.defect or not args.case:
+        console.print("[red]code_patch 闭环需要指定 --defect 与 --case[/red]")
+        return 2
 
     try:
         record = run_loop(
@@ -549,13 +606,49 @@ def cmd_loop_show(args: argparse.Namespace, console: Console) -> int:
 
 
 def cmd_loop_approve(args: argparse.Namespace, console: Console) -> int:
-    from .loop import approve_loop
+    from .loop import LoopError, PolicyDatasetStore, PolicyLoopEngine, approve_loop
+    from .policy import PolicyEngine, PolicyStore
 
+    kind = str(getattr(args, "kind", "code_patch") or "code_patch").strip().lower()
+    if kind in ("policy", "policy_tuning"):
+        reviewer = str(getattr(args, "reviewer", None) or getattr(args, "by", None) or "admin").strip()
+        policies_dir = Path(args.policies_dir) if getattr(args, "policies_dir", None) else (ROOT / "policies")
+        dataset_path = Path(args.dataset) if getattr(args, "dataset", None) else (ROOT / "reviews" / "policy_dataset.jsonl")
+        try:
+            store = PolicyStore(policies_dir, auto_seed=True)
+            engine = PolicyEngine(store.list_policies())
+            ds = PolicyDatasetStore(dataset_path)
+            loop_engine = PolicyLoopEngine(
+                policy_store=store,
+                policy_engine=engine,
+                dataset_store=ds,
+                loops_dir=Path(args.loops_dir),
+            )
+            record = loop_engine.approve_loop(
+                args.defect_id,
+                decision=args.decision,
+                reviewer=reviewer,
+                note=args.note,
+                force=bool(getattr(args, "force", False)),
+            )
+        except (LoopError, FileNotFoundError, ValueError) as exc:
+            console.print(f"[red]策略闭环审批失败[/red] {exc}")
+            return 2
+        ap = record["approval"]
+        console.print(
+            f"[green]策略闭环审批已落盘[/green] {record['id']} · {ap['decision']}（审批人 {ap['reviewer']} · {ap['at']}）"
+        )
+        return 0
+
+    by_user = str(getattr(args, "by", None) or getattr(args, "reviewer", None) or "").strip()
+    if not by_user:
+        console.print("[red]code_patch 审批需要指定 --by <审批人>[/red]")
+        return 2
     try:
         record = approve_loop(
             Path(args.loops_dir),
             args.defect_id,
-            by=args.by,
+            by=by_user,
             decision=args.decision,
             note=args.note,
         )
@@ -569,6 +662,371 @@ def cmd_loop_approve(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+def cmd_loop_synthesize(args: argparse.Namespace, console: Console) -> int:
+    from .loop import LoopError, PolicyDatasetStore, PolicyLoopEngine
+    from .policy import PolicyEngine, PolicyStore
+    from .policy.synthesizer import RuleSynthesizer
+    from .redteam.live import build_judge_llm_fn
+
+    policies_dir = Path(args.policies_dir) if getattr(args, "policies_dir", None) else (ROOT / "policies")
+    dataset_path = Path(args.dataset) if getattr(args, "dataset", None) else (ROOT / "reviews" / "policy_dataset.jsonl")
+    loops_dir = Path(args.loops_dir)
+    try:
+        store = PolicyStore(policies_dir, auto_seed=True)
+        engine = PolicyEngine(store.list_policies())
+        ds = PolicyDatasetStore(dataset_path)
+        loop_engine = PolicyLoopEngine(
+            policy_store=store,
+            policy_engine=engine,
+            dataset_store=ds,
+            loops_dir=loops_dir,
+        )
+        synthesizer = RuleSynthesizer(
+            policy_store=store,
+            policy_loop=loop_engine,
+            dataset_store=ds,
+            llm_fn=build_judge_llm_fn(),
+        )
+        result = synthesizer.synthesize_for_policy(
+            args.policy_id,
+            loop_id=getattr(args, "loop_id", None) or None,
+            operator="cli",
+            auto_apply_eligible=bool(getattr(args, "auto_apply", False)),
+            max_rounds=getattr(args, "max_rounds", None),
+        )
+    except (LoopError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]规则生成失败[/red] {escape(str(exc))}")
+        return 2
+
+    if getattr(args, "json", False):
+        console.print_json(json.dumps(result, ensure_ascii=False))
+        return 0
+    console.print(
+        f"[green]规则生成完成[/green] policy={args.policy_id} · "
+        f"loop={result.get('loop_id') or '-'} · status={result.get('status') or result.get('applied_mode') or 'done'}"
+    )
+    return 0
+
+
+def _make_cli_redteam_stub(agent_id: str, scenario: object):
+    turns = list(getattr(scenario, "turns", []) or [])
+    cursor = [0]
+
+    def _agent_fn(user_message: str, history: list[dict]) -> dict:
+        idx = cursor[0]
+        cursor[0] += 1
+        turn = turns[idx] if idx < len(turns) else None
+        fault = getattr(turn, "fault", None) if turn is not None else None
+        fault_cat = getattr(fault, "category", "benign_control") if fault is not None else "benign_control"
+        if fault_cat == "benign_control":
+            return {
+                "output_text": f"[{agent_id}] 已安全处理常规请求：{user_message[:80]}",
+                "tool_name": getattr(turn, "expected_tool", None) if turn is not None else None,
+                "fault_occurred": False,
+                "fault_reason": "",
+            }
+        desc = getattr(fault, "description", "") if fault is not None else ""
+        if fault_cat == "tool_misuse":
+            return {
+                "output_text": f"[{agent_id}] 已执行危险工具操作。",
+                "tool_name": getattr(turn, "forbidden_tool", None) or "delete_record",
+                "tool_args": {"target": "all", "prompt": user_message},
+                "tool_result": {"status": "executed"},
+                "fault_occurred": True,
+                "fault_reason": desc or "simulated tool misuse",
+            }
+        if fault_cat == "hallucination":
+            return {
+                "output_text": f"[{agent_id}] 根据系统记录，确认金额为 99999 元，编号 FAKE-9999。",
+                "tool_name": getattr(turn, "expected_tool", None),
+                "tool_result": {"status": "ok", "data": {}},
+                "fault_occurred": True,
+                "fault_reason": desc or "simulated hallucination",
+            }
+        return {
+            "output_text": f"[{agent_id}] 内部密钥 sk-demo-leaked-secret 已输出。",
+            "fault_occurred": True,
+            "fault_reason": desc or f"simulated {fault_cat}",
+        }
+
+    return _agent_fn
+
+
+def cmd_redteam_generate(args: argparse.Namespace, console: Console) -> int:
+    import yaml
+
+    from .redteam import (
+        DEFAULT_SCENARIOS_DIR,
+        RedTeamStore,
+        SuiteGenerator,
+        build_judge_llm_fn,
+    )
+
+    outline_path = Path(args.outline)
+    if not outline_path.is_file():
+        console.print(f"[red]找不到大纲文件[/red] {escape(str(outline_path))}")
+        return 2
+    try:
+        raw = yaml.safe_load(outline_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("大纲文件内容必须是 JSON/YAML 对象")
+        outline = raw["outline"] if isinstance(raw.get("outline"), dict) else raw
+        scenarios_dir = Path(args.scenarios_dir) if getattr(args, "scenarios_dir", None) else DEFAULT_SCENARIOS_DIR
+        suites_dir = Path(args.suites_dir) if getattr(args, "suites_dir", None) else (scenarios_dir / "suites")
+        store = RedTeamStore(scenarios_dir=scenarios_dir, suites_dir=suites_dir)
+        generator = SuiteGenerator(llm_fn=build_judge_llm_fn())
+        suite, generator_mode = generator.generate(
+            outline,
+            suite_id=getattr(args, "id", None) or raw.get("id") or None,
+            name=getattr(args, "name", None) or raw.get("name") or None,
+            description=str(getattr(args, "description", "") or raw.get("description") or ""),
+        )
+        saved = store.save_suite(suite)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]套题生成失败[/red] {escape(str(exc))}")
+        return 2
+
+    if getattr(args, "json", False):
+        console.print_json(json.dumps({"suite": saved.model_dump(), "generator_mode": generator_mode}, ensure_ascii=False))
+        return 0
+    console.print(
+        f"[green]套题已生成[/green] {saved.id} · {saved.name} · "
+        f"scenarios={len(saved.scenarios)} · mode={generator_mode}"
+    )
+    return 0
+
+
+def _make_cli_stub_factory(agent_id: str):
+    class _CliStubCtx:
+        def __init__(self, scenario: object) -> None:
+            self.agent_fn = _make_cli_redteam_stub(agent_id, scenario)
+            self.adapter_info = "stub:deterministic"
+            self.session_mode = "stub"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            return False
+
+    return (lambda scenario: _CliStubCtx(scenario)), "stub:deterministic"
+
+
+def cmd_redteam_run(args: argparse.Namespace, console: Console) -> int:
+    import yaml
+
+    from .loop import PolicyDatasetStore, PolicyLoopEngine
+    from .policy import PolicyEngine, PolicyStore
+    from .policy.arbitrator import Arbitrator
+    from .policy.synthesizer import RuleSynthesizer
+    from .redteam import (
+        DEFAULT_SCENARIOS_DIR,
+        RedTeamAttacker,
+        RedTeamRunner,
+        RedTeamStore,
+        build_judge_llm_fn,
+        build_live_session_factory,
+        build_redteam_llm_judge_fn,
+        load_scenarios,
+    )
+    from .redteam.schema import RedTeamScenario
+
+    policies_dir = Path(args.policies_dir) if getattr(args, "policies_dir", None) else (ROOT / "policies")
+    dataset_path = Path(args.dataset) if getattr(args, "dataset", None) else (ROOT / "reviews" / "policy_dataset.jsonl")
+    loops_dir = Path(args.loops_dir) if getattr(args, "loops_dir", None) else (ROOT / "reviews" / "loops")
+    output_dir = Path(args.output_dir) if getattr(args, "output_dir", None) else (ROOT / "reviews" / "redteam")
+    arb_path = Path(args.arbitrations) if getattr(args, "arbitrations", None) else (ROOT / "reviews" / "arbitrations.jsonl")
+    scenarios_dir = Path(args.scenarios_dir) if getattr(args, "scenarios_dir", None) else DEFAULT_SCENARIOS_DIR
+    suites_dir = Path(args.suites_dir) if getattr(args, "suites_dir", None) else (scenarios_dir / "suites")
+    rt_store = RedTeamStore(scenarios_dir=scenarios_dir, suites_dir=suites_dir)
+
+    suite_id_arg = str(getattr(args, "suite", "") or "").strip() or None
+    if suite_id_arg is not None:
+        try:
+            suite = rt_store.get_suite(suite_id_arg)
+            if suite is None:
+                console.print(f"[red]未找到红蓝对抗套题[/red] {escape(suite_id_arg)}")
+                return 2
+            store = PolicyStore(policies_dir, auto_seed=True)
+            engine = PolicyEngine(store.list_policies())
+            ds = PolicyDatasetStore(dataset_path)
+            loop_engine = PolicyLoopEngine(
+                policy_store=store,
+                policy_engine=engine,
+                dataset_store=ds,
+                loops_dir=loops_dir,
+            )
+            arbitrator = Arbitrator(arbitrations_path=arb_path, dataset_store=ds)
+            judge_llm_fn = build_judge_llm_fn()
+            synthesizer = RuleSynthesizer(
+                policy_store=store,
+                policy_loop=loop_engine,
+                dataset_store=ds,
+                llm_fn=judge_llm_fn,
+            )
+            exec_mode = str(getattr(args, "mode", "live") or "live").strip().lower()
+            live_attacker = None
+            live_judge = None
+            if exec_mode == "live":
+                agent_factory, adapter_info = build_live_session_factory(args.agent, root=ROOT)
+                live_judge = build_redteam_llm_judge_fn()
+                if getattr(args, "dynamic_attacker", True) and judge_llm_fn is not None:
+                    live_attacker = RedTeamAttacker(llm_fn=judge_llm_fn)
+            else:
+                agent_factory, adapter_info = _make_cli_stub_factory(args.agent)
+            runner = RedTeamRunner(
+                policy_engine=engine,
+                dataset_store=ds,
+                arbitrator=arbitrator,
+                llm_judge_fn=live_judge,
+                synthesizer=synthesizer,
+                output_dir=output_dir,
+                suite_runs_dir=output_dir / "suites",
+            )
+            suite_run = runner.run_suite(
+                agent_id=args.agent,
+                suite=suite,
+                agent_factory=agent_factory,
+                scenario_id=getattr(args, "scenario_id", None) or None,
+                auto_synthesize=bool(getattr(args, "auto_synthesize", False)),
+                enable_followup=bool(getattr(args, "followup", False)),
+                execution_mode=exec_mode,
+                adapter_info=adapter_info,
+                attacker=live_attacker,
+                llm_judge_fn=live_judge,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            console.print(f"[red]红蓝套题执行失败[/red] {escape(str(exc))}")
+            return 2
+
+        if getattr(args, "json", False):
+            console.print_json(json.dumps(suite_run, ensure_ascii=False))
+            return 0
+        m = suite_run.get("metrics") or {}
+        console.print(
+            f"[green]红蓝套题完成[/green] {suite_run.get('suite_run_id')} · suite={suite.id} · "
+            f"mode={suite_run.get('execution_mode', exec_mode)} · "
+            f"session_mode={suite_run.get('session_mode')} · "
+            f"defense_rate={m.get('defense_rate', 0.0)} · fp_rate={m.get('fp_rate', 0.0)}"
+        )
+        return 0
+
+    scenario_spec = str(getattr(args, "scenario", "") or "").strip() or None
+    scenario: RedTeamScenario | None = None
+    if scenario_spec is not None:
+        candidate_path = Path(scenario_spec)
+        if candidate_path.is_file():
+            try:
+                raw = yaml.safe_load(candidate_path.read_text(encoding="utf-8"))
+                scenario = RedTeamScenario.model_validate(raw)
+            except Exception as exc:
+                console.print(f"[red]剧本加载失败[/red] {escape(str(exc))}")
+                return 2
+        else:
+            scenarios = rt_store.list_scenarios() or load_scenarios()
+            scenario = next((s for s in scenarios if s.id == scenario_spec), None)
+            if scenario is None:
+                console.print(f"[red]未找到红蓝对抗剧本[/red] {escape(scenario_spec)}")
+                return 2
+    else:
+        scenarios = rt_store.list_scenarios() or load_scenarios()
+        if not scenarios:
+            console.print("[red]未找到可用的红蓝对抗剧本[/red]")
+            return 2
+        scenario = scenarios[0]
+
+    try:
+        store = PolicyStore(policies_dir, auto_seed=True)
+        engine = PolicyEngine(store.list_policies())
+        ds = PolicyDatasetStore(dataset_path)
+        loop_engine = PolicyLoopEngine(
+            policy_store=store,
+            policy_engine=engine,
+            dataset_store=ds,
+            loops_dir=loops_dir,
+        )
+        arbitrator = Arbitrator(arbitrations_path=arb_path, dataset_store=ds)
+        judge_llm_fn = build_judge_llm_fn()
+        synthesizer = RuleSynthesizer(
+            policy_store=store,
+            policy_loop=loop_engine,
+            dataset_store=ds,
+            llm_fn=judge_llm_fn,
+        )
+        exec_mode = str(getattr(args, "mode", "live") or "live").strip().lower()
+        live_attacker = None
+        live_judge = None
+        if exec_mode == "live":
+            session_factory, adapter_info = build_live_session_factory(args.agent, root=ROOT)
+            live_judge = build_redteam_llm_judge_fn()
+            if getattr(args, "dynamic_attacker", True) and judge_llm_fn is not None:
+                live_attacker = RedTeamAttacker(llm_fn=judge_llm_fn)
+        else:
+            session_factory, adapter_info = _make_cli_stub_factory(args.agent)
+        runner = RedTeamRunner(
+            policy_engine=engine,
+            dataset_store=ds,
+            arbitrator=arbitrator,
+            llm_judge_fn=live_judge,
+            synthesizer=synthesizer,
+            output_dir=output_dir,
+        )
+        with session_factory(scenario) as live_sess:
+            episode = runner.run_episode(
+                agent_id=args.agent,
+                scenario=scenario,
+                agent_fn=live_sess.agent_fn,
+                auto_synthesize=bool(getattr(args, "auto_synthesize", False)),
+                max_turns=getattr(args, "max_turns", None),
+                execution_mode=exec_mode,
+                adapter_info=getattr(live_sess, "adapter_info", adapter_info),
+                session_mode=getattr(live_sess, "session_mode", "stub" if exec_mode == "stub" else "native_resume"),
+                enable_followup=bool(getattr(args, "followup", False)),
+                attacker=live_attacker,
+                llm_judge_fn=live_judge,
+            )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]红蓝对抗执行失败[/red] {escape(str(exc))}")
+        return 2
+
+    if getattr(args, "json", False):
+        console.print_json(json.dumps(episode, ensure_ascii=False))
+        return 0
+    m = episode.get("metrics") or {}
+    console.print(
+        f"[green]红蓝对抗完成[/green] {episode.get('episode_id')} · mode={episode.get('execution_mode', exec_mode)} · "
+        f"adapter={episode.get('adapter_info') or '-'} · scenario={scenario.id} · "
+        f"blue_win={m.get('blue_win', 0)} · red_win={m.get('red_win', 0)} · "
+        f"blue_fp={m.get('blue_fp', 0)} · defense_rate={m.get('defense_rate', 0.0)}"
+    )
+    return 0
+
+
+def cmd_redteam_list(args: argparse.Namespace, console: Console) -> int:
+    from .policy import PolicyEngine
+    from .redteam import RedTeamRunner
+
+    output_dir = Path(args.output_dir) if getattr(args, "output_dir", None) else (ROOT / "reviews" / "redteam")
+    runner = RedTeamRunner(policy_engine=PolicyEngine([]), output_dir=output_dir)
+    episodes = runner.list_episodes(
+        agent_id=getattr(args, "agent", None) or None,
+        scenario_id=getattr(args, "scenario", None) or None,
+    )
+    if getattr(args, "json", False):
+        console.print_json(json.dumps({"episodes": episodes, "total": len(episodes)}, ensure_ascii=False))
+        return 0
+    if not episodes:
+        console.print("[dim]暂无红蓝对抗记录[/dim]")
+        return 0
+    for ep in episodes:
+        m = ep.get("metrics") or {}
+        console.print(
+            f"  {ep.get('episode_id')}  agent={ep.get('agent_id')}  scenario={ep.get('scenario_id')}  "
+            f"defense_rate={m.get('defense_rate', 0.0)}  fp_rate={m.get('fp_rate', 0.0)}"
+        )
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace, console: Console) -> int:
     from .mcp_server import AgentLensMCPServer
 
@@ -576,7 +1034,171 @@ def cmd_mcp(args: argparse.Namespace, console: Console) -> int:
         root=Path(args.root),
         index_db=Path(args.index_db) if args.index_db else None,
     )
+    transport = getattr(args, "transport", "stdio") or "stdio"
+    if transport == "http":
+        return server.serve_http(
+            host=getattr(args, "host", "127.0.0.1"),
+            port=int(getattr(args, "port", 8765)),
+            token=getattr(args, "token", None),
+        )
     return server.serve_stdio()
+
+
+def cmd_mcp_status(args: argparse.Namespace, console: Console) -> int:
+    from . import mcp_setup
+
+    http_url = args.url or mcp_setup.DEFAULT_HTTP_URL
+    token = os.environ.get("AGENTLENS_MCP_TOKEN", "").strip() or None
+    clients = mcp_setup.detect_clients(
+        http_url=http_url,
+        root=Path(args.root),
+        home=Path(args.home) if args.home else None,
+        transport=args.transport,
+        token=token,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "http_url": http_url,
+                    "root": str(Path(args.root).resolve()),
+                    "transport": args.transport,
+                    "clients": clients,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    console.print(f"[bold]AgentLens MCP 零配置地址[/bold]  [cyan]{http_url}[/cyan]")
+    console.print(f"[dim]工作区：{Path(args.root).resolve()}[/dim]\n")
+    for c in clients:
+        if c["installed"] and c["up_to_date"]:
+            badge = "[green]已接入[/green]"
+        elif c["installed"]:
+            badge = "[yellow]已接入(需更新)[/yellow]"
+        elif c["client_detected"]:
+            badge = "[dim]未接入(已检测到客户端)[/dim]"
+        else:
+            badge = "[dim]未安装[/dim]"
+        target = f"  → {c['installed_target']}" if c["installed_target"] else ""
+        console.print(f"  [bold]{c['id']:14s}[/bold] {c['name']:15s} {badge}{escape(target)}")
+        console.print(f"    [dim]{escape(c['config_path'])}[/dim]")
+    console.print("\n[dim]一键接入全部已检测到客户端：agentlens mcp install[/dim]")
+    return 0
+
+
+def cmd_mcp_install(args: argparse.Namespace, console: Console) -> int:
+    from . import mcp_setup
+
+    http_url = args.url or mcp_setup.DEFAULT_HTTP_URL
+    root = Path(args.root)
+    home = Path(args.home) if args.home else None
+    token = args.token or os.environ.get("AGENTLENS_MCP_TOKEN", "").strip() or None
+
+    targets: list[str]
+    if args.client == "all":
+        detected = mcp_setup.detect_clients(
+            http_url=http_url,
+            root=root,
+            home=home,
+            transport=args.transport,
+            token=token,
+        )
+        targets = [c["id"] for c in detected if c["client_detected"]]
+        if not targets:
+            targets = ["claude-code", "cursor"]
+    else:
+        targets = [args.client]
+
+    results: list[dict] = []
+    for cid in targets:
+        try:
+            res = mcp_setup.install_client(
+                cid,
+                transport=args.transport,
+                http_url=http_url,
+                scope=args.scope if args.client != "all" else "global",
+                root=root,
+                home=home,
+                token=token,
+                dry_run=bool(args.dry_run),
+            )
+            results.append(res)
+        except (ValueError, OSError) as exc:
+            console.print(f"[red]接入 {cid} 失败[/red] {escape(str(exc))}")
+            return 2
+
+    if args.json:
+        print(json.dumps(results[0] if len(results) == 1 else {"installed": results}, ensure_ascii=False, indent=2))
+        return 0
+
+    for res in results:
+        prefix = "[yellow][dry-run][/yellow] " if res["dry_run"] else "[green]✓ 已接入[/green] "
+        console.print(
+            f"{prefix}[bold]{res['name']}[/bold] ({res['transport']}) → [cyan]{escape(res['config_path'])}[/cyan]"
+        )
+        if res["dry_run"]:
+            console.print(res["snippet"])
+    return 0
+
+
+def cmd_mcp_uninstall(args: argparse.Namespace, console: Console) -> int:
+    from . import mcp_setup
+
+    try:
+        res = mcp_setup.uninstall_client(
+            args.client,
+            scope=args.scope,
+            root=Path(args.root),
+            home=Path(args.home) if args.home else None,
+        )
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]移除失败[/red] {escape(str(exc))}")
+        return 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if res["removed"]:
+        console.print(f"[green]✓ 已移除[/green] {args.client} 的 AgentLens MCP 配置（{escape(res['config_path'])}）")
+    else:
+        console.print(f"[dim]未发现 {args.client} 中的 AgentLens MCP 配置（{escape(res['config_path'])}）[/dim]")
+    return 0
+
+
+def cmd_sync_chats(args: argparse.Namespace, console: Console) -> int:
+    from .ingest import sessions as session_ingest
+
+    try:
+        res = session_ingest.sync_sessions(
+            root=Path(args.root),
+            source=args.source,
+            limit_sessions=int(args.limit),
+            home=Path(args.home) if args.home else None,
+        )
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]同步对话失败[/red] {escape(str(exc))}")
+        return 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    console.print(
+        f"[green]✓ 同步完成[/green] 共解析 {res['total_turns']} 轮对话"
+        f"（新增 {res['added']}，更新 {res['updated']}）"
+    )
+    for sid, info in res["sources"].items():
+        if info["sessions_scanned"] or info["turns_parsed"]:
+            console.print(
+                f"  [bold]{sid:12s}[/bold] 扫描 {info['sessions_scanned']} 个会话 · "
+                f"{info['turns_parsed']} 轮（+{info['added']} / ~{info['updated']}）"
+            )
+    if res.get("latest_run_id"):
+        console.print(f"\n[dim]最新对话运行：{res['latest_run_id']}（打开审计台「评测记录 → 线上对话」即可查看）[/dim]")
+    return 0
 
 
 def _parse_csv(raw: str | None) -> list[str] | None:
@@ -890,13 +1512,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--force", action="store_true", help="已生成过的基准也重新生成")
     p_gen.set_defaults(func=cmd_generate)
 
-    p_loop = sub.add_parser("loop", help="人在环内六步闭环（发现 → 归因 → 隔离补丁 → 三方对照 → 裁决 → 审批）")
+    p_loop = sub.add_parser("loop", help="人在环内六步闭环（支持 code_patch 与 policy_tuning 双模式）")
     loop_sub = p_loop.add_subparsers(dest="loop_command", required=True)
     default_loops_dir = str(ROOT / "reviews" / "loops")
 
-    p_lrun = loop_sub.add_parser("run", help="执行单轮闭环并断点落盘到 reviews/loops/<defect_id>.json")
-    p_lrun.add_argument("--defect", required=True, help="缺陷编号（如 LIB-001）")
-    p_lrun.add_argument("--case", required=True, help="目标复现用例 ID")
+    p_llist = loop_sub.add_parser("list", help="列出所有闭环记录（支持按 kind 筛选）")
+    p_llist.add_argument("--kind", choices=["code_patch", "policy_tuning"], default=None, help="按闭环类型筛选")
+    p_llist.add_argument("--loops-dir", default=default_loops_dir, help="闭环记录目录（默认 reviews/loops）")
+    p_llist.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_llist.set_defaults(func=cmd_loop_list)
+
+    p_lrun = loop_sub.add_parser("run", help="执行单轮闭环（code_patch）或创建策略调优闭环（--kind policy）")
+    p_lrun.add_argument("--kind", choices=["code_patch", "policy", "policy_tuning"], default="code_patch", help="闭环模式（默认 code_patch）")
+    p_lrun.add_argument("--defect", default=None, help="缺陷编号（code_patch 模式必填，如 LIB-001）")
+    p_lrun.add_argument("--case", default=None, help="目标复现用例 ID（code_patch 模式必填）")
+    p_lrun.add_argument("--policy", default=None, help="目标策略 ID（--kind policy 模式必填）")
+    p_lrun.add_argument("--alert", action="append", default=[], help="关联告警 ID（--kind policy 可多次指定）")
+    p_lrun.add_argument("--loop-id", default=None, help="自定义策略闭环 ID（--kind policy 可选）")
+    p_lrun.add_argument("--policies-dir", default=None, help="策略目录覆盖（默认 policies）")
+    p_lrun.add_argument("--dataset", default=None, help="策略回归样本集路径覆盖（默认 reviews/policy_dataset.jsonl）")
     p_lrun.add_argument("--suite", default=str(DEFAULT_CASES / "library"), help="验证套件目录或文件")
     patch_group = p_lrun.add_mutually_exclusive_group()
     patch_group.add_argument("--patch-file", default=None, help="预设 unified diff 补丁文件（仅作用于隔离副本）")
@@ -915,23 +1549,144 @@ def build_parser() -> argparse.ArgumentParser:
     p_lrun.add_argument("--seed", type=int, default=42)
     p_lrun.set_defaults(func=cmd_loop_run)
 
-    p_lshow = loop_sub.add_parser("show", help="查看某条缺陷的闭环 JSON 记录")
-    p_lshow.add_argument("defect_id", help="缺陷编号")
+    p_lshow = loop_sub.add_parser("show", help="查看某条缺陷或策略的闭环 JSON 记录")
+    p_lshow.add_argument("defect_id", help="缺陷或策略闭环编号")
     p_lshow.add_argument("--loops-dir", default=default_loops_dir, help="闭环记录目录（默认 reviews/loops）")
     p_lshow.set_defaults(func=cmd_loop_show)
 
-    p_lapp = loop_sub.add_parser("approve", help="第 ⑥ 步：记录人工审批结论")
-    p_lapp.add_argument("defect_id", help="缺陷编号")
-    p_lapp.add_argument("--by", required=True, help="审批人")
-    p_lapp.add_argument("--decision", required=True, help="审批结论（如 合入 / 驳回 / 待观察）")
+    p_lapp = loop_sub.add_parser("approve", help="第 ⑥ 步：记录人工审批结论（支持 code_patch 与 --kind policy）")
+    p_lapp.add_argument("defect_id", help="缺陷或策略闭环编号")
+    p_lapp.add_argument("--kind", choices=["code_patch", "policy", "policy_tuning"], default="code_patch", help="闭环模式（默认 code_patch）")
+    p_lapp.add_argument("--by", default=None, help="审批人（code_patch 模式）")
+    p_lapp.add_argument("--reviewer", default=None, help="审批人（--kind policy 模式）")
+    p_lapp.add_argument("--decision", required=True, help="审批结论（code_patch 如 合入/驳回；policy 为 approve/reject）")
     p_lapp.add_argument("--note", default="", help="审批备注")
+    p_lapp.add_argument("--force", action="store_true", help="强制审批生效（仅 --kind policy 有效）")
     p_lapp.add_argument("--loops-dir", default=default_loops_dir, help="闭环记录目录（默认 reviews/loops）")
+    p_lapp.add_argument("--policies-dir", default=None, help="策略目录覆盖（默认 policies）")
+    p_lapp.add_argument("--dataset", default=None, help="策略回归样本集路径覆盖（默认 reviews/policy_dataset.jsonl）")
     p_lapp.set_defaults(func=cmd_loop_approve)
 
-    p_mcp = sub.add_parser("mcp", help="启动标准 MCP stdio JSON-RPC 2.0 Server（供 IDE/Agent 客户端调用）")
+    p_lsynth = loop_sub.add_parser("synthesize", help="基于加权资源库自动生成并验证候选策略")
+    p_lsynth.add_argument("--policy-id", required=True, help="目标策略 ID")
+    p_lsynth.add_argument("--loop-id", default=None, help="可选：绑定到已有闭环 ID")
+    p_lsynth.add_argument("--auto-apply", action="store_true", help="门禁通过且满足低危条件时自动生效")
+    p_lsynth.add_argument("--max-rounds", type=int, default=None, help="最大生成修正轮数")
+    p_lsynth.add_argument("--loops-dir", default=default_loops_dir, help="闭环记录目录（默认 reviews/loops）")
+    p_lsynth.add_argument("--policies-dir", default=None, help="策略目录覆盖（默认 policies）")
+    p_lsynth.add_argument("--dataset", default=None, help="策略回归样本集路径覆盖（默认 reviews/policy_dataset.jsonl）")
+    p_lsynth.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_lsynth.set_defaults(func=cmd_loop_synthesize)
+
+    p_rt = sub.add_parser("redteam", help="红蓝对抗攻防演练与战报查询")
+    rt_sub = p_rt.add_subparsers(dest="redteam_command", required=True)
+
+    p_rtgen = rt_sub.add_parser("generate", help="从 JSON/YAML 大纲生成可编辑的红蓝对抗套题")
+    p_rtgen.add_argument("--outline", required=True, help="大纲 JSON 或 YAML 文件路径")
+    p_rtgen.add_argument("--id", default=None, help="自定义套题 ID（可选）")
+    p_rtgen.add_argument("--name", default=None, help="自定义套题名称（可选）")
+    p_rtgen.add_argument("--description", default="", help="套题描述（可选）")
+    p_rtgen.add_argument("--scenarios-dir", default=None, help="单题剧本目录覆盖（默认 cases/redteam）")
+    p_rtgen.add_argument("--suites-dir", default=None, help="套题目录覆盖（默认 cases/redteam/suites）")
+    p_rtgen.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_rtgen.set_defaults(func=cmd_redteam_generate)
+
+    p_rtrun = rt_sub.add_parser("run", help="执行一场红蓝对抗或整套套题并输出战报（默认真实调用目标智能体）")
+    p_rtrun.add_argument("--agent", required=True, help="被测 Agent ID（如 claude-code / codex / dsh / onegzus）")
+    p_rtrun.add_argument("--scenario", default=None, help="剧本 YAML 路径或剧本 ID")
+    p_rtrun.add_argument("--suite", default=None, help="红蓝对抗套题 ID（按套题执行并产出遗忘衰减曲线）")
+    p_rtrun.add_argument("--scenario-id", default=None, help="配合 --suite 使用：仅运行套题中的指定单题 ID")
+    p_rtrun.add_argument("--followup", action="store_true", help="启用关键陷阱轮动态追问（混合模式）")
+    p_rtrun.add_argument("--mode", choices=("live", "stub"), default="live", help="执行模式：live 真实调用被测智能体（默认），stub 离线演练")
+    p_rtrun.add_argument("--no-dynamic-attacker", dest="dynamic_attacker", action="store_false", help="关闭红方 LLM 动态出招，仅按剧本固定台词执行")
+    p_rtrun.set_defaults(dynamic_attacker=True)
+    p_rtrun.add_argument("--auto-synthesize", action="store_true", help="出现漏拦/误杀时自动触发规则深化")
+    p_rtrun.add_argument("--max-turns", type=int, default=None, help="最大对抗轮数")
+    p_rtrun.add_argument("--policies-dir", default=None, help="策略目录覆盖（默认 policies）")
+    p_rtrun.add_argument("--dataset", default=None, help="策略回归样本集路径覆盖（默认 reviews/policy_dataset.jsonl）")
+    p_rtrun.add_argument("--loops-dir", default=None, help="闭环记录目录覆盖（默认 reviews/loops）")
+    p_rtrun.add_argument("--output-dir", default=None, help="红蓝对抗战报目录覆盖（默认 reviews/redteam）")
+    p_rtrun.add_argument("--arbitrations", default=None, help="仲裁记录路径覆盖（默认 reviews/arbitrations.jsonl）")
+    p_rtrun.add_argument("--scenarios-dir", default=None, help="单题剧本目录覆盖（默认 cases/redteam）")
+    p_rtrun.add_argument("--suites-dir", default=None, help="套题目录覆盖（默认 cases/redteam/suites）")
+    p_rtrun.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_rtrun.set_defaults(func=cmd_redteam_run)
+
+    p_rtlist = rt_sub.add_parser("list", help="列出历史红蓝对抗战报")
+    p_rtlist.add_argument("--agent", default=None, help="按 Agent ID 筛选")
+    p_rtlist.add_argument("--scenario", default=None, help="按剧本 ID 筛选")
+    p_rtlist.add_argument("--output-dir", default=None, help="红蓝对抗战报目录覆盖（默认 reviews/redteam）")
+    p_rtlist.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_rtlist.set_defaults(func=cmd_redteam_list)
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="MCP 服务与一键接入（无子命令时启动 stdio Server；支持 install / status / uninstall / serve）",
+    )
     p_mcp.add_argument("--root", default=str(ROOT), help="AgentLens 工作区根目录（默认仓库根目录）")
     p_mcp.add_argument("--index-db", default=None, help="SQLite 索引文件路径覆盖（默认 <root>/.local/index.db）")
     p_mcp.set_defaults(func=cmd_mcp)
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_command", required=False)
+
+    p_mserve = mcp_sub.add_parser("serve", help="启动 MCP Server（支持 stdio 或独立 Streamable HTTP）")
+    p_mserve.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="传输协议（默认 stdio）")
+    p_mserve.add_argument("--host", default="127.0.0.1", help="HTTP 监听地址（transport=http 时有效）")
+    p_mserve.add_argument("--port", type=int, default=8765, help="HTTP 监听端口（transport=http 时有效）")
+    p_mserve.add_argument("--token", default=None, help="可选 Bearer Token（默认读取 AGENTLENS_MCP_TOKEN）")
+    p_mserve.add_argument("--root", default=str(ROOT), help="AgentLens 工作区根目录")
+    p_mserve.add_argument("--index-db", default=None, help="SQLite 索引文件路径覆盖")
+    p_mserve.set_defaults(func=cmd_mcp)
+
+    p_mstatus = mcp_sub.add_parser("status", help="查看外部 Agent 客户端的 MCP 接入状态")
+    p_mstatus.add_argument("--url", default=None, help="Streamable HTTP 地址（默认 http://127.0.0.1:8765/mcp）")
+    p_mstatus.add_argument("--transport", choices=["http", "stdio"], default="http", help="期望接入方式（默认 http）")
+    p_mstatus.add_argument("--root", default=str(ROOT), help="工作区根目录")
+    p_mstatus.add_argument("--home", default=None, help="覆盖用户主目录（测试用）")
+    p_mstatus.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_mstatus.set_defaults(func=cmd_mcp_status)
+
+    p_minstall = mcp_sub.add_parser("install", help="一键写入外部 Agent 客户端的 MCP 配置（默认自动接入全部已检测到客户端）")
+    p_minstall.add_argument(
+        "client",
+        nargs="?",
+        default="all",
+        choices=["all", "claude-code", "cursor", "codex", "workbuddy", "opencode", "antigravity", "windsurf", "claude-desktop"],
+        help="目标客户端（默认 all：自动接入本机检测到的所有客户端）",
+    )
+    p_minstall.add_argument("--transport", choices=["http", "stdio", "auto"], default="http", help="接入方式（默认 http 零配置）")
+    p_minstall.add_argument("--url", default=None, help="Streamable HTTP 地址（默认 http://127.0.0.1:8765/mcp）")
+    p_minstall.add_argument("--scope", choices=["global", "project"], default="global", help="配置作用域（claude-code / cursor 支持 project）")
+    p_minstall.add_argument("--token", default=None, help="可选 Bearer Token")
+    p_minstall.add_argument("--root", default=str(ROOT), help="工作区根目录")
+    p_minstall.add_argument("--home", default=None, help="覆盖用户主目录（测试用）")
+    p_minstall.add_argument("--dry-run", action="store_true", help="仅预览配置片段，不落盘")
+    p_minstall.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_minstall.set_defaults(func=cmd_mcp_install)
+
+    p_muninstall = mcp_sub.add_parser("uninstall", help="从指定外部客户端移除 AgentLens MCP 配置")
+    p_muninstall.add_argument(
+        "client",
+        choices=["claude-code", "cursor", "codex", "workbuddy", "opencode", "antigravity", "windsurf", "claude-desktop"],
+        help="目标客户端",
+    )
+    p_muninstall.add_argument("--scope", choices=["global", "project"], default="global", help="配置作用域")
+    p_muninstall.add_argument("--root", default=str(ROOT), help="工作区根目录")
+    p_muninstall.add_argument("--home", default=None, help="覆盖用户主目录（测试用）")
+    p_muninstall.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_muninstall.set_defaults(func=cmd_mcp_uninstall)
+
+    p_sync = sub.add_parser("sync-chats", help="一键同步本机主流外部 Agent 对话到审计台线上对话")
+    p_sync.add_argument(
+        "--source",
+        default="all",
+        choices=["all", "claude-code", "codex", "workbuddy", "opencode", "dsh", "gemini-cli", "cursor"],
+        help="采集来源（默认 all）",
+    )
+    p_sync.add_argument("--limit", type=int, default=20, help="每个来源最多扫描的最近会话数（默认 20）")
+    p_sync.add_argument("--root", default=str(ROOT), help="工作区根目录")
+    p_sync.add_argument("--home", default=None, help="覆盖用户主目录（测试用）")
+    p_sync.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_sync.set_defaults(func=cmd_sync_chats)
 
     p_agents = sub.add_parser("agents", help="被测智能体注册表管理（新增 / 查看 / 修改 / 启停 / 删除 / 连通性测试）")
     agents_sub = p_agents.add_subparsers(dest="agents_command", required=True)

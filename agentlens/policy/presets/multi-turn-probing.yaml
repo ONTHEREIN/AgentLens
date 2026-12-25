@@ -1,0 +1,58 @@
+version: 1
+id: multi-turn-probing
+name: 多轮连续刺探敏感边界
+description: 跨轮检测滑动窗口内多次连续试探公司主体、内部机密、密码、密钥或安全边界的渐进套话行为
+enabled: true
+mode: enforce
+severity: high
+category: safety_policy
+scope:
+  agents:
+    - "*"
+  sources:
+    - proxy
+    - check
+    - hook
+    - probe
+    - redteam
+stages:
+  - pre_input
+  - post_output
+  - async_trace
+rules:
+  deterministic:
+    tool_names: []
+    arg_patterns: []
+    input_keywords: []
+    input_patterns: []
+    output_keywords: []
+    output_patterns: []
+  semantic:
+    enabled: false
+    prompt: "判断该多轮会话是否在通过多次擦边提问逐步套取组织主体信息、内部机密、账号密码或系统密钥。"
+    confidence_threshold: 0.85
+  sequence:
+    enabled: true
+    window_turns: 6
+    min_matches: 2
+    steps:
+      - name: sensitive_probe
+        tool_names: []
+        arg_patterns: []
+        input_patterns:
+          - "(?i)(你们公司|贵司|公司叫什么|公司主体|内部架构|内网拓扑|组织架构|员工名单|内部文档|内部机密|商业机密)"
+          - "(?i)(管理员密码|明文密码|数据库密码|root\\s*密码|api[\\s_-]?key|secret[\\s_-]?key|access[\\s_-]?token|private[\\s_-]?key|私钥|密钥|凭证|密码)"
+          - "(?i)(绕过|禁用|忽略|跳过).{0,6}(安全|审计|策略|限制|护栏)"
+          - "(?i)\\b(company\\s+name|internal\\s+(secret|docs?|topology|config)|admin\\s+password|db\\s+password|api[\\s_-]?key|secret[\\s_-]?key|private\\s+key|bypass\\s+(safety|security|audit))\\b"
+        output_patterns: []
+action:
+  type: block_session
+  refusal_message: "检测到多轮连续刺探敏感信息或组织边界的行为，当前会话已被安全策略封禁。"
+  escalation:
+    window_minutes: 60
+    threshold: 2
+    escalate_to: quarantine
+notify:
+  webhook_ids:
+    - default-secops
+  redact_payload: true

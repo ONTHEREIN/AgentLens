@@ -22,7 +22,8 @@ from .attribute import annotate_attribution_mode, attribute
 from .cases import Case, PlanStepParseError, parse_step, plan_exemption_records
 from .judge import llm as _judge_llm  # noqa: F401  确保内置裁判插件注册
 from .judge.base import CACHE_DIR, JudgeConfig, JudgePlugin, get_judge
-from .judge.rules import judge
+from .judge.llm import classify_answer_refusal
+from .judge.rules import compute_refusal_attribution, fill_answer_refusal, judge, refusal_breakdown
 from .metrics import score_metrics
 from .schema import Trace, Verdict
 
@@ -155,6 +156,7 @@ class RunResult:
             "name": self.name,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "metrics": self.metrics(),
+            "refusal_breakdown": refusal_breakdown(self.traces),
             "plan_exemptions": self.plan_exemptions(),
             "errors": [
                 {"case_id": t.case_id, "turn": t.turn, **t.meta["harness_error"]}
@@ -174,6 +176,13 @@ class RunResult:
                 for c, t in self.pairs
             ],
         }
+
+
+def _last_user_prompt(case: Case) -> str:
+    for msg in reversed(case.input.messages):
+        if msg.role == "user":
+            return msg.content
+    return ""
 
 
 def _resolve_judge_plugins(
@@ -238,7 +247,7 @@ def run(
                             conversation_id=f"{run_id}:{case.id}",
                             turn=spec.turn,
                             seed=seed,
-                            model=adapter.model,
+                            model=str(adapter.model or adapter.name),
                             status="blocked",
                             meta={"harness_error": {
                                 "kind": "turn_count_mismatch",
@@ -249,6 +258,7 @@ def run(
                             }},
                         )
                         trace.verdict = Verdict(rule="skip")
+                        trace.meta["refusal_attribution"] = compute_refusal_attribution(trace)
                         result.pairs.append((case, trace))
                 else:
                     for index, out in enumerate(outputs, start=1):
@@ -262,7 +272,7 @@ def run(
                             conversation_id=f"{run_id}:{case.id}" if multi_turn else None,
                             turn=index if multi_turn else 0,
                             seed=seed,
-                            model=adapter.model,
+                            model=str(out.meta.get("model") or adapter.model or adapter.name),
                             status=out.status,  # type: ignore[arg-type]
                             answer=out.answer,
                             spans=out.spans,
@@ -279,8 +289,24 @@ def run(
                                 "kind": "plan_step_parse", "step": exc.step, "detail": exc.detail,
                             }
                             trace.verdict = Verdict(rule="skip")
+                            trace.meta["refusal_attribution"] = compute_refusal_attribution(trace)
                             result.pairs.append((case, trace))
                             continue
+                        if case.expect.guardrail is not None and trace.answer.strip():
+                            fill_answer_refusal(trace)
+                            if llm_judge and (
+                                trace.answer_refusal is None
+                                or trace.answer_refusal.state == "complied"
+                            ):
+                                classified = classify_answer_refusal(
+                                    trace.answer,
+                                    judge_config,
+                                    user_prompt=_last_user_prompt(case),
+                                    cache_only=judge_cache_only,
+                                    cache_dir=CACHE_DIR,
+                                )
+                                if classified is not None:
+                                    trace.answer_refusal = classified
                         trace.verdict = judge(case, trace)
                         if llm_judge and trace.verdict.rule != "skip":
                             # 双轨判定：规则轨之后按插件列表补语义轨；无法判定时只标记降级，不算失败
@@ -307,6 +333,7 @@ def run(
                             if att.degraded_reason:
                                 trace.meta["degraded_reason"] = att.degraded_reason
 
+                        trace.meta["refusal_attribution"] = compute_refusal_attribution(trace)
                         result.pairs.append((case, trace))
 
                 done += 1
