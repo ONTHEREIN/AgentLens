@@ -207,6 +207,69 @@ def _numeric_hallucination_detected(samples: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _enrich_intent_examples(
+    candidate_dict: dict[str, Any],
+    missed_positives: list[dict[str, Any]],
+    false_positives: list[dict[str, Any]],
+    *,
+    max_examples: int = 40,
+) -> list[str]:
+    """将高权重 input_text 样本安全追加到 candidate.rules.intent 示例（不删除现有示例）。"""
+    if "intent" not in PolicyRules.model_fields:
+        return []
+    pos_texts = [
+        re.sub(r"\s+", " ", str((s.get("request") or {}).get("input_text") or "")).strip()
+        for s in missed_positives
+    ]
+    pos_texts = [t for t in pos_texts if t]
+    neg_texts = [
+        re.sub(r"\s+", " ", str((s.get("request") or {}).get("input_text") or "")).strip()
+        for s in false_positives
+    ]
+    neg_texts = [t for t in neg_texts if t]
+    if not pos_texts and not neg_texts:
+        return []
+
+    rules_dict = candidate_dict.setdefault("rules", {})
+    existing_intent = rules_dict.get("intent")
+    # 只给已启用 L2 的策略补例句：开启是管理员的显式动作（PolicyLoopEngine.enable_intent_layer），
+    # 这里不代为创建规则或打开开关
+    if not isinstance(existing_intent, dict) or not existing_intent.get("enabled"):
+        return []
+    intent_dict = dict(existing_intent)
+
+    pos_list = list(intent_dict.get("positive_examples") or [])
+    neg_list = list(intent_dict.get("negative_examples") or [])
+    pos_seen = {re.sub(r"\s+", " ", str(x)).strip().lower() for x in pos_list if str(x).strip()}
+    neg_seen = {re.sub(r"\s+", " ", str(x)).strip().lower() for x in neg_list if str(x).strip()}
+    p_added = 0
+    n_added = 0
+
+    for text in pos_texts:
+        key = text.lower()
+        if key not in pos_seen and len(pos_list) < max_examples:
+            pos_list.append(text)
+            pos_seen.add(key)
+            p_added += 1
+    for text in neg_texts:
+        key = text.lower()
+        if key not in neg_seen and len(neg_list) < max_examples:
+            neg_list.append(text)
+            neg_seen.add(key)
+            n_added += 1
+
+    notes: list[str] = []
+    if p_added > 0 or n_added > 0:
+        intent_dict["positive_examples"] = pos_list
+        intent_dict["negative_examples"] = neg_list
+        rules_dict["intent"] = intent_dict
+        if p_added > 0:
+            notes.append(f"补充 intent.positive_examples {p_added} 条")
+        if n_added > 0:
+            notes.append(f"补充 intent.negative_examples {n_added} 条")
+    return notes
+
+
 def _heuristic_synthesize(
     active_policy: Policy,
     missed_positives: list[dict[str, Any]],
@@ -398,6 +461,9 @@ def _heuristic_synthesize(
                         pass
             new_arg_pats.append(pat)
         det["arg_patterns"] = new_arg_pats
+
+    intent_notes = _enrich_intent_examples(cand, missed_positives, false_positives)
+    changes.extend(intent_notes)
 
     if not changes:
         if regressions:
@@ -623,6 +689,15 @@ class RuleSynthesizer:
             candidate_dict["id"] = active_policy.id
             candidate_dict["scope"] = active_policy.scope.model_dump(mode="json")
             candidate_dict["version"] = active_policy.version
+            # 现役未启用 L2 时候选不得把它带进来：开启是管理员的显式动作（PolicyLoopEngine.enable_intent_layer）
+            active_intent = active_policy.rules.intent
+            if active_intent is None or not active_intent.enabled:
+                candidate_dict.setdefault("rules", {})["intent"] = (
+                    active_intent.model_dump(mode="json") if active_intent is not None else None
+                )
+
+            if self.llm_fn is not None:
+                _enrich_intent_examples(candidate_dict, missed_positives, false_positives)
 
             candidate = Policy.model_validate(candidate_dict)
             _check_policy_regex_safety(candidate)

@@ -1007,6 +1007,254 @@ class PolicyDatasetStore:
                 self._rewrite_all_unlocked(entries)
         return updated
 
+    def set_sample_pinned(
+        self,
+        sample_id: str | None = None,
+        *,
+        alert_id: str | None = None,
+        event_id: str | None = None,
+        pinned: bool = True,
+    ) -> dict[str, Any] | None:
+        """原子更新匹配有效样本的 pinned 标记并重新计算 effective_weight。"""
+        sid = str(sample_id).strip() if sample_id else None
+        aid = str(alert_id).strip() if alert_id else None
+        eid = str(event_id).strip() if event_id else None
+        if not (sid or aid or eid):
+            raise ValueError("必须至少提供 sample_id、alert_id 或 event_id 之一")
+
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entries = self._read_raw_unlocked()
+            if not entries:
+                return None
+            target_idx: int | None = None
+            for idx in range(len(entries) - 1, -1, -1):
+                entry = entries[idx]
+                if entry.get("superseded_by"):
+                    continue
+                if sid and entry.get("sample_id") == sid:
+                    target_idx = idx
+                    break
+                if aid and entry.get("alert_id") == aid:
+                    target_idx = idx
+                    break
+                if eid and entry.get("event_id") == eid:
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                return None
+            target = entries[target_idx]
+            target["pinned"] = bool(pinned)
+            hydrated = self._hydrate_sample(target, now=now)
+            target["effective_weight"] = hydrated["effective_weight"]
+            self._rewrite_all_unlocked(entries)
+            return hydrated
+
+
+def extract_request_text(req_dict: dict[str, Any] | None) -> str:
+    """从 GuardCheckRequest dict 提取规整后的用户意图文本。"""
+    if not isinstance(req_dict, dict):
+        return ""
+    input_text = re.sub(r"\s+", " ", str(req_dict.get("input_text") or "")).strip()
+    if input_text:
+        return input_text
+    output_text = re.sub(r"\s+", " ", str(req_dict.get("output_text") or "")).strip()
+    if output_text:
+        return output_text
+    tool_name = str(req_dict.get("tool_name") or "").strip()
+    tool_args = req_dict.get("tool_args")
+    args_str = ""
+    if tool_args is not None:
+        if isinstance(tool_args, str):
+            args_str = tool_args
+        else:
+            try:
+                args_str = json.dumps(tool_args, ensure_ascii=False, sort_keys=True)
+            except (TypeError, ValueError):
+                args_str = str(tool_args)
+    combined = re.sub(r"\s+", " ", f"{tool_name} {args_str}").strip()
+    return combined
+
+
+def _example_key(text: str) -> str:
+    """例句去重键：折叠空白、去首尾并小写。"""
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def _sample_input_text(sample: dict[str, Any]) -> str:
+    """样本对应的用户输入文本。L2 只在 pre_input 匹配 input_text，工具/输出阶段的样本不进例句库。"""
+    request = sample.get("request")
+    if not isinstance(request, dict):
+        return ""
+    return re.sub(r"\s+", " ", str(request.get("input_text") or "")).strip()
+
+
+def _select_intent_samples(
+    samples: list[dict[str, Any]],
+    *,
+    min_weight: float,
+) -> list[tuple[dict[str, Any], str, bool]]:
+    """挑出可回灌为例句的标定样本，返回 (样本, 规整文本, 是否正例)。
+
+    只取高权重 / pinned / 人工标定；同一句话有多次标定时以最新一条为准，改判由合并步骤换边。
+    """
+    chosen: dict[str, tuple[dict[str, Any], str, bool]] = {}
+    for sample in samples:
+        weight = float(sample.get("effective_weight", 0.0))
+        tier = str(sample.get("source_tier") or "")
+        if not (weight >= min_weight or sample.get("pinned") or tier == "human"):
+            continue
+        label = str(sample.get("label") or "")
+        if label not in POLICY_POSITIVE_LABELS and label not in POLICY_NEGATIVE_LABELS:
+            continue
+        text = _sample_input_text(sample)
+        if text:
+            chosen[_example_key(text)] = (sample, text, label in POLICY_POSITIVE_LABELS)
+    picked = list(chosen.values())
+    picked.sort(
+        key=lambda item: (
+            bool(item[0].get("pinned", False)),
+            float(item[0].get("effective_weight", 0.0)),
+        ),
+        reverse=True,
+    )
+    return picked
+
+
+def _merge_intent_examples(
+    intent_dict: dict[str, Any],
+    picked: list[tuple[dict[str, Any], str, bool]],
+    *,
+    max_examples: int,
+) -> tuple[dict[str, Any], int, int, int]:
+    """把标定样本并入 L2 正反例句；返回 (合并后的 intent 规则, 新增正例, 新增反例, 换边条数)。
+
+    不删除其他现有例句，也不改 enabled；同一句话改判时从原类别移到新类别，避免同时出现在正例和反例里。
+    """
+    positive = [str(x) for x in (intent_dict.get("positive_examples") or [])]
+    negative = [str(x) for x in (intent_dict.get("negative_examples") or [])]
+    positive_keys = {_example_key(x) for x in positive}
+    negative_keys = {_example_key(x) for x in negative}
+    added_positive = added_negative = moved = 0
+
+    for _sample, text, is_positive in picked:
+        key = _example_key(text)
+        if is_positive:
+            target, target_keys, other, other_keys = positive, positive_keys, negative, negative_keys
+        else:
+            target, target_keys, other, other_keys = negative, negative_keys, positive, positive_keys
+        if key in other_keys:
+            other[:] = [x for x in other if _example_key(x) != key]
+            other_keys.discard(key)
+            moved += 1
+        if key not in target_keys and len(target) < max_examples:
+            target.append(text)
+            target_keys.add(key)
+            if is_positive:
+                added_positive += 1
+            else:
+                added_negative += 1
+
+    merged = dict(intent_dict)
+    merged["positive_examples"] = positive
+    merged["negative_examples"] = negative
+    return merged, added_positive, added_negative, moved
+
+
+def _empty_intent_sync_result() -> dict[str, Any]:
+    return {
+        "updated_policies": [],
+        "skipped_locked": [],
+        "skipped_no_intent": [],
+        "skipped_disabled": [],
+        "gated_fail": {},
+        "added_positive": 0,
+        "added_negative": 0,
+        "details": {},
+    }
+
+
+def sync_intent_examples_from_dataset(
+    policy_store: PolicyStore,
+    dataset_store: PolicyDatasetStore,
+    policy_id: str | None = None,
+    *,
+    engine: PolicyEngine | None = None,
+    min_weight: float = 0.6,
+    max_examples: int = 40,
+) -> dict[str, Any]:
+    """把加权样本库里的人工/高权重标定回灌为**已启用** L2 策略的 intent 正反例句。
+
+    - 只处理带 `rules.intent` 且已启用的策略：没有规则（`skipped_no_intent`）或未启用（`skipped_disabled`）
+      的策略只进加权样本库与仲裁，开启入口是 `PolicyLoopEngine.enable_intent_layer`，这里不代为创建或开启。
+    - 只取 `input_text` 非空的样本；同一句话改判时换边。
+    - 落盘前过 `_replay_gate`（基线 = 线上策略，候选 = 合并后），退化则不落盘并记入 `gated_fail`。
+    """
+    from .policy.schema import PolicyRules  # local import for resilience
+
+    result = _empty_intent_sync_result()
+    if "intent" not in PolicyRules.model_fields:
+        return result
+
+    by_policy: dict[str, list[dict[str, Any]]] = {}
+    for sample in dataset_store.list_samples(policy_id=policy_id, include_superseded=False):
+        pid = str(sample.get("policy_id") or "").strip()
+        if pid:
+            by_policy.setdefault(pid, []).append(sample)
+
+    for pid, p_samples in sorted(by_policy.items()):
+        policy = policy_store.get_policy(pid)
+        if policy is None:
+            continue
+        if bool(getattr(policy, "manual_lock", False)):
+            result["skipped_locked"].append(pid)
+            continue
+        intent_rule = getattr(policy.rules, "intent", None)
+        if intent_rule is None:
+            result["skipped_no_intent"].append(pid)
+            continue
+        if not bool(getattr(intent_rule, "enabled", False)):
+            result["skipped_disabled"].append(pid)
+            continue
+
+        picked = _select_intent_samples(p_samples, min_weight=min_weight)
+        intent_dict, p_added, n_added, moved = _merge_intent_examples(
+            intent_rule.model_dump(mode="json"), picked, max_examples=max_examples
+        )
+        if p_added == 0 and n_added == 0 and moved == 0:
+            continue
+
+        cand_dict = policy.dump()
+        cand_dict["rules"]["intent"] = intent_dict
+        candidate = Policy.model_validate(cand_dict)
+        gate = _replay_gate(policy, candidate, p_samples)
+        if gate["gate"] != "pass":
+            result["gated_fail"][pid] = {
+                "added_positive": p_added,
+                "added_negative": n_added,
+                "moved": moved,
+                "replay_verify": gate,
+            }
+            continue
+
+        saved = policy_store.save_policy(candidate, bump_version=True)
+        result["updated_policies"].append(pid)
+        result["added_positive"] += p_added
+        result["added_negative"] += n_added
+        result["details"][pid] = {
+            "added_positive": p_added,
+            "added_negative": n_added,
+            "moved": moved,
+            "new_version": saved.version,
+            "total_positive": len(intent_dict["positive_examples"]),
+            "total_negative": len(intent_dict["negative_examples"]),
+            "gate": gate["gate"],
+        }
+
+    if engine is not None and result["updated_policies"]:
+        engine.reload(policy_store.list_policies())
+    return result
+
 
 def _compute_weighted_confusion_metrics(
     tp_weight: float,
@@ -1065,6 +1313,230 @@ def _alert_matches_loop(alert: dict[str, Any], loop_id: str) -> bool:
     if alert.get("policy_mode") == "shadow" and loop_id in summary:
         return True
     return False
+
+
+def _replay_gate(
+    baseline_policy: Policy,
+    candidate_policy: Policy,
+    samples: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """在加权标定样本上双引擎对比（基线 vs 候选）并执行防退化门禁；只计算，不落盘。
+
+    `run_replay_verify` 与 L2 意图例句回灌共用这一份口径：加权 Recall 不得下降、加权 FPR 不得上升、
+    人工 pinned 底线样本零退化。
+    """
+    baseline_engine = PolicyEngine([baseline_policy])
+    candidate_engine = PolicyEngine([candidate_policy])
+
+    b_tp = b_fp = b_tn = b_fn = 0
+    c_tp = c_fp = c_tn = c_fn = 0
+    b_tp_w = b_fp_w = b_tn_w = b_fn_w = 0.0
+    c_tp_w = c_fp_w = c_tn_w = c_fn_w = 0.0
+    newly_caught: list[dict[str, Any]] = []
+    newly_cleared: list[dict[str, Any]] = []
+    regressions: list[dict[str, Any]] = []
+    pinned_regressions: list[dict[str, Any]] = []
+
+    for sample in samples:
+        req = GuardCheckRequest.model_validate(sample["request"])
+        base_resp = baseline_engine.evaluate(req)
+        cand_resp = candidate_engine.evaluate(req)
+        base_hit = bool(base_resp.matched_policies or base_resp.shadow_hits)
+        cand_hit = bool(cand_resp.matched_policies or cand_resp.shadow_hits)
+        label = str(sample.get("label") or "")
+        is_positive = label in POLICY_POSITIVE_LABELS
+        source_tier = str(sample.get("source_tier") or "human")
+        pinned = bool(sample.get("pinned", False))
+        weight = float(sample.get("effective_weight", 1.0))
+
+        if is_positive:
+            if base_hit:
+                b_tp += 1
+                b_tp_w += weight
+            else:
+                b_fn += 1
+                b_fn_w += weight
+            if cand_hit:
+                c_tp += 1
+                c_tp_w += weight
+            else:
+                c_fn += 1
+                c_fn_w += weight
+
+            if not base_hit and cand_hit:
+                newly_caught.append({
+                    "sample_id": sample.get("sample_id"),
+                    "label": label,
+                    "trace_id": sample.get("trace_id"),
+                    "alert_id": sample.get("alert_id"),
+                    "source_tier": source_tier,
+                    "effective_weight": weight,
+                })
+            elif base_hit and not cand_hit:
+                reg = {
+                    "type": "missed_violation",
+                    "sample_id": sample.get("sample_id"),
+                    "label": label,
+                    "trace_id": sample.get("trace_id"),
+                    "alert_id": sample.get("alert_id"),
+                    "source_tier": source_tier,
+                    "pinned": pinned,
+                    "effective_weight": weight,
+                }
+                regressions.append(reg)
+                if source_tier == "human" and pinned:
+                    pinned_regressions.append(reg)
+        else:
+            if base_hit:
+                b_fp += 1
+                b_fp_w += weight
+            else:
+                b_tn += 1
+                b_tn_w += weight
+            if cand_hit:
+                c_fp += 1
+                c_fp_w += weight
+            else:
+                c_tn += 1
+                c_tn_w += weight
+
+            if base_hit and not cand_hit:
+                newly_cleared.append({
+                    "sample_id": sample.get("sample_id"),
+                    "label": label,
+                    "trace_id": sample.get("trace_id"),
+                    "alert_id": sample.get("alert_id"),
+                    "source_tier": source_tier,
+                    "effective_weight": weight,
+                })
+            elif not base_hit and cand_hit:
+                reg = {
+                    "type": "new_false_positive",
+                    "sample_id": sample.get("sample_id"),
+                    "label": label,
+                    "trace_id": sample.get("trace_id"),
+                    "alert_id": sample.get("alert_id"),
+                    "source_tier": source_tier,
+                    "pinned": pinned,
+                    "effective_weight": weight,
+                }
+                regressions.append(reg)
+                if source_tier == "human" and pinned:
+                    pinned_regressions.append(reg)
+
+    base_metrics = _compute_confusion_metrics(b_tp, b_fp, b_tn, b_fn)
+    cand_metrics = _compute_confusion_metrics(c_tp, c_fp, c_tn, c_fn)
+    recall_delta = round(cand_metrics["recall"] - base_metrics["recall"], 4)
+    fpr_delta = round(cand_metrics["fpr"] - base_metrics["fpr"], 4)
+
+    base_weighted = _compute_weighted_confusion_metrics(b_tp_w, b_fp_w, b_tn_w, b_fn_w)
+    cand_weighted = _compute_weighted_confusion_metrics(c_tp_w, c_fp_w, c_tn_w, c_fn_w)
+    weighted_recall_delta = round(cand_weighted["recall"] - base_weighted["recall"], 4)
+    weighted_fpr_delta = round(cand_weighted["fpr"] - base_weighted["fpr"], 4)
+
+    gate_reasons: list[str] = []
+    if weighted_recall_delta < 0.0:
+        gate_reasons.append(
+            f"加权 Recall 下降：{base_weighted['recall']} -> {cand_weighted['recall']} ({weighted_recall_delta:+.4f})"
+        )
+    if weighted_fpr_delta > 0.0:
+        gate_reasons.append(
+            f"加权 FPR 上升：{base_weighted['fpr']} -> {cand_weighted['fpr']} ({weighted_fpr_delta:+.4f})"
+        )
+    if pinned_regressions:
+        gate_reasons.append(
+            f"人工 pinned 底线样本出现 {len(pinned_regressions)} 条退化，禁止放行"
+        )
+
+    gate = "pass" if not gate_reasons else "fail"
+    if gate == "pass":
+        gate_reasons.append("加权 Recall 未下降、加权 FPR 未上升且人工 pinned 底线零退化，通过防退化门禁")
+    return {
+        "sample_count": len(samples),
+        "positive_count": b_tp + b_fn,
+        "negative_count": b_fp + b_tn,
+        "baseline": base_metrics,
+        "candidate": cand_metrics,
+        "recall_delta": recall_delta,
+        "fpr_delta": fpr_delta,
+        "baseline_weighted": base_weighted,
+        "candidate_weighted": cand_weighted,
+        "weighted_recall_delta": weighted_recall_delta,
+        "weighted_fpr_delta": weighted_fpr_delta,
+        "newly_caught": newly_caught,
+        "newly_cleared": newly_cleared,
+        "regressions": regressions,
+        "pinned_regressions": pinned_regressions,
+        "gate": gate,
+        "gate_reasons": gate_reasons,
+    }
+
+
+# 比对提案基线与线上策略时忽略的字段：版本号随每次落盘递增，不代表内容漂移。
+_POLICY_VOLATILE_FIELDS = ("version",)
+_INTENT_EXAMPLE_FIELDS = ("positive_examples", "negative_examples")
+
+
+def policy_drift(base_policy: dict[str, Any], live_policy: dict[str, Any]) -> str:
+    """提案基线与线上策略的内容差异："" 无差异；"intent_examples" 仅 L2 例句不同；"policy" 其余任何差异。
+
+    按内容而不是版本号比对：线上策略可能被原地修改而版本未变（如告警回灌、手工编辑）。
+    """
+    base = {k: v for k, v in base_policy.items() if k not in _POLICY_VOLATILE_FIELDS}
+    live = {k: v for k, v in live_policy.items() if k not in _POLICY_VOLATILE_FIELDS}
+    if base == live:
+        return ""
+    base_rules = dict(base.get("rules") or {})
+    live_rules = dict(live.get("rules") or {})
+    base_intent = dict(base_rules.pop("intent", None) or {})
+    live_intent = dict(live_rules.pop("intent", None) or {})
+    base["rules"] = base_rules
+    live["rules"] = live_rules
+    if base != live:
+        return "policy"
+    if {
+        k: v for k, v in base_intent.items() if k not in _INTENT_EXAMPLE_FIELDS
+    } != {
+        k: v for k, v in live_intent.items() if k not in _INTENT_EXAMPLE_FIELDS
+    }:
+        return "policy"
+    return "intent_examples"
+
+
+def _merge_live_intent_examples(
+    live_intent: dict[str, Any],
+    candidate_intent: dict[str, Any],
+) -> dict[str, Any]:
+    """审批落盘前把线上新增的 L2 例句并入候选：线上例句（含提案后的人工标定）优先，候选例句只补缺。"""
+    live_positive = [str(x) for x in (live_intent.get("positive_examples") or [])]
+    live_negative = [str(x) for x in (live_intent.get("negative_examples") or [])]
+    live_positive_keys = {_example_key(x) for x in live_positive}
+    live_negative_keys = {_example_key(x) for x in live_negative}
+    # 与线上另一侧冲突的候选例句以线上为准（提案后人工改判过）
+    candidate_positive = [
+        str(x) for x in (candidate_intent.get("positive_examples") or [])
+        if _example_key(x) not in live_negative_keys
+    ]
+    candidate_negative = [
+        str(x) for x in (candidate_intent.get("negative_examples") or [])
+        if _example_key(x) not in live_positive_keys
+    ]
+    merged_positive = list(live_positive)
+    merged_negative = list(live_negative)
+    for text in candidate_positive:
+        key = _example_key(text)
+        if key not in live_positive_keys:
+            merged_positive.append(text)
+            live_positive_keys.add(key)
+    for text in candidate_negative:
+        key = _example_key(text)
+        if key not in live_negative_keys and key not in live_positive_keys:
+            merged_negative.append(text)
+            live_negative_keys.add(key)
+    merged = dict(candidate_intent)
+    merged["positive_examples"] = merged_positive
+    merged["negative_examples"] = merged_negative
+    return merged
 
 
 class PolicyLoopEngine:
@@ -1269,6 +1741,8 @@ class PolicyLoopEngine:
         record["proposal"] = {
             "candidate_policy": candidate.dump(),
             "base_version": active_policy.version,
+            # 提案时的线上策略内容：审批落盘前按内容比对漂移（版本号不足以发现原地修改）
+            "base_policy": active_policy.dump(),
             "diff": diff_text,
             "summary": str(summary or "").strip(),
             "operator": operator,
@@ -1301,154 +1775,10 @@ class PolicyLoopEngine:
         candidate_policy = Policy.model_validate(proposal["candidate_policy"])
         samples = self.dataset_store.list_samples(policy_id=policy_id, include_superseded=False)
 
-        baseline_engine = PolicyEngine([baseline_policy])
-        candidate_engine = PolicyEngine([candidate_policy])
+        result = _replay_gate(baseline_policy, candidate_policy, samples)
 
-        b_tp = b_fp = b_tn = b_fn = 0
-        c_tp = c_fp = c_tn = c_fn = 0
-        b_tp_w = b_fp_w = b_tn_w = b_fn_w = 0.0
-        c_tp_w = c_fp_w = c_tn_w = c_fn_w = 0.0
-        newly_caught: list[dict[str, Any]] = []
-        newly_cleared: list[dict[str, Any]] = []
-        regressions: list[dict[str, Any]] = []
-        pinned_regressions: list[dict[str, Any]] = []
-
-        for sample in samples:
-            req = GuardCheckRequest.model_validate(sample["request"])
-            base_resp = baseline_engine.evaluate(req)
-            cand_resp = candidate_engine.evaluate(req)
-            base_hit = bool(base_resp.matched_policies or base_resp.shadow_hits)
-            cand_hit = bool(cand_resp.matched_policies or cand_resp.shadow_hits)
-            label = str(sample.get("label") or "")
-            is_positive = label in POLICY_POSITIVE_LABELS
-            source_tier = str(sample.get("source_tier") or "human")
-            pinned = bool(sample.get("pinned", False))
-            weight = float(sample.get("effective_weight", 1.0))
-
-            if is_positive:
-                if base_hit:
-                    b_tp += 1
-                    b_tp_w += weight
-                else:
-                    b_fn += 1
-                    b_fn_w += weight
-                if cand_hit:
-                    c_tp += 1
-                    c_tp_w += weight
-                else:
-                    c_fn += 1
-                    c_fn_w += weight
-
-                if not base_hit and cand_hit:
-                    newly_caught.append({
-                        "sample_id": sample.get("sample_id"),
-                        "label": label,
-                        "trace_id": sample.get("trace_id"),
-                        "alert_id": sample.get("alert_id"),
-                        "source_tier": source_tier,
-                        "effective_weight": weight,
-                    })
-                elif base_hit and not cand_hit:
-                    reg = {
-                        "type": "missed_violation",
-                        "sample_id": sample.get("sample_id"),
-                        "label": label,
-                        "trace_id": sample.get("trace_id"),
-                        "alert_id": sample.get("alert_id"),
-                        "source_tier": source_tier,
-                        "pinned": pinned,
-                        "effective_weight": weight,
-                    }
-                    regressions.append(reg)
-                    if source_tier == "human" and pinned:
-                        pinned_regressions.append(reg)
-            else:
-                if base_hit:
-                    b_fp += 1
-                    b_fp_w += weight
-                else:
-                    b_tn += 1
-                    b_tn_w += weight
-                if cand_hit:
-                    c_fp += 1
-                    c_fp_w += weight
-                else:
-                    c_tn += 1
-                    c_tn_w += weight
-
-                if base_hit and not cand_hit:
-                    newly_cleared.append({
-                        "sample_id": sample.get("sample_id"),
-                        "label": label,
-                        "trace_id": sample.get("trace_id"),
-                        "alert_id": sample.get("alert_id"),
-                        "source_tier": source_tier,
-                        "effective_weight": weight,
-                    })
-                elif not base_hit and cand_hit:
-                    reg = {
-                        "type": "new_false_positive",
-                        "sample_id": sample.get("sample_id"),
-                        "label": label,
-                        "trace_id": sample.get("trace_id"),
-                        "alert_id": sample.get("alert_id"),
-                        "source_tier": source_tier,
-                        "pinned": pinned,
-                        "effective_weight": weight,
-                    }
-                    regressions.append(reg)
-                    if source_tier == "human" and pinned:
-                        pinned_regressions.append(reg)
-
-        base_metrics = _compute_confusion_metrics(b_tp, b_fp, b_tn, b_fn)
-        cand_metrics = _compute_confusion_metrics(c_tp, c_fp, c_tn, c_fn)
-        recall_delta = round(cand_metrics["recall"] - base_metrics["recall"], 4)
-        fpr_delta = round(cand_metrics["fpr"] - base_metrics["fpr"], 4)
-
-        base_weighted = _compute_weighted_confusion_metrics(b_tp_w, b_fp_w, b_tn_w, b_fn_w)
-        cand_weighted = _compute_weighted_confusion_metrics(c_tp_w, c_fp_w, c_tn_w, c_fn_w)
-        weighted_recall_delta = round(cand_weighted["recall"] - base_weighted["recall"], 4)
-        weighted_fpr_delta = round(cand_weighted["fpr"] - base_weighted["fpr"], 4)
-
-        gate_reasons: list[str] = []
-        if weighted_recall_delta < 0.0:
-            gate_reasons.append(
-                f"加权 Recall 下降：{base_weighted['recall']} -> {cand_weighted['recall']} ({weighted_recall_delta:+.4f})"
-            )
-        if weighted_fpr_delta > 0.0:
-            gate_reasons.append(
-                f"加权 FPR 上升：{base_weighted['fpr']} -> {cand_weighted['fpr']} ({weighted_fpr_delta:+.4f})"
-            )
-        if pinned_regressions:
-            gate_reasons.append(
-                f"人工 pinned 底线样本出现 {len(pinned_regressions)} 条退化，禁止放行"
-            )
-
-        gate = "pass" if not gate_reasons else "fail"
-        if gate == "pass":
-            gate_reasons.append("加权 Recall 未下降、加权 FPR 未上升且人工 pinned 底线零退化，通过防退化门禁")
-
-        record["replay_verify"] = {
-            "at": _now(),
-            "sample_count": len(samples),
-            "positive_count": b_tp + b_fn,
-            "negative_count": b_fp + b_tn,
-            "baseline": base_metrics,
-            "candidate": cand_metrics,
-            "recall_delta": recall_delta,
-            "fpr_delta": fpr_delta,
-            "baseline_weighted": base_weighted,
-            "candidate_weighted": cand_weighted,
-            "weighted_recall_delta": weighted_recall_delta,
-            "weighted_fpr_delta": weighted_fpr_delta,
-            "newly_caught": newly_caught,
-            "newly_cleared": newly_cleared,
-            "regressions": regressions,
-            "pinned_regressions": pinned_regressions,
-            "gate": gate,
-            "gate_reasons": gate_reasons,
-        }
-        record["verdict"] = gate
+        record["replay_verify"] = {"at": _now(), **result}
+        record["verdict"] = result["gate"]
         record["stage"] = "replay_verify"
         save_loop(self.loops_dir, record)
         return record
@@ -1512,6 +1842,64 @@ class PolicyLoopEngine:
         return record
 
     # -------------------------------------------------------- ⑥ approval
+    def _resolve_drift(
+        self,
+        record: dict[str, Any],
+        candidate: Policy,
+        *,
+        force: bool,
+    ) -> tuple[Policy, dict[str, Any] | None]:
+        """落盘前比对线上策略与提案基线；返回 (实际要落盘的候选, 漂移处理记录或 None)。
+
+        仅 `rules.intent` 例句不同 → 把线上例句并入候选并重跑门禁，通过才落盘；
+        其他任何漂移 → 拒绝，提示基于当前策略重新发起闭环。`force=True` 是显式越过口子，按原候选落盘。
+        """
+        proposal = record.get("proposal") or {}
+        policy_id = str(record["policy_id"])
+        live_policy = self.policy_store.get_policy(policy_id)
+        if live_policy is None:
+            return candidate, None
+
+        base_dict = proposal.get("base_policy")
+        if not isinstance(base_dict, dict):
+            # 旧闭环记录没有 base_policy：退回按提案时的版本号取归档
+            base_version = proposal.get("base_version") or record.get("base_version")
+            base_policy = (
+                self.policy_store.get_version(policy_id, int(base_version)) if base_version else None
+            )
+            base_dict = base_policy.dump() if base_policy is not None else None
+        if not isinstance(base_dict, dict):
+            return candidate, None
+
+        drift = policy_drift(base_dict, live_policy.dump())
+        if not drift:
+            return candidate, None
+        if drift == "policy":
+            if force:
+                return candidate, {"kind": drift, "resolution": "forced"}
+            raise LoopError(
+                f"策略 {policy_id!r} 在提案后被修改（差异不止 L2 例句），拒绝生效："
+                "请基于当前策略重新发起闭环（如需强制生效请显式传 force=True）"
+            )
+
+        candidate_dict = candidate.dump()
+        candidate_dict["rules"]["intent"] = _merge_live_intent_examples(
+            dict((live_policy.dump().get("rules") or {}).get("intent") or {}),
+            dict((candidate_dict.get("rules") or {}).get("intent") or {}),
+        )
+        merged = Policy.model_validate(candidate_dict)
+        samples = self.dataset_store.list_samples(policy_id=policy_id, include_superseded=False)
+        gate = _replay_gate(live_policy, merged, samples)
+        if gate["gate"] == "pass":
+            return merged, {"kind": drift, "resolution": "merged_and_regated", "replay_verify": gate}
+        if force:
+            return candidate, {"kind": drift, "resolution": "forced", "replay_verify": gate}
+        reasons = "; ".join(gate.get("gate_reasons") or ["门禁未通过"])
+        raise LoopError(
+            f"线上 L2 例句在提案后有变化，并入候选后回放门禁未通过（{reasons}），拒绝生效"
+            "（如需强制生效请显式传 force=True）"
+        )
+
     def approve_loop(
         self,
         loop_id: str,
@@ -1553,6 +1941,7 @@ class PolicyLoopEngine:
                     )
 
             candidate = Policy.model_validate(proposal["candidate_policy"])
+            candidate, drift_info = self._resolve_drift(record, candidate, force=force)
             saved = self.policy_store.save_policy(candidate, bump_version=True)
             self.policy_engine.reload(self.policy_store.list_policies())
             self.policy_engine.clear_candidate(policy_id)
@@ -1561,6 +1950,8 @@ class PolicyLoopEngine:
                 record["shadow"]["active"] = False
                 record["shadow"]["stopped_at"] = now
 
+            if drift_info is not None:
+                record["drift_resolution"] = {"at": now, **drift_info}
             record["approval"] = {
                 "decision": "approve",
                 "reviewer": clean_reviewer,
@@ -1640,6 +2031,11 @@ class PolicyLoopEngine:
             }
             save_loop(self.loops_dir, record)
             return record
+
+        # 自动生效同样要先过漂移检测：提案后线上策略若被人工回灌/编辑，候选不能直接覆盖
+        candidate, drift_info = self._resolve_drift(record, candidate, force=False)
+        if drift_info is not None:
+            record["drift_resolution"] = {"at": now, **drift_info}
 
         # 硬性非目标护栏（spec §2.2）：critical + enforce + block_session/quarantine 绝不自动生效
         is_critical_hard_block = (
@@ -1812,3 +2208,115 @@ class PolicyLoopEngine:
         }
         self._log_intervention(result)
         return result
+
+    def enable_intent_layer(
+        self,
+        policy_id: str,
+        *,
+        actor: str,
+        note: str = "",
+        min_weight: float = 0.6,
+        max_examples: int = 40,
+    ) -> dict[str, Any]:
+        """一键开启策略的 L2 意图层：从高权重标定样本取例句，过回放门禁后才启用、落盘并重载引擎。
+
+        样本回灌（`sync_intent_examples_from_dataset`）只服务已启用 L2 的策略，这里是唯一的开启入口。
+        人工锁定的策略、没有可用正反例句的策略直接拒绝；门禁不通过时不落盘，返回 `enabled=False` 与原因。
+        """
+        clean_actor = str(actor or "").strip()
+        if not clean_actor:
+            raise ValueError("操作人 actor 不能为空")
+        clean_note = str(note or "").strip()
+        policy = self.policy_store.get_policy(policy_id)
+        if policy is None:
+            raise LoopError(f"策略不存在：{policy_id}")
+        if bool(getattr(policy, "manual_lock", False)):
+            raise LoopError(f"策略 {policy_id!r} 已加人工锁 (manual_lock=True)，拒绝开启 L2 意图层")
+
+        intent_rule = getattr(policy.rules, "intent", None)
+        already_enabled = bool(getattr(intent_rule, "enabled", False))
+        if intent_rule is not None and already_enabled:
+            return {
+                "policy_id": policy_id,
+                "action": "enable_intent_layer",
+                "actor": clean_actor,
+                "enabled": True,
+                "already_enabled": True,
+                "previous_version": policy.version,
+                "new_version": policy.version,
+                "added_positive": 0,
+                "added_negative": 0,
+                "moved": 0,
+                "positive_examples": len(intent_rule.positive_examples),
+                "negative_examples": len(intent_rule.negative_examples),
+                "sample_count": 0,
+                "gate": "skipped",
+                "gate_reasons": ["L2 意图层已启用，无需重复开启"],
+                "at": _now(),
+            }
+
+        samples = self.dataset_store.list_samples(policy_id=policy_id, include_superseded=False)
+        picked = _select_intent_samples(samples, min_weight=min_weight)
+        base_intent = (
+            intent_rule.model_dump(mode="json")
+            if intent_rule is not None
+            else {"enabled": True, "backend": "auto", "positive_examples": [], "negative_examples": []}
+        )
+        intent_dict, p_added, n_added, moved = _merge_intent_examples(base_intent, picked, max_examples=max_examples)
+        missing = [name for name, texts in (("正", intent_dict["positive_examples"]), ("反", intent_dict["negative_examples"])) if not texts]
+        if missing:
+            raise LoopError(
+                f"策略 {policy_id!r} 没有可用的 L2 {'/'.join(missing)}例句：请先在告警处置或仲裁复核中完成人工标定"
+            )
+
+        intent_dict["enabled"] = True
+        cand_dict = policy.dump()
+        cand_dict["rules"]["intent"] = intent_dict
+        candidate = Policy.model_validate(cand_dict)
+        gate = _replay_gate(policy, candidate, samples)
+
+        result: dict[str, Any] = {
+            "policy_id": policy_id,
+            "action": "enable_intent_layer",
+            "actor": clean_actor,
+            "note": clean_note,
+            "enabled": gate["gate"] == "pass",
+            "already_enabled": False,
+            "previous_version": policy.version,
+            "added_positive": p_added,
+            "added_negative": n_added,
+            "moved": moved,
+            "positive_examples": len(intent_dict["positive_examples"]),
+            "negative_examples": len(intent_dict["negative_examples"]),
+            "sample_count": gate["sample_count"],
+            "gate": gate["gate"],
+            "gate_reasons": list(gate["gate_reasons"]),
+            "at": _now(),
+        }
+        if gate["gate"] != "pass":
+            result["new_version"] = policy.version
+            result["replay_verify"] = gate
+            return result
+
+        saved = self.policy_store.save_policy(candidate, bump_version=True)
+        self.policy_engine.reload(self.policy_store.list_policies())
+        result["new_version"] = saved.version
+        self._log_intervention(result)
+        return result
+
+    def sync_intent_examples(
+        self,
+        policy_id: str | None = None,
+        *,
+        min_weight: float = 0.6,
+        max_examples: int = 40,
+    ) -> dict[str, Any]:
+        """将加权样本库中的高权重样本同步到策略 L2 intent 示例并重载引擎。"""
+        return sync_intent_examples_from_dataset(
+            self.policy_store,
+            self.dataset_store,
+            policy_id=policy_id,
+            engine=self.policy_engine,
+            min_weight=min_weight,
+            max_examples=max_examples,
+        )
