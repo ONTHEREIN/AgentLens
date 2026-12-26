@@ -106,7 +106,7 @@ body.is-desktop .nav-scrim { top: var(--tb-h); }
 
 /* ---------------------------------------------------------------- desktop titlebar */
 .titlebar { position: fixed; top: 0; left: 0; right: 0; height: 34px; z-index: var(--z-titlebar); display: flex; align-items: center; background: var(--bg-subtle); border-bottom: 1px solid var(--border); user-select: none; -webkit-user-select: none; }
-.tb-left { display: flex; align-items: center; gap: 2px; padding-left: 10px; height: 100%; }
+.tb-left { display: flex; align-items: center; gap: 2px; padding-left: 10px; height: 100%; transition: padding-left 160ms ease; }
 .tb-brand { display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-sm); font-weight: 600; color: var(--fg); margin-right: 6px; }
 .tb-brand .logo-mark { width: 15px; height: 15px; }
 .tb-menu-wrap { position: relative; height: 100%; display: flex; align-items: center; }
@@ -122,6 +122,13 @@ body.is-desktop .nav-scrim { top: var(--tb-h); }
 .tb-ctrl svg { width: 11px; height: 11px; }
 .tb-ctrl:hover { background: var(--bg-hover); color: var(--fg); }
 .tb-ctrl.close:hover { background: var(--fail); color: var(--accent-fg); }
+
+/* macOS 原生窗口三键（titleBarStyle: Overlay + hiddenTitle）：
+   隐藏自绘控制按钮，标题栏左侧为原生红黄绿留出安全间距；进入原生全屏后系统隐藏三键，归还左侧留白 */
+html.mac .tb-controls { display: none; }
+html.mac .tb-left { padding-left: 78px; }
+html.mac.mac-fullscreen .tb-left,
+html.mac:fullscreen .tb-left { padding-left: 10px; }
 
 /* ---------------------------------------------------------------- typography & primitives */
 a { color: inherit; text-decoration: none; }
@@ -3631,6 +3638,29 @@ a.al-session-title:hover { text-decoration: underline; }
   font-size: 10px;
   color: var(--fg-subtle);
 }
+
+/* ---------------------------------------------------------------- 远程设备（设置 → 被测智能体 → 远程设备） */
+.probe-filters { margin-bottom: 0; gap: 6px 10px; }
+.modal-body .probe-filters .search { width: auto; flex: 1 1 200px; min-width: 140px; height: 28px; }
+.probe-filters .check input { margin: 0; }
+.badge.probe-kind-custom { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.badge.probe-kind-builtin { color: var(--fg-muted); background: var(--bg-muted); border-color: transparent; }
+.probe-device-card { background: var(--bg-subtle); }
+.probe-device-agents { gap: 8px; }
+.probe-device-card.probe-offline .probe-device-agents { opacity: .78; }
+.probe-agent-card { padding: 10px 12px; }
+.probe-agent-card.probe-undetected { background: var(--bg-subtle); }
+.probe-path { display: inline-block; min-width: 0; max-width: min(320px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.probe-agent-errs { display: grid; gap: 2px; }
+.probe-agent-errs .hint { color: var(--warn); overflow-wrap: anywhere; }
+.probe-empty { padding: 18px 12px; gap: 6px; }
+.probe-empty-inline { padding: 10px 8px; }
+.probe-agent-group { display: grid; gap: 6px; min-width: 0; }
+.probe-group-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.probe-group-head b { font-size: var(--fs-base); color: var(--fg); }
+.probe-jobs { display: grid; gap: 3px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
+.probe-job { gap: 6px; font-size: var(--fs-sm); }
+.probe-job code { font-size: var(--fs-sm); }
 
 /* ---------------------------------------------------------------- 告警中心：会话级处置操作条 / 未解封提示 / 待审批策略闭环队列 */
 .al-session-actions {

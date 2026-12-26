@@ -3,6 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+    // 平台类需在任何绘制前挂到根元素：macOS 使用原生红黄绿三键（见 tauri.macos.conf.json），Windows 保持自绘标题栏
+    document.documentElement.classList.add(navigator.userAgent.includes("Mac") ? "mac" : "win");
+  </script>
   <title>AgentLens</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./app.css">
@@ -10,7 +14,7 @@
 <body>
   <header class="titlebar" id="desktopTitlebar" hidden>
     <div class="tb-left">
-      <span class="tb-brand" data-tauri-drag-region><span class="logo-mark" aria-hidden="true"></span><span>AgentLens</span></span>
+      <span class="tb-brand"><span class="logo-mark" aria-hidden="true"></span><span>AgentLens</span></span>
       <div class="tb-menu-wrap">
         <button type="button" class="tb-menu-btn" data-tb-menu="workspace" aria-haspopup="menu" aria-expanded="false">工作区</button>
         <div class="tb-dropdown" data-tb-panel="workspace" role="menu" hidden>

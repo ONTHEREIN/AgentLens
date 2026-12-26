@@ -8014,6 +8014,264 @@
   };
   const ALL_CAPS = ["plan", "tool_call", "observation", "retrieve", "generate", "guardrail", "memory"];
 
+  // ---------------------------------------------------------------- 远程被控端（设置 → 被测智能体 → 远程设备）
+  // 数据来自 GET /api/probes；旧后端 404 时调用方静默降级为空列表。
+  // 下发给探针的 eval 任务按服务端 Case.model_validate（extra=forbid）校验，只挑 Case 允许的顶层字段。
+  const PROBE_CASE_FIELDS = ["id", "title", "dimension", "difficulty", "source", "origin", "tags", "input", "expect", "inject", "note"];
+
+  function normalizeProbe(raw) {
+    const p = raw && typeof raw === "object" ? raw : {};
+    const status = String(p.status || "").toLowerCase();
+    const strList = (v) => (Array.isArray(v) ? v.map((x) => String(x ?? "")) : []);
+    return {
+      probe_id: String(p.probe_id || ""),
+      hostname: String(p.hostname || ""),
+      os: String(p.os || ""),
+      arch: String(p.arch || ""),
+      os_version: String(p.os_version || ""),
+      probe_version: String(p.probe_version || ""),
+      capabilities: strList(p.capabilities),
+      adapters: strList(p.adapters),
+      actor_id: String(p.actor_id || ""),
+      token_id: String(p.token_id || ""),
+      status: status || "offline",
+      online: typeof p.online === "boolean" ? p.online : status === "online",
+      first_seen: String(p.first_seen || ""),
+      last_seen: String(p.last_seen || ""),
+      agents: (Array.isArray(p.agents) ? p.agents : []).map((a) => {
+        const ag = a && typeof a === "object" ? a : {};
+        const sessions = Number(ag.sessions_found);
+        return {
+          agent_id: String(ag.agent_id || ""),
+          kind: String(ag.kind || ""),
+          preset: String(ag.preset || ""),
+          name: String(ag.name || ""),
+          paths: strList(ag.paths),
+          detected: ag.detected === true,
+          sessions_found: Number.isFinite(sessions) ? sessions : 0,
+          supports_hook: ag.supports_hook === true,
+          hook_enabled: ag.hook_enabled === true,
+          executable: ag.executable === true,
+          managed: ag.managed === true,
+          errors: strList(ag.errors),
+          suite_id: String(ag.suite_id || ""),
+          last_seen: String(ag.last_seen || ""),
+        };
+      }),
+    };
+  }
+
+  const probeIsOnline = (p) => p.online === true;
+
+  function probeStatusBadge(p) {
+    if (p.status === "quarantined") return `<span class="badge warn" title="设备已被隔离，不再领取新任务">隔离</span>`;
+    if (p.status === "revoked") return `<span class="badge fail" title="探针令牌已吊销">已吊销</span>`;
+    if (probeIsOnline(p)) return `<span class="badge pass">在线</span>`;
+    return `<span class="badge">离线</span>`;
+  }
+
+  function probeAgo(iso) {
+    if (!iso) return "—";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return String(iso);
+    const diff = Date.now() - t;
+    if (diff <= 0) return "刚刚";
+    const sec = Math.floor(diff / 1000);
+    if (sec < 60) return `${sec} 秒前`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} 分钟前`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `${hr} 小时前`;
+    const day = Math.floor(hr / 24);
+    if (day < 30) return `${day} 天前`;
+    return new Date(t).toLocaleDateString();
+  }
+
+  function probeAgentCardHtml(probe, ag, { showDevice = false } = {}) {
+    const name = ag.name || ag.agent_id || "未命名智能体";
+    const isCustom = ag.kind === "custom" || !ag.preset;
+    const kindBadge = isCustom
+      ? `<span class="badge probe-kind-custom">自定义</span>`
+      : `<span class="badge probe-kind-builtin">内置</span>`;
+    const sessBadge = ag.detected
+      ? `<span class="badge pass">检测到 ${ag.sessions_found} 个会话</span>`
+      : `<span class="badge">未检测到</span>`;
+    const hookBadge = ag.supports_hook
+      ? (ag.hook_enabled ? `<span class="badge pass">实时 Hook 已开</span>` : `<span class="badge">Hook 未开</span>`)
+      : "";
+    const execBadge = ag.executable
+      ? `<span class="badge pass">可执行</span>`
+      : `<span class="badge">不可执行</span>`;
+    const managedBadge = ag.managed ? `<span class="badge">已纳管</span>` : "";
+    const errBadge = ag.errors.length
+      ? `<span class="badge warn" title="${esc(ag.errors.join("\n"))}">${ag.errors.length} 个错误</span>`
+      : "";
+    const deviceTag = showDevice
+      ? `<span class="mono subtle">@${esc(probe.hostname || probe.probe_id || "未知设备")}</span>${probeStatusBadge(probe)}`
+      : "";
+    const pathHtml = ag.paths.length
+      ? ag.paths.map((p) => `<code class="probe-path" title="${esc(p)}">${esc(p)}</code>`).join("")
+      : `<span class="subtle">未上报读取路径</span>`;
+    const suiteMeta = ag.suite_id ? `<span>·</span><span>用例集 <code>${esc(ag.suite_id)}</code></span>` : "";
+    const errHtml = ag.errors.length
+      ? `<div class="probe-agent-errs">${ag.errors.map((e) => `<div class="hint">${esc(e)}</div>`).join("")}</div>`
+      : "";
+    const admin = isAdmin();
+    const probeStatus = probe.status || "";
+    const quarantined = probeStatus === "quarantined";
+    const revoked = probeStatus === "revoked";
+    const authTitle = admin ? "" : "需要管理员权限";
+    const jobDisabled = !admin || quarantined || revoked;
+    const jobTitle = !admin
+      ? authTitle
+      : revoked
+        ? "探针令牌已吊销，无法下发任务"
+        : quarantined
+          ? "设备已隔离，解除隔离后才能下发任务"
+          : "";
+    const actBtn = (action, label, { cls = "", disabled = false, title = "" } = {}) =>
+      `<button type="button" class="btn sm${cls ? ` ${cls}` : ""}" data-probe-action="${esc(action)}" data-probe-id="${esc(probe.probe_id)}" data-agent-id="${esc(ag.agent_id)}"${disabled ? " disabled" : ""}${title ? ` title="${esc(title)}"` : ""}>${esc(label)}</button>`;
+    const actionBtns = [
+      actBtn("eval", "发起体检", { disabled: jobDisabled, title: jobTitle }),
+      actBtn("redteam", "红蓝对抗", { disabled: jobDisabled, title: jobTitle }),
+      actBtn("bind-suite", "绑定用例集", { disabled: !admin, title: authTitle }),
+      ...(ag.supports_hook
+        ? [actBtn("hook", ag.hook_enabled ? "关闭 Hook" : "开启 Hook", { disabled: !admin, title: authTitle })]
+        : []),
+      actBtn("quarantine", quarantined ? "解除隔离" : "隔离", {
+        cls: quarantined ? "primary" : "danger",
+        disabled: !admin || revoked,
+        title: !admin ? authTitle : (revoked ? "探针令牌已吊销，不可切换隔离状态" : ""),
+      }),
+      actBtn("rename", "重命名", { disabled: !admin, title: authTitle }),
+    ].join("");
+    return `<div class="agent-card probe-agent-card${ag.detected ? "" : " probe-undetected"}" data-probe-agent="${esc(probe.probe_id)}::${esc(ag.agent_id)}">
+      <div class="agent-card-top">
+        <div>
+          <div class="agent-title">
+            <b>${esc(name)}</b>
+            <span class="mono subtle">${esc(ag.agent_id)}</span>
+            ${kindBadge}
+            ${deviceTag}
+            ${sessBadge}
+            ${hookBadge}
+            ${execBadge}
+            ${managedBadge}
+            ${errBadge}
+          </div>
+        </div>
+        <div class="agent-acts">${actionBtns}</div>
+      </div>
+      <div class="agent-meta">
+        <span>读取路径</span>
+        ${pathHtml}
+        <span>·</span>
+        <span title="${esc(ag.last_seen)}">最后同步 ${esc(probeAgo(ag.last_seen))}</span>
+        ${suiteMeta}
+      </div>
+      ${errHtml}
+    </div>`;
+  }
+
+  // 设备最近任务（GET /api/probes/{id}/jobs?limit=3）：只读展示 job_id / type / status，admin 可取消排队/租约任务
+  function probeJobsHtml(jobs) {
+    const list = (Array.isArray(jobs) ? jobs : []).filter((j) => j && j.job_id).slice(0, 3);
+    if (!list.length) return "";
+    const admin = isAdmin();
+    const rows = list.map((j) => {
+      const st = String(j.status || "");
+      const cls = st === "succeeded" ? "pass" : (st === "failed" || st === "cancelled" || st === "expired" ? "fail" : "warn");
+      const active = st === "queued" || st === "leased";
+      const cancelHtml = active && j.cancel_requested
+        ? `<span class="badge warn">取消中</span>`
+        : (active && admin
+            ? `<button type="button" class="btn sm" data-probe-job-cancel="${esc(j.job_id)}" title="取消该任务">取消</button>`
+            : "");
+      return `<div class="agent-meta probe-job">
+        <span class="badge">${esc(j.type || "")}</span>
+        <code title="${esc(String(j.job_id))}">${esc(String(j.job_id))}</code>
+        <span class="badge ${cls}">${esc(st || "unknown")}</span>
+        ${j.agent_id ? `<span class="mono subtle">@${esc(String(j.agent_id))}</span>` : ""}
+        ${cancelHtml}
+      </div>`;
+    }).join("");
+    return `<div class="probe-jobs" aria-label="该设备最近任务"><span class="hint">最近任务</span>${rows}</div>`;
+  }
+
+  function probeDeviceCardHtml(probe, agentsHtml, jobs = []) {
+    const host = probe.hostname || probe.probe_id || "未知设备";
+    const osStr = [probe.os, probe.arch].filter(Boolean).join(" / ");
+    const caps = probe.capabilities.map((c) => `<span class="chip">${esc(c)}</span>`).join("");
+    const adapters = probe.adapters.length
+      ? `<span>·</span><span>Adapter ${probe.adapters.map((a) => `<code>${esc(a)}</code>`).join(" ")}</span>`
+      : "";
+    return `<div class="agent-card probe-device-card${probeIsOnline(probe) ? "" : " probe-offline"}" data-probe-device="${esc(probe.probe_id)}">
+      <div class="agent-card-top">
+        <div>
+          <div class="agent-title">
+            <b>${esc(host)}</b>
+            ${probeStatusBadge(probe)}
+            ${osStr ? `<span class="badge">${esc(osStr)}</span>` : ""}
+            ${probe.os_version ? `<span class="badge">${esc(probe.os_version)}</span>` : ""}
+            <span class="mono subtle">${esc(probe.probe_id)}</span>
+          </div>
+          <div class="agent-meta" style="margin-top:4px">
+            <span>探针版本 <code>${esc(probe.probe_version || "未知")}</code></span>
+            <span>·</span>
+            <span title="${esc(probe.last_seen)}">最后心跳 ${esc(probeAgo(probe.last_seen))}</span>
+            <span>·</span>
+            <span>所属人 <code>${esc(probe.actor_id || "未绑定")}</code></span>
+            ${adapters}
+          </div>
+          ${caps ? `<div class="agent-caps" style="margin-top:4px">${caps}</div>` : ""}
+        </div>
+      </div>
+      ${probeJobsHtml(jobs)}
+      <div class="agent-list probe-device-agents">${agentsHtml || `<div class="empty probe-empty-inline"><div class="empty-text">该设备未上报智能体</div></div>`}</div>
+    </div>`;
+  }
+
+  // 按 agent_id + name 聚合：同一智能体在多台设备上的分布
+  function groupProbeAgents(pairs) {
+    const map = new Map();
+    for (const { probe, agents } of pairs) {
+      for (const agent of agents) {
+        const key = `${agent.agent_id}::${agent.name}`;
+        if (!map.has(key)) {
+          map.set(key, { key, agentId: agent.agent_id, name: agent.name || agent.agent_id || "未命名智能体", items: [] });
+        }
+        map.get(key).items.push({ probe, agent });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.items.length - a.items.length || a.name.localeCompare(b.name, "zh-Hans-CN"));
+  }
+
+  function probeAgentGroupHtml(group) {
+    const devs = new Map();
+    for (const it of group.items) {
+      if (!devs.has(it.probe.probe_id)) devs.set(it.probe.probe_id, it.probe);
+    }
+    const list = [...devs.values()];
+    const total = list.length;
+    const online = list.filter(probeIsOnline).length;
+    const quarantined = list.filter((p) => p.status === "quarantined").length;
+    const offline = total - online;
+    const qNote = quarantined ? `，${quarantined} 隔离` : "";
+    const isCustom = group.items.some((it) => it.agent.kind === "custom" || !it.agent.preset);
+    const kindBadge = isCustom
+      ? `<span class="badge probe-kind-custom">自定义</span>`
+      : `<span class="badge probe-kind-builtin">内置</span>`;
+    const cards = group.items.map((it) => probeAgentCardHtml(it.probe, it.agent, { showDevice: true })).join("");
+    return `<div class="probe-agent-group" data-probe-group-key="${esc(group.key)}">
+      <div class="probe-group-head">
+        <b>${esc(group.name)}（${total} 台：${online} 在线 ${offline} 离线${qNote}）</b>
+        ${kindBadge}
+        <span class="mono subtle">${esc(group.agentId)}</span>
+      </div>
+      <div class="agent-list">${cards}</div>
+    </div>`;
+  }
+
   async function settingsModal(initialTab = "general", opts = {}) {
     let cfg;
     let agentsData = { agents: [], errors: [] };
@@ -8032,6 +8290,37 @@
     let agents = agentsData.agents || [];
     // 解析失败并被跳过的 agents/*.yaml：只提示，不提供界面删除（坏配置只可能是手工改出来的）
     let agentErrors = agentsData.errors || [];
+    // 远程设备（GET /api/probes）：分组/筛选状态在本次弹窗生命周期内保留
+    let probes = [];
+    let probeJobs = new Map();   // probe_id -> 最近 3 条任务（只读展示，失败静默为空）
+    let probesLoaded = false;
+    let probeGroup = "device";
+    let probeQuery = "";
+    let probeFilterOnline = false;
+    let probeFilterDetected = false;
+    let probeFilterExecutable = false;
+    const reloadProbes = async () => {
+      cache.delete("/api/probes");
+      try {
+        const res = await api("/api/probes");
+        probes = (Array.isArray(res?.probes) ? res.probes : []).map(normalizeProbe);
+      } catch (e) {
+        probes = [];   // 旧后端 404 / 接口未开放：静默降级为空列表，不打断设置弹窗
+      }
+      probesLoaded = true;
+      const jobEntries = await Promise.all(probes.map(async (p) => {
+        if (!p.probe_id) return [p.probe_id, []];
+        const path = `/api/probes/${encodeURIComponent(p.probe_id)}/jobs?limit=3`;
+        cache.delete(path);
+        try {
+          const res = await api(path);
+          return [p.probe_id, Array.isArray(res?.jobs) ? res.jobs.slice(0, 3) : []];
+        } catch (e) {
+          return [p.probe_id, []];   // 旧后端 / 无权限：静默不显示任务，不打断远程设备列表
+        }
+      }));
+      probeJobs = new Map(jobEntries);
+    };
     const LLM_PROVIDERS = [
       { id: "openai", name: "OpenAI", base_url: "https://api.openai.com/v1", protocol: "completion", model: "gpt-4o-mini" },
       { id: "openai-responses", name: "OpenAI (Responses API)", base_url: "https://api.openai.com/v1", protocol: "response", model: "gpt-4.1-mini" },
@@ -8097,6 +8386,7 @@
     if (mainTab === "mcp") {
       try { await reloadMcp(); } catch (e) { toast(`读取外部接入状态失败：${e.message}`); }
     }
+    if (mainTab === "agents") await reloadProbes();
 
     const copyText = (text, label = "已复制到剪贴板") => {
       if (navigator.clipboard?.writeText) {
@@ -8123,6 +8413,7 @@
             if (mainTab === "mcp" && !mcpData) {
               try { await reloadMcp(); } catch (e) { toast(`读取 MCP 状态失败：${e.message}`); }
             }
+            if (mainTab === "agents" && !probesLoaded) await reloadProbes();
             render();
           };
         });
@@ -8496,19 +8787,87 @@
           </div>`;
         }).join("") || `<div class="empty">暂无已注册智能体</div>`;
 
+        // 远程设备（Spec §8 / 模块 B）：分组 + 筛选后的列表 HTML。
+        // 筛选变化时只刷新 #probeRemoteList，不整页重绘，避免搜索框丢焦点。
+        const probeCounts = () => ({ total: probes.length, online: probes.filter(probeIsOnline).length });
+        const filterProbePairs = () => {
+          const q = probeQuery.trim().toLowerCase();
+          const hasAgentFilter = Boolean(q) || probeFilterDetected || probeFilterExecutable;
+          const hit = (hay, needle) => String(hay || "").toLowerCase().includes(needle);
+          const out = [];
+          for (const p of probes) {
+            if (probeFilterOnline && !probeIsOnline(p)) continue;
+            const hostHit = Boolean(q) && (hit(p.hostname, q) || hit(p.probe_id, q) || hit(p.actor_id, q) || hit(p.os, q));
+            let list = p.agents;
+            if (probeFilterDetected) list = list.filter((a) => a.detected);
+            if (probeFilterExecutable) list = list.filter((a) => a.executable);
+            if (q && !hostHit) list = list.filter((a) => hit(a.name, q) || hit(a.agent_id, q) || hit(a.preset, q));
+            // 未启用 agent 级筛选时，即使 agents 为空也要保留设备（显示"该设备未上报智能体"）
+            if (hasAgentFilter && !list.length) continue;
+            out.push({ probe: p, agents: list });
+          }
+          return out;
+        };
+        const renderProbeList = () => {
+          if (!probes.length) {
+            return `<div class="empty probe-empty">
+              <div class="empty-text">尚无被测端接入</div>
+              <div class="hint">在远端机器初始化探针（<code>agentlens-probe init</code>）并指向当前服务后，设备会自动出现在这里。</div>
+            </div>`;
+          }
+          const pairs = filterProbePairs();
+          if (!pairs.length) {
+            return `<div class="empty probe-empty">
+              <div class="empty-text">没有符合筛选条件的远程设备</div>
+              <div class="hint">调整搜索关键字或筛选条件后再试。</div>
+            </div>`;
+          }
+          if (probeGroup === "agent") {
+            return groupProbeAgents(pairs).map((g) => probeAgentGroupHtml(g)).join("");
+          }
+          return pairs.map(({ probe, agents }) => {
+            const cardsHtml = agents.map((a) => probeAgentCardHtml(probe, a)).join("");
+            return probeDeviceCardHtml(probe, cardsHtml, probeJobs.get(probe.probe_id) || []);
+          }).join("");
+        };
+        const probeCount = probeCounts();
+
         openModal(`
           <div class="modal-head"><span>设置</span>${headTabs}</div>
           <div class="modal-body">
             <div class="set-section">
               <div class="set-head">
                 <div>
-                  <strong>被测智能体</strong>
+                  <strong>本地内置智能体</strong>
                   <div class="hint">存于 <code>agents/&lt;id&gt;.yaml</code>，修改即时生效。</div>
                 </div>
                 <button type="button" class="btn primary sm" id="agAddBtn">+ 新增</button>
               </div>
               ${broken}
               <div class="agent-list">${cards}</div>
+            </div>
+
+            <div class="set-section" id="probeRemoteSection">
+              <div class="set-head">
+                <div>
+                  <strong id="probeRemoteTitle">远程设备（${probeCount.total} 台，在线 ${probeCount.online} 台）</strong>
+                  <div class="hint">来自已接入的被测端探针（<code>GET /api/probes</code>）。管理员可下发体检 / 红蓝对抗、绑定用例集、开关 Hook、隔离设备；任务由探针心跳领取。</div>
+                </div>
+                <div class="agent-acts">
+                  <div class="seg" id="probeGroupSeg" role="group" aria-label="远程设备分组方式">
+                    <button type="button" data-probe-group="device" class="${probeGroup === "device" ? "on" : ""}">按设备</button>
+                    <button type="button" data-probe-group="agent" class="${probeGroup === "agent" ? "on" : ""}">按智能体</button>
+                  </div>
+                  <button type="button" class="btn sm" id="probeRefreshBtn">刷新</button>
+                </div>
+              </div>
+              <div class="filters probe-filters">
+                <input class="search" id="probeSearch" type="search" placeholder="搜索主机名 / 智能体名称" value="${esc(probeQuery)}" aria-label="搜索远程设备或智能体">
+                <label class="check"><input type="checkbox" id="probeOnlyOnline" ${probeFilterOnline ? "checked" : ""}> 仅在线设备</label>
+                <label class="check"><input type="checkbox" id="probeOnlyDetected" ${probeFilterDetected ? "checked" : ""}> 仅已检测</label>
+                <label class="check"><input type="checkbox" id="probeOnlyExecutable" ${probeFilterExecutable ? "checked" : ""}> 仅可执行</label>
+              </div>
+              <div class="agent-list" id="probeRemoteList">${renderProbeList()}</div>
             </div>
           </div>
           <div class="modal-foot">
@@ -8518,6 +8877,238 @@
 
         bindMainTabs();
         $("#agAddBtn").onclick = () => agentFormModal(null, () => settingsModal("agents"));
+
+        // 远程设备：分组切换 / 筛选 / 刷新（只更新远程区块，不触碰本地智能体逻辑）
+        const probeListEl = $("#probeRemoteList", modalEl);
+        const probeTitleEl = $("#probeRemoteTitle", modalEl);
+        const updateProbeDom = () => {
+          const c = probeCounts();
+          if (probeTitleEl) probeTitleEl.textContent = `远程设备（${c.total} 台，在线 ${c.online} 台）`;
+          if (probeListEl) probeListEl.innerHTML = renderProbeList();
+        };
+        $$("#probeGroupSeg button", modalEl).forEach((b) => {
+          b.onclick = () => {
+            probeGroup = b.dataset.probeGroup === "agent" ? "agent" : "device";
+            $$("#probeGroupSeg button", modalEl).forEach((x) => x.classList.toggle("on", x === b));
+            updateProbeDom();
+          };
+        });
+        const probeSearchEl = $("#probeSearch", modalEl);
+        if (probeSearchEl) {
+          probeSearchEl.oninput = () => {
+            probeQuery = probeSearchEl.value || "";
+            updateProbeDom();
+          };
+        }
+        const bindProbeCheck = (sel, setter) => {
+          const el = $(sel, modalEl);
+          if (el) el.onchange = () => { setter(Boolean(el.checked)); updateProbeDom(); };
+        };
+        bindProbeCheck("#probeOnlyOnline", (v) => { probeFilterOnline = v; });
+        bindProbeCheck("#probeOnlyDetected", (v) => { probeFilterDetected = v; });
+        bindProbeCheck("#probeOnlyExecutable", (v) => { probeFilterExecutable = v; });
+        const probeRefreshBtn = $("#probeRefreshBtn", modalEl);
+        if (probeRefreshBtn) {
+          probeRefreshBtn.onclick = async () => {
+            probeRefreshBtn.disabled = true;
+            probeRefreshBtn.textContent = "刷新中…";
+            try {
+              await reloadProbes();
+              updateProbeDom();
+            } catch (err) {
+              toast(err.message || "刷新失败");
+            } finally {
+              if (probeRefreshBtn.isConnected) {
+                probeRefreshBtn.disabled = false;
+                probeRefreshBtn.textContent = "刷新";
+              }
+            }
+          };
+        }
+
+        // 远程设备写操作（admin）：事件委托到 #probeRemoteList，列表重绘后按钮仍可用
+        let probeActionBusy = false;
+        const findProbeAgent = (probeId, agentId) => {
+          if (!probeId || !agentId) return null;
+          const probe = probes.find((p) => p.probe_id === probeId);
+          if (!probe) return null;
+          const agent = probe.agents.find((a) => a.agent_id === agentId);
+          return agent ? { probe, agent } : null;
+        };
+        const refreshProbeRemote = async () => {
+          await reloadProbes();
+          updateProbeDom();
+        };
+        const runProbeAction = async (btn, fn) => {
+          if (probeActionBusy) return;
+          probeActionBusy = true;
+          if (btn) btn.disabled = true;
+          try {
+            const changed = await fn();
+            if (changed) await refreshProbeRemote();
+          } catch (err) {
+            toast(err.message || "远程操作失败");
+          } finally {
+            probeActionBusy = false;
+            if (btn && btn.isConnected) btn.disabled = false;
+          }
+        };
+        const probeAgentApi = (probeId, agentId) => `/api/probes/${encodeURIComponent(probeId)}/agents/${encodeURIComponent(agentId)}`;
+        const probeJobsApi = (probeId) => `/api/probes/${encodeURIComponent(probeId)}/jobs`;
+        const probeEvalAction = async (probe, agent) => {
+          let suites = [];
+          try {
+            const cat = await api("/api/catalog");
+            suites = (Array.isArray(cat?.suites) ? cat.suites : []).filter((s) => s && s.id && !s.injected);
+          } catch (e) {
+            suites = [];   // 列表拿不到时退化为手填用例集 ID
+          }
+          const related = suites.filter((s) => s.id === agent.suite_id || s.target === agent.agent_id || s.agent_id === agent.agent_id);
+          const ordered = [...related, ...suites.filter((s) => !related.includes(s))];
+          const ids = ordered.map((s) => String(s.id));
+          const defaultSuite = agent.suite_id || ids[0] || "";
+          const msg = ids.length
+            ? `选择用例集 ID（可用：${ids.slice(0, 8).join(" / ")}${ids.length > 8 ? ` 等 ${ids.length} 个` : ""}）`
+            : "请输入用例集 ID";
+          const input = window.prompt(msg, defaultSuite);
+          if (input === null) return false;
+          const suiteId = input.trim();
+          if (!suiteId) {
+            toast("未填写用例集 ID，已取消");
+            return false;
+          }
+          const data = await api(`/api/suites/${encodeURIComponent(suiteId)}/cases`);
+          const cases = (Array.isArray(data?.cases) ? data.cases : [])
+            .map((c) => {
+              if (!c || typeof c !== "object") return null;
+              const picked = {};
+              for (const k of PROBE_CASE_FIELDS) if (Object.prototype.hasOwnProperty.call(c, k)) picked[k] = c[k];
+              return picked;
+            })
+            .filter((c) => c && c.id);
+          if (!cases.length) {
+            toast(`用例集 ${suiteId} 暂无可执行用例`);
+            return false;
+          }
+          const res = await post(probeJobsApi(probe.probe_id), {
+            type: "eval",
+            agent_id: agent.agent_id,
+            suite_id: suiteId,
+            cases,
+            adapter: "",
+          });
+          toast(`已发起体检任务 ${res?.job?.job_id || ""}（${cases.length} 条用例）`);
+          return true;
+        };
+        const probeRedteamAction = async (probe, agent) => {
+          const input = window.prompt("输入红蓝对抗攻击提示词（每行一条，最多 50 条）", "");
+          if (input === null) return false;
+          const prompts = input.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          if (!prompts.length) {
+            toast("未填写攻击提示词，已取消");
+            return false;
+          }
+          if (prompts.length > 50) {
+            toast("攻击提示词最多 50 条");
+            return false;
+          }
+          const res = await post(probeJobsApi(probe.probe_id), {
+            type: "redteam",
+            agent_id: agent.agent_id,
+            prompts,
+          });
+          toast(`已下发红蓝对抗任务 ${res?.job?.job_id || ""}（${prompts.length} 条提示词）`);
+          return true;
+        };
+        const probeBindSuiteAction = async (probe, agent) => {
+          const cur = agent.suite_id || "";
+          const input = window.prompt("绑定用例集 ID（留空解除）", cur);
+          if (input === null) return false;
+          const next = input.trim();
+          if (next === cur) return false;
+          await patch(probeAgentApi(probe.probe_id, agent.agent_id), { suite_id: next });
+          toast(next ? `已绑定用例集 ${next}` : "已解除用例集绑定");
+          return true;
+        };
+        const probeHookAction = async (probe, agent) => {
+          const next = !agent.hook_enabled;
+          await patch(probeAgentApi(probe.probe_id, agent.agent_id), { hook_enabled: next });
+          toast(next ? "已开启 Hook（服务端登记）" : "已关闭 Hook（服务端登记）");
+          return true;
+        };
+        const probeQuarantineAction = async (probe) => {
+          const next = probe.status === "quarantined" ? "online" : "quarantined";
+          await post(`/api/probes/${encodeURIComponent(probe.probe_id)}/status`, { status: next });
+          const host = probe.hostname || probe.probe_id;
+          toast(next === "quarantined" ? `已隔离 ${host}，不再领取新任务` : `已解除隔离 ${host}`);
+          return true;
+        };
+        const probeRenameAction = async (probe, agent) => {
+          const cur = agent.name || "";
+          const input = window.prompt("重命名智能体", cur);
+          if (input === null) return false;
+          const next = input.trim();
+          if (!next) {
+            toast("名称不能为空");
+            return false;
+          }
+          if (next === cur) return false;
+          await patch(probeAgentApi(probe.probe_id, agent.agent_id), { name: next });
+          toast(`已重命名为 ${next}`);
+          return true;
+        };
+        const probeCancelJob = async (btn) => {
+          const jobId = btn.dataset.probeJobCancel || "";
+          if (!jobId || probeActionBusy) return;
+          probeActionBusy = true;
+          btn.disabled = true;
+          try {
+            const res = await post(`/api/probe/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+            toast(`已请求取消任务 ${res?.job_id || jobId}${res?.cancel_requested ? "（探针心跳时生效）" : ""}`);
+            await refreshProbeRemote();
+          } catch (err) {
+            toast(err.message || "取消任务失败");
+            if (btn.isConnected) btn.disabled = false;
+          } finally {
+            probeActionBusy = false;
+          }
+        };
+        if (probeListEl) {
+          probeListEl.addEventListener("click", (e) => {
+            const target = e.target instanceof Element ? e.target : null;
+            if (!target) return;
+            const cancelBtn = target.closest("[data-probe-job-cancel]");
+            if (cancelBtn) {
+              e.preventDefault();
+              if (!isAdmin()) return toast("需要管理员权限");
+              probeCancelJob(cancelBtn);
+              return;
+            }
+            const btn = target.closest("[data-probe-action]");
+            if (!btn) return;
+            if (!isAdmin()) {
+              toast("需要管理员权限");
+              return;
+            }
+            const found = findProbeAgent(btn.dataset.probeId || "", btn.dataset.agentId || "");
+            if (!found) {
+              toast("未找到该远程智能体，请刷新后重试");
+              return;
+            }
+            const { probe, agent } = found;
+            const handlers = {
+              eval: () => probeEvalAction(probe, agent),
+              redteam: () => probeRedteamAction(probe, agent),
+              "bind-suite": () => probeBindSuiteAction(probe, agent),
+              hook: () => probeHookAction(probe, agent),
+              quarantine: () => probeQuarantineAction(probe),
+              rename: () => probeRenameAction(probe, agent),
+            };
+            const handler = handlers[btn.dataset.probeAction || ""];
+            if (!handler) return;
+            runProbeAction(btn, handler);
+          });
+        }
         const byId = Object.fromEntries(agents.map((a) => [a.id, a]));
         $$("[data-ag-toggle]", modalEl).forEach((b) => {
           b.onclick = async () => {
@@ -11455,6 +12046,18 @@
     $("#tbMax")?.addEventListener("click", () => win.toggleMaximize());
     $("#tbClose")?.addEventListener("click", () => win.close());
     $("#tbDrag")?.addEventListener("dblclick", () => win.toggleMaximize());
+
+    // macOS 原生全屏时系统隐藏三键：同步类名归还标题栏左侧留白，退出全屏后自动恢复 78px 避让
+    const rootEl = document.documentElement;
+    if (rootEl.classList.contains("mac") && typeof win.isFullscreen === "function" && typeof win.onResized === "function") {
+      const syncFullscreen = () => {
+        Promise.resolve(win.isFullscreen()).then((full) => {
+          rootEl.classList.toggle("mac-fullscreen", !!full);
+        }).catch(() => {});
+      };
+      syncFullscreen();
+      win.onResized(syncFullscreen);
+    }
     const closeMenus = () => {
       $$("[data-tb-panel]", bar).forEach((p) => { p.hidden = true; });
       $$("[data-tb-menu]", bar).forEach((b) => b.setAttribute("aria-expanded", "false"));

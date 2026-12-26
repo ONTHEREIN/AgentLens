@@ -4,6 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AgentLens · 启动中</title>
+  <script>
+    // 平台类需在任何绘制前挂到根元素：macOS 使用原生红黄绿三键（见 tauri.macos.conf.json），Windows 保持自绘标题栏
+    document.documentElement.classList.add(navigator.userAgent.includes("Mac") ? "mac" : "win");
+  </script>
   <style>
     :root {
       color-scheme: dark;
@@ -41,6 +45,7 @@
       border-bottom: 1px solid var(--border);
       user-select: none;
       -webkit-user-select: none;
+      transition: padding-left 160ms ease;
     }
     .tb-brand {
       display: inline-flex;
@@ -66,6 +71,15 @@
     .tb-ctrl svg { width: 11px; height: 11px; }
     .tb-ctrl:hover { background: #1d1d22; color: var(--text); }
     .tb-ctrl.close:hover { background: #dc2626; color: #fff; }
+
+    /* macOS 原生窗口三键（titleBarStyle: Overlay + hiddenTitle）：
+       - 隐藏自绘的最小化/关闭，避免与原生红黄绿重复；
+       - 标题栏左侧留出 78px 安全区，brand 图标与文字不被三键遮挡；
+       - 进入原生全屏后三键隐藏，归还左侧留白；退出全屏恢复避让。 */
+    .mac .tb-btns { display: none; }
+    .mac .tb { padding-left: 78px; }
+    .mac.mac-fullscreen .tb,
+    .mac:fullscreen .tb { padding-left: 10px; }
 
     /* 启动舞台 */
     .splash-stage {
@@ -270,8 +284,8 @@
   </style>
 </head>
 <body>
-  <header class="tb" data-tauri-drag-region>
-    <span class="tb-brand" data-tauri-drag-region>
+  <header class="tb">
+    <span class="tb-brand">
       <svg aria-hidden="true" viewBox="0 0 64 64" fill="none">
         <rect x="2" y="2" width="60" height="60" rx="14" fill="#18181b" stroke="#2d2e36" stroke-width="2"/>
         <path d="M8.5 36.5 L21.2 33.5" stroke="#f4f4f5" stroke-width="3.4" stroke-linecap="round"/>
@@ -500,6 +514,21 @@
       document.getElementById("tbMin")?.addEventListener("click", () => tauri?.window?.getCurrentWindow?.().minimize());
       document.getElementById("tbClose")?.addEventListener("click", () => tauri?.window?.getCurrentWindow?.().close());
       document.getElementById("tbDrag")?.addEventListener("dblclick", () => tauri?.window?.getCurrentWindow?.().toggleMaximize());
+
+      // macOS 原生全屏时系统隐藏三键：同步类名归还标题栏左侧留白，退出全屏后自动恢复 78px 避让
+      const rootEl = document.documentElement;
+      if (rootEl.classList.contains("mac")) {
+        const currentWindow = tauri?.window?.getCurrentWindow?.();
+        if (currentWindow && typeof currentWindow.isFullscreen === "function" && typeof currentWindow.onResized === "function") {
+          const syncFullscreen = () => {
+            Promise.resolve(currentWindow.isFullscreen()).then((full) => {
+              rootEl.classList.toggle("mac-fullscreen", !!full);
+            }).catch(() => {});
+          };
+          syncFullscreen();
+          currentWindow.onResized(syncFullscreen);
+        }
+      }
 
       if (tauri && tauri.event && tauri.core) {
         tauri.event.listen("backend-status", (event) => {
