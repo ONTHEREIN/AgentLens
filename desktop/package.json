@@ -1,6 +1,6 @@
 {
   "name": "agentlens-desktop",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "AgentLens 跨平台桌面应用外壳（Tauri v2）",
   "scripts": {

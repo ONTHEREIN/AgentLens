@@ -19,7 +19,7 @@ from typing import Any
 from agentlens.probe.config import _atomic_write_json, probe_home
 
 IDENTITY_FILENAME = "identity.json"
-FALLBACK_PROBE_VERSION = "0.2.0"
+FALLBACK_PROBE_VERSION = "0.3.0"
 
 
 def _now_iso() -> str:
