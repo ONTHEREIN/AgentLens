@@ -970,17 +970,33 @@ fn shell_quote_unix(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
+/// Windows 上 `resource_dir()` 可能返回 `\\?\C:\...` 扩展路径前缀；Claude Code 的 Hook
+/// 经 Git Bash 执行时不认该前缀（曾被解析成 `\?\C:` 而 exit 127），这里统一剥掉。
+#[cfg(target_os = "windows")]
+fn clean_windows_hook_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('"', "");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    // Hook 由 Git Bash 执行，统一用正斜杠（与实测可用命令一致）
+    stripped.replace('\\', "/")
+}
+
 /// 写入 Claude Code settings.json 的探针启动命令（Python 侧原样使用，因此这里必须自行完成 shell 转义）。
 fn build_hook_probe_command(runner: &ProbeRunner) -> String {
-    let prog = runner.program.to_string_lossy();
     #[cfg(target_os = "windows")]
     {
-        let mut parts = vec![format!("\"{}\"", prog.replace('"', ""))];
+        // Claude Code 在 Windows 经 Git Bash 执行 Hook：`PYTHONPATH="..."` 内联前缀可用。
+        // 内置运行时的 `resources/app` 不在默认 sys.path，必须显式注入，否则 `-m agentlens.probe` 报 ModuleNotFoundError。
+        let mut parts = Vec::new();
+        if let Some(ref app_dir) = runner.app_dir {
+            parts.push(format!("PYTHONPATH=\"{}\"", clean_windows_hook_path(app_dir)));
+        }
+        parts.push(format!("\"{}\"", clean_windows_hook_path(&runner.program)));
         parts.extend(runner.prefix_args.iter().cloned());
         parts.join(" ")
     }
     #[cfg(unix)]
     {
+        let prog = runner.program.to_string_lossy();
         let mut parts = Vec::new();
         if let Some(ref app_dir) = runner.app_dir {
             parts.push(format!(
