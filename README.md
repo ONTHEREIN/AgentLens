@@ -187,6 +187,7 @@ docker compose --profile tls up -d --build  # 内置 Caddy 自动申请 HTTPS �
   - `agentlens-probe hook install [--client claude-code]`：安装 `PreToolUse` / `PostToolUse` 钩子，调用 `/api/guard/check` 实时拦截；
   - `agentlens-probe sync` / `watch`：复用多源会话解析器增量扫描本机 Claude Code / Codex / Gemini CLI / Cursor 等日志，脱敏后批量推送至 `/api/ingest/trace`；
   - **离线策略快照降级**：审计端不可达时按 `fail_mode`（`fail-open` / `fail-closed` / `local-cache`）执行本地确定性快照拦截与补报。
+  - **局域网探针接入（桌面端三档开关）**：桌面端「设置中心 → 探测器 Token → 局域网探针接入」提供 `off`（默认仅回环 `127.0.0.1`）/ `probe`（监听 `0.0.0.0`，非本机来源仅放行心跳、任务领取与回传、策略快照、上报、实时检测与健康检查）/ `full`（明文 HTTP 放行完整审计台，仍受账号鉴权与 RBAC 保护，内部关停接口仅限回环）；CLI 等价参数为 `--lan-access-mode off|probe|full`，亦可由 `AGENTLENS_LAN_ACCESS_MODE` 与 `AGENTLENS_BIND_HOST` 指定。同网段设备填入 `http://<本机局域网 IP>:8765` 即可初始化绑定，探针客户端对回环/RFC1918 目标自动绕过系统代理。
 - **服务端强边界**：
   - **内网守护代理 `/api/proxy/<agent_id>/*`**：支持 OpenAI 兼容 `/chat/completions` 与注册的自定义 HTTP Agent；按每用户 Proxy Key 校验隔离与封禁状态，对存在 `enforce` 策略的流式响应先缓冲校验再 SSE 补发（防止敏感内容半截泄露），同时落盘标准 Trace。
   - **实时检测口 `POST /api/guard/check`**：供业务 Agent 网关与终端 Hook 在 `pre_input` / `pre_tool` / `post_output` 阶段毫秒级调用。
