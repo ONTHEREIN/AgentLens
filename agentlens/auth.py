@@ -266,6 +266,9 @@ def _row_to_reset_request(row: sqlite3.Row) -> dict[str, Any]:
 
 def _row_to_probe_token(row: sqlite3.Row) -> dict[str, Any]:
     """返回脱敏后的终端/代理凭证记录（绝不包含 token_hash 或明文）。"""
+    keys = row.keys()
+    last_used_at = row["last_used_at"] if "last_used_at" in keys else ""
+    last_seen_at = row["last_seen_at"] if "last_seen_at" in keys else ""
     return {
         "token_id": row["token_id"],
         "actor_id": row["actor_id"],
@@ -276,6 +279,8 @@ def _row_to_probe_token(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "revoked_at": row["revoked_at"],
         "quarantine_reason": row["quarantine_reason"] or "",
+        "last_used_at": last_used_at or "",
+        "last_seen_at": last_seen_at or "",
     }
 
 
@@ -354,7 +359,9 @@ class AuthStore:
                         created_by TEXT,
                         created_at TEXT NOT NULL,
                         revoked_at TEXT,
-                        quarantine_reason TEXT
+                        quarantine_reason TEXT,
+                        last_used_at TEXT NOT NULL DEFAULT '',
+                        last_seen_at TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_probe_tokens_actor_id ON probe_tokens(actor_id);
                     CREATE INDEX IF NOT EXISTS idx_probe_tokens_status ON probe_tokens(status);
@@ -365,6 +372,15 @@ class AuthStore:
                     conn.execute("ALTER TABLE users ADD COLUMN recovery_code_hash TEXT")
                 if "recovery_code_updated_at" not in cols:
                     conn.execute("ALTER TABLE users ADD COLUMN recovery_code_updated_at TEXT")
+                probe_cols = {r["name"] for r in conn.execute("PRAGMA table_info(probe_tokens)").fetchall()}
+                for col in ("last_used_at", "last_seen_at"):
+                    if col not in probe_cols:
+                        try:
+                            conn.execute(f"ALTER TABLE probe_tokens ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                        except sqlite3.OperationalError as exc:
+                            # 并发初始化时可能已被其他连接补列
+                            if "duplicate column" not in str(exc).lower():
+                                raise
             finally:
                 conn.close()
 
@@ -1223,7 +1239,46 @@ class AuthStore:
             return None
         if not _scope_allows(record["scope"], required_scope):
             return None
+        now = _iso_utc(_utc_now())
+        try:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        "UPDATE probe_tokens SET last_used_at = ? WHERE token_id = ?",
+                        (now, record["token_id"]),
+                    )
+                finally:
+                    conn.close()
+        except sqlite3.Error:
+            # 活跃时间仅作审计展示，写入失败不影响鉴权结论
+            return record
+        record["last_used_at"] = now
         return record
+
+    def touch_probe_token_seen(
+        self,
+        token_id: str,
+        seen_at: str | datetime | None = None,
+    ) -> bool:
+        """记录探针最近一次心跳时间（heartbeat 路由成功后调用）。"""
+        tid = str(token_id or "").strip()
+        if not tid:
+            return False
+        if isinstance(seen_at, datetime):
+            ts = _iso_utc(seen_at.astimezone(timezone.utc) if seen_at.tzinfo else seen_at.replace(tzinfo=timezone.utc))
+        else:
+            ts = str(seen_at or "").strip() or _iso_utc(_utc_now())
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE probe_tokens SET last_seen_at = ? WHERE token_id = ?",
+                    (ts, tid),
+                )
+                return cur.rowcount > 0
+            finally:
+                conn.close()
 
     def list_probe_tokens(self, actor_id: str | None = None) -> list[dict[str, Any]]:
         """列出凭证脱敏记录（绝不返回 token_hash 或明文）。"""

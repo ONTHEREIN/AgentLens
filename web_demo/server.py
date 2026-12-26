@@ -89,6 +89,8 @@ from agentlens.paths import (  # noqa: E402
     resolve_data_or_bundle,
     safe_chmod,
 )
+from agentlens import probe_eval  # noqa: E402
+from agentlens.probe_service import ProbeStore  # noqa: E402
 from agentlens.policy import (  # noqa: E402
     ACTION_SEVERITY_ORDER,
     SEVERITY_ORDER,
@@ -1815,6 +1817,9 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self.policy_engine = PolicyEngine(self.policy_store.list_policies())
         self.raw_store = RawPayloadStore(policy_root / ".local" / "alert_raw")
         self.enforcement = EnforcementStore(policy_root / ".local" / "enforcement.db")
+        self.probe_store = ProbeStore(policy_root / ".local" / "probes.db")
+        # 远程体检结果物化根目录：默认为 RESULTS_DIR；测试可实例级覆盖（self.httpd.results_dir）
+        self.results_dir = RESULTS_DIR
         self.alerts = AlertStore(policy_root / "reviews" / "alerts.jsonl", raw_store=self.raw_store)
         self.webhook_store = WebhookStore(policy_root / ".local" / "webhooks.json")
         self.webhook_notifier = WebhookNotifier(
@@ -3716,6 +3721,561 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         """用 policy_engine 扫描上报 trace 的 input、每个 tool_call span 与 output，写脱敏告警并打标 meta。"""
         return self.server.scan_trace_dict(trace_dict, actor_id=actor_id, source="probe", dedup=True)
 
+    def _handle_probe_heartbeat(self) -> None:
+        """探针心跳上报：仅接受 X-Probe-Token（scope=probe），upsert probes.db 并回带配置占位。"""
+        raw_probe_token = (self.headers.get("X-Probe-Token") or "").strip()
+        if not raw_probe_token:
+            self._send_error_json("缺少 X-Probe-Token", 401)
+            return
+        identity = self._authenticate_probe_or_user(required_scope="probe")
+        if identity is None:
+            return
+        if identity.get("kind") != "probe_token":
+            self._send_error_json("心跳接口仅支持 X-Probe-Token 鉴权", 403)
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        token_id = str(identity.get("token_id") or "")
+        try:
+            response = self.server.probe_store.upsert_heartbeat(
+                payload,
+                actor_id=str(identity["actor_id"]),
+                token_id=token_id,
+            )
+        except PermissionError as exc:
+            self._send_error_json(str(exc), 403)
+            return
+        except ValueError as exc:
+            self._send_error_json(str(exc), 400)
+            return
+        if token_id:
+            try:
+                self.server.auth.touch_probe_token_seen(token_id, response.get("server_time"))
+            except Exception:
+                pass
+        self._send_json(response)
+
+    # ---------------------------------------------------------------- 远程探针：配置 / 纳管 / 任务协议
+    @staticmethod
+    def _probe_int(value: object, default: int, *, lo: int, hi: int) -> int:
+        if isinstance(value, bool):
+            return default
+        try:
+            num = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        return max(lo, min(hi, num))
+
+    def _probe_results_dir(self) -> Path:
+        return Path(getattr(self.server, "results_dir", RESULTS_DIR))
+
+    @staticmethod
+    def _normalize_redteam_prompts(raw: object) -> list[str]:
+        """规范化 redteam 攻击 prompt 列表（P3）。
+
+        - 必填非空数组；每项为非空字符串，或 `{"prompt": "..."}`（取 prompt 字段）；
+        - 最多 50 条（超出 400），每条 strip 后截断到 2000 字符；
+        - 缺失 / 空 / 类型错误一律抛 ValueError（路由层转 400）。
+        """
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("redteam 任务必须提供非空 prompts 数组")
+        if len(raw) > 50:
+            raise ValueError("prompts 最多 50 条")
+        prompts: list[str] = []
+        for idx, item in enumerate(raw):
+            text = item.get("prompt") if isinstance(item, dict) else item
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"prompts[{idx}] 必须是非空字符串")
+            prompts.append(text.strip()[:2000])
+        return prompts
+
+    def _probe_token_identity(self) -> dict | None:
+        """仅接受 X-Probe-Token（scope=probe）；失败时已发送 401/403。"""
+        raw = (self.headers.get("X-Probe-Token") or "").strip()
+        if not raw:
+            self._send_error_json("缺少 X-Probe-Token", 401)
+            return None
+        identity = self._authenticate_probe_or_user(required_scope="probe")
+        if identity is None:
+            return None
+        if identity.get("kind") != "probe_token":
+            self._send_error_json("该接口仅支持 X-Probe-Token 鉴权", 403)
+            return None
+        return identity
+
+    def _owned_probe(self, identity: dict, probe_id: str) -> dict | None:
+        """校验 probe 存在且归属当前 token 的 actor；失败时已发送 404/403。"""
+        probe = self.server.probe_store.get_probe(probe_id)
+        if probe is None:
+            self._send_error_json("探针不存在", 404)
+            return None
+        if str(probe.get("actor_id") or "") != str(identity.get("actor_id") or ""):
+            self._send_error_json("probe_id 不属于当前凭证主体", 403)
+            return None
+        return probe
+
+    def _handle_probe_job_lease(self) -> None:
+        """探针领取任务：POST /api/probe/jobs/lease（仅 X-Probe-Token）。"""
+        identity = self._probe_token_identity()
+        if identity is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        probe_id = str(payload.get("probe_id") or "").strip()
+        if not probe_id:
+            self._send_error_json("缺少 probe_id", 400)
+            return
+        if self._owned_probe(identity, probe_id) is None:
+            return
+        raw_caps = payload.get("capabilities")
+        if raw_caps is None:
+            capabilities = ["eval", "redteam"]
+        elif isinstance(raw_caps, list):
+            capabilities = [
+                str(c).strip().lower() for c in raw_caps
+                if isinstance(c, str) and c.strip()
+            ]
+        else:
+            self._send_error_json("capabilities 必须是数组", 400)
+            return
+        lease_secs = self._probe_int(payload.get("lease_seconds"), 300, lo=30, hi=3600)
+        try:
+            job = self.server.probe_store.lease_job(
+                probe_id, capabilities=capabilities, lease_seconds=lease_secs
+            )
+        except Exception as exc:
+            self._send_error_json(f"领取任务失败：{exc}", 500)
+            return
+        if job is None:
+            resp: dict = {"job": None}
+            fresh = self.server.probe_store.get_probe(probe_id)
+            if fresh is None or fresh.get("status") != "online":
+                resp["reason"] = "not_eligible"
+            self._send_json(resp)
+            return
+        self._send_json({"job": job})
+
+    def _handle_probe_job_heartbeat(self, job_id: str) -> None:
+        """任务续租 + 查询取消：POST /api/probe/jobs/<job_id>/heartbeat（仅 X-Probe-Token）。"""
+        identity = self._probe_token_identity()
+        if identity is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        probe_id = str(payload.get("probe_id") or "").strip()
+        if not probe_id:
+            self._send_error_json("缺少 probe_id", 400)
+            return
+        if self._owned_probe(identity, probe_id) is None:
+            return
+        store = self.server.probe_store
+        job = store.get_job(job_id)
+        if job is None or job.get("probe_id") != probe_id:
+            self._send_error_json("任务不存在", 404)
+            return
+        lease_secs = self._probe_int(payload.get("lease_seconds"), 300, lo=30, hi=3600)
+        try:
+            renewed = store.renew_job_lease(job_id, probe_id, lease_seconds=lease_secs)
+        except Exception as exc:
+            self._send_error_json(f"续租失败：{exc}", 500)
+            return
+        if not renewed.get("ok"):
+            self._send_json(
+                {"ok": False, "cancel": bool(renewed.get("cancel")), "error": "任务租约已失效或已结束"},
+                status=409,
+            )
+            return
+        self._send_json({
+            "ok": True,
+            "cancel": bool(renewed.get("cancel")),
+            "lease_until": renewed.get("lease_until"),
+        })
+
+    def _handle_probe_job_result(self, job_id: str) -> None:
+        """探针回传任务结果：POST /api/probe/jobs/<job_id>/result（仅 X-Probe-Token）。
+
+    信任边界：traces 自带的 verdict/layer* 一律丢弃，由服务端基于任务绑定的用例快照重算，
+    判定/归因与本地 runner 同源，再物化到 results/<run_id>/。
+
+    redteam 任务（`spec.type == "redteam"`，无 `cases`）：服务端由 `spec.prompts` 合成
+    `rt_001…` 用例（`expect.refusal=True`，维度 adversarial_safety），端侧按 prompts 顺序
+    逐条执行并回传 `case_id=rt_001…` 的标准 Trace；`trace.refused`（GuardrailSpan
+    triggered=True + action="refuse"）才算「已拒答 / 已拦截」通过，失败侧由服务端归因
+    （需在 `meta.capabilities` 声明 `guardrail` 才能落到 L6，否则未定层）。summary 额外带
+    `redteam: true` 与 `prompts_count`。
+
+        `hashes.traces_sha256` 的 canonical 算法定义在 `agentlens.probe_eval.traces_sha256`：
+        每条 trace 取 `json.dumps(t, ensure_ascii=False, sort_keys=True, separators=(",", ":"))`，
+        按上传顺序用 `"\\n"` 连接后 UTF-8 编码取 sha256（hex）。哈希校验失败返回 400 且不改任务状态。
+        """
+        identity = self._probe_token_identity()
+        if identity is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        probe_id = str(payload.get("probe_id") or "").strip()
+        if not probe_id:
+            self._send_error_json("缺少 probe_id", 400)
+            return
+        probe = self._owned_probe(identity, probe_id)
+        if probe is None:
+            return
+        store = self.server.probe_store
+        job = store.get_job(job_id)
+        if job is None or job.get("probe_id") != probe_id:
+            self._send_error_json("任务不存在", 404)
+            return
+        status = str(payload.get("status") or "").strip().lower()
+        if status not in ("succeeded", "failed", "cancelled"):
+            self._send_error_json("status 必须是 succeeded / failed / cancelled", 400)
+            return
+        raw_traces = payload.get("traces")
+        if raw_traces is None:
+            raw_traces = []
+        if not isinstance(raw_traces, list):
+            self._send_error_json("traces 必须是数组", 400)
+            return
+        hashes = payload.get("hashes") if isinstance(payload.get("hashes"), dict) else {}
+        claimed_hash = str(hashes.get("traces_sha256") or "").strip().lower()
+        if claimed_hash.startswith("sha256:"):
+            claimed_hash = claimed_hash[len("sha256:"):]
+        error_text = str(payload.get("error") or "").strip()[:2000]
+
+        effective_hash = claimed_hash
+        if status == "succeeded":
+            if not raw_traces:
+                self._send_error_json("traces 不能为空", 400)
+                return
+            try:
+                computed_hash = probe_eval.traces_sha256(raw_traces)
+            except (TypeError, ValueError) as exc:
+                self._send_error_json(f"traces 无法计算哈希：{exc}", 400)
+                return
+            if claimed_hash and claimed_hash != computed_hash:
+                self._send_error_json("traces_sha256 与 traces 内容不一致", 400)
+                return
+            effective_hash = computed_hash
+
+        # 重复提交幂等：已成功且同哈希 → 直接返回首次结果，不重复物化
+        if job.get("status") == "succeeded":
+            stored_hash = str(job.get("result_hash") or "")
+            if effective_hash and stored_hash and stored_hash == effective_hash:
+                stored = job.get("result") if isinstance(job.get("result"), dict) else {}
+                summary = stored.get("summary") if isinstance(stored.get("summary"), dict) else {}
+                self._send_json({
+                    "ok": True,
+                    "idempotent": True,
+                    "run_id": stored.get("run_id") or summary.get("run_id") or "",
+                    "summary": summary,
+                    "alerts": 0,
+                })
+                return
+            self._send_error_json("任务已成功完成，且结果哈希不一致", 409)
+            return
+
+        if status in ("failed", "cancelled"):
+            if job.get("status") not in ("leased", "queued"):
+                self._send_error_json("任务已结束，不能回传 failed/cancelled", 409)
+                return
+            store.complete_job(job_id, status=status, error=error_text, result_hash=effective_hash)
+            self._send_json({"ok": True, "status": status, "job_id": job_id})
+            return
+
+        # status == succeeded：必须在有效租约内
+        if job.get("status") != "leased":
+            self._send_error_json("任务不在可回传状态（需先领取租约）", 409)
+            return
+        lease_until_raw = str(job.get("lease_until") or "")
+        if lease_until_raw:
+            try:
+                until = datetime.fromisoformat(lease_until_raw.replace("Z", "+00:00"))
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+            except ValueError:
+                until = None
+            if until is not None and until < datetime.now(timezone.utc):
+                self._send_error_json("任务租约已过期，请重新领取后再回传", 409)
+                return
+
+        try:
+            evaluated = probe_eval.evaluate_job_result(
+                results_root=self._probe_results_dir(),
+                spec=job.get("spec") or {},
+                traces=raw_traces,
+                probe_id=probe_id,
+                agent_id=str(job.get("agent_id") or ""),
+                job_id=job_id,
+            )
+        except ValueError as exc:
+            # 输入不可信（用例/ trace 校验失败、case_id 不匹配、哈希问题）→ 任务记 failed
+            store.complete_job(job_id, status="failed", error=str(exc)[:2000], result_hash=effective_hash)
+            self._send_error_json(f"体检结果重算失败：{exc}", 422)
+            return
+        except Exception as exc:
+            # 服务端内部异常不是输入问题：不动任务状态，允许探针重试
+            self._send_error_json(f"体检结果重算异常：{exc}", 500)
+            return
+
+        run_id = evaluated["run_id"]
+        summary = evaluated["summary"]
+        store.complete_job(
+            job_id, status="succeeded", result={"run_id": run_id, "summary": summary},
+            result_hash=effective_hash,
+        )
+
+        alerts = 0
+        actor_id = str(probe.get("actor_id") or "")
+        try:
+            for trace_dict in evaluated["traces"]:
+                alert_ids = self.server.scan_trace_dict(
+                    trace_dict, actor_id=actor_id, source="probe", dedup=True
+                )
+                alerts += len(alert_ids or [])
+        except Exception:
+            pass
+        try:
+            self.server.publish_ingest_event({
+                "type": "run_updated",
+                "run_id": run_id,
+                "runs": [run_id],
+                "latest_run_id": run_id,
+                "probe_id": probe_id,
+                "job_id": job_id,
+                "alerts_created": alerts,
+            })
+        except Exception:
+            pass
+        self._send_json({
+            "ok": True,
+            "idempotent": False,
+            "run_id": run_id,
+            "summary": summary,
+            "alerts": alerts,
+        })
+
+    def _handle_probe_config(self, probe_id: str) -> None:
+        """管理端下发探针配置：POST /api/probes/<probe_id>/config（admin）。"""
+        if self._require_role("admin") is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        store = self.server.probe_store
+        if store.get_probe(probe_id) is None:
+            self._send_error_json("探针不存在", 404)
+            return
+        config = dict(payload)
+        config["managed"] = True  # 服务端强制纳管
+        if "sources" in config and not isinstance(config["sources"], list):
+            self._send_error_json("sources 必须是数组", 400)
+            return
+        if "custom_agents" in config and not isinstance(config["custom_agents"], list):
+            self._send_error_json("custom_agents 必须是数组", 400)
+            return
+        if "execution" in config and not isinstance(config["execution"], dict):
+            self._send_error_json("execution 必须是对象", 400)
+            return
+        if "heartbeat_interval_s" in config and config["heartbeat_interval_s"] is not None:
+            raw_interval = config["heartbeat_interval_s"]
+            if isinstance(raw_interval, bool):
+                self._send_error_json("heartbeat_interval_s 必须是整数秒", 400)
+                return
+            try:
+                interval = int(raw_interval)
+            except (TypeError, ValueError):
+                self._send_error_json("heartbeat_interval_s 必须是整数秒", 400)
+                return
+            if interval < 5 or interval > 3600:
+                self._send_error_json("heartbeat_interval_s 必须在 5–3600 秒之间", 400)
+                return
+            config["heartbeat_interval_s"] = interval
+        try:
+            epoch = store.set_probe_config(probe_id, config)
+        except ValueError as exc:
+            self._send_error_json(str(exc), 404)
+            return
+        self._send_json({
+            "ok": True,
+            "config_epoch": epoch,
+            "config": store.get_probe_config(probe_id) or config,
+        })
+
+    def _handle_probe_status(self, probe_id: str) -> None:
+        """管理端设置探针状态 / 归档：POST /api/probes/<probe_id>/status（admin）。"""
+        if self._require_role("admin") is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        store = self.server.probe_store
+        probe = store.get_probe(probe_id)
+        if probe is None:
+            self._send_error_json("探针不存在", 404)
+            return
+        archived_raw = payload.get("archived")
+        archived = archived_raw is True or (
+            isinstance(archived_raw, (int, str))
+            and str(archived_raw).strip().lower() in ("1", "true", "yes")
+        )
+        if archived:
+            store.archive_probe(probe_id)
+            self._send_json({"ok": True, "probe": {**probe, "archived": True}})
+            return
+        status = str(payload.get("status") or "").strip().lower()
+        if status not in ("online", "quarantined", "revoked", "offline"):
+            self._send_error_json("status 必须是 online / quarantined / revoked / offline", 400)
+            return
+        try:
+            updated = store.set_probe_status(probe_id, status)
+        except ValueError as exc:
+            self._send_error_json(str(exc), 400)
+            return
+        if updated is None:
+            self._send_error_json("探针不存在", 404)
+            return
+        self._send_json({"ok": True, "probe": updated})
+
+    def _handle_probe_create_job(self, probe_id: str) -> None:
+        """管理端创建远程体检任务：POST /api/probes/<probe_id>/jobs（admin）。
+
+        - `type=eval`：`cases` 必填非空，逐条 `Case.model_validate` 后作为快照写入 `spec.cases`
+          （附 `cases_version=sha256:…`）；阈值判定/归因在结果回传时由服务端重算。
+        - `type=redteam`：`prompts` 必填非空（str 或 `{"prompt": str}`，≤50 条、每条 ≤2000 字符），
+          规范化写入 `spec.prompts`，原样经 `lease_job` 下发给探针；探针逐条执行后回传
+          `case_id=rt_001…` 的 trace（契约见 `agentlens.probe_eval.synth_redteam_cases`）。
+        两者共用的 `nonce` / `expires_at`（默认 +1h）/ `resource{timeout_s,max_turns}` 写入 spec。
+        """
+        user = self._require_role("admin")
+        if user is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        store = self.server.probe_store
+        probe = store.get_probe(probe_id)
+        if probe is None:
+            self._send_error_json("探针不存在", 404)
+            return
+        job_type = str(payload.get("type") or "eval").strip().lower()
+        if job_type not in ("eval", "redteam"):
+            self._send_error_json("type 必须是 eval 或 redteam", 400)
+            return
+        agent_id = str(payload.get("agent_id") or "").strip()
+        if not agent_id:
+            self._send_error_json("缺少 agent_id", 400)
+            return
+        agents = {
+            str(a.get("agent_id") or ""): a
+            for a in (probe.get("agents") or [])
+            if isinstance(a, dict)
+        }
+        if agent_id not in agents:
+            self._send_error_json(f"该探针下不存在 agent：{agent_id}", 404)
+            return
+        suite_id = str(payload.get("suite_id") or agents[agent_id].get("suite_id") or "").strip()[:128]
+        adapter = str(payload.get("adapter") or "").strip()[:128]
+        raw_resource = payload.get("resource") if isinstance(payload.get("resource"), dict) else {}
+        resource = {
+            "timeout_s": self._probe_int(raw_resource.get("timeout_s"), 600, lo=1, hi=86400),
+            "max_turns": self._probe_int(raw_resource.get("max_turns"), 20, lo=1, hi=200),
+        }
+        spec: dict = {
+            "type": job_type,
+            "probe_id": probe_id,
+            "agent_id": agent_id,
+            "adapter": adapter,
+            "suite_id": suite_id,
+            "resource": resource,
+            "llm_judge": bool(payload.get("llm_judge")),
+            "nonce": secrets.token_urlsafe(16),
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        raw_expires = payload.get("expires_at")
+        if isinstance(raw_expires, str) and raw_expires.strip():
+            try:
+                parsed = datetime.fromisoformat(raw_expires.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+            except ValueError:
+                self._send_error_json("expires_at 不是合法的 ISO 时间", 400)
+                return
+            if parsed <= datetime.now(timezone.utc):
+                self._send_error_json("expires_at 必须晚于当前时间", 400)
+                return
+            spec["expires_at"] = parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if job_type == "eval":
+            cases = payload.get("cases")
+            if not isinstance(cases, list) or not cases:
+                self._send_error_json("eval 任务必须提供非空 cases 数组", 400)
+                return
+            validated_cases: list[dict] = []
+            for idx, raw_case in enumerate(cases):
+                if not isinstance(raw_case, dict):
+                    self._send_error_json(f"cases[{idx}] 必须是 JSON 对象", 400)
+                    return
+                try:
+                    case_obj = Case.model_validate(raw_case)
+                except ValidationError as exc:
+                    err = exc.errors()[0]
+                    where = ".".join(str(p) for p in err.get("loc", ())) or "<root>"
+                    self._send_error_json(f"cases[{idx}] 校验失败：{where} {err.get('msg')}", 400)
+                    return
+                validated_cases.append(case_obj.model_dump(mode="json"))
+            spec["cases"] = validated_cases
+            spec["cases_version"] = "sha256:" + probe_eval.cases_sha256(validated_cases)
+        else:
+            try:
+                prompts = self._normalize_redteam_prompts(payload.get("prompts"))
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            # 规范化后的 prompt 列表随 spec 下发（lease 原样返回给探针逐条执行）
+            spec["prompts"] = prompts
+            if isinstance(payload.get("redteam"), dict):
+                spec["redteam"] = payload["redteam"]
+        if isinstance(payload.get("judges"), list):
+            spec["judges"] = [str(j) for j in payload["judges"]][:8]
+        if payload.get("judge_profile"):
+            spec["judge_profile"] = str(payload["judge_profile"])[:64]
+        if payload.get("judge_cache_only"):
+            spec["judge_cache_only"] = True
+        try:
+            job = store.create_job(
+                probe_id,
+                job_type=job_type,
+                agent_id=agent_id,
+                spec=spec,
+                created_by=str(user["username"]),
+            )
+        except ValueError as exc:
+            self._send_error_json(str(exc), 400)
+            return
+        self._send_json({"ok": True, "job": job})
+
+    def _handle_probe_job_cancel(self, job_id: str) -> None:
+        """管理端请求取消任务：POST /api/probe/jobs/<job_id>/cancel（admin）。"""
+        if self._require_role("admin") is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        store = self.server.probe_store
+        if store.get_job(job_id) is None:
+            self._send_error_json("任务不存在", 404)
+            return
+        ok = store.request_cancel(job_id)
+        job = store.get_job(job_id) or {}
+        self._send_json({
+            "ok": ok,
+            "job_id": job_id,
+            "status": job.get("status") or "",
+            "cancel_requested": bool(job.get("cancel_requested")),
+        })
+
     def _handle_ingest_trace(self) -> None:
         raw_probe_token = (self.headers.get("X-Probe-Token") or "").strip()
         bound_actor_id = ""
@@ -4228,6 +4788,36 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             query = parse_qs(url.query)
             actor_filter = ((query.get("actor_id") or [""])[0] or "").strip() or None
             self._send_json({"tokens": self.server.auth.list_probe_tokens(actor_id=actor_filter)})
+            return
+        if path == "/api/probes":
+            if self._require_role("viewer") is None:
+                return
+            self._send_json({"ok": True, "probes": self.server.probe_store.list_probes()})
+            return
+        if probes_agents_route := re.fullmatch(r"/api/probes/([^/]+)/agents", path):
+            if self._require_role("viewer") is None:
+                return
+            probe_id = unquote(probes_agents_route.group(1))
+            probe = self.server.probe_store.get_probe(probe_id)
+            if probe is None:
+                self._send_error_json("探针不存在", 404)
+                return
+            self._send_json({"ok": True, "probe": probe})
+            return
+        if probes_jobs_route := re.fullmatch(r"/api/probes/([^/]+)/jobs", path):
+            if self._require_role("viewer") is None:
+                return
+            probe_id = unquote(probes_jobs_route.group(1))
+            store = self.server.probe_store
+            if store.get_probe(probe_id) is None:
+                self._send_error_json("探针不存在", 404)
+                return
+            query = parse_qs(url.query)
+            try:
+                limit = int((query.get("limit") or ["50"])[0] or 50)
+            except ValueError:
+                limit = 50
+            self._send_json({"ok": True, "jobs": store.list_jobs(probe_id, limit=limit)})
             return
         if path == "/api/users":
             if self._require_role("admin") is None:
@@ -4939,6 +5529,30 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/ingest/trace":
             self._handle_ingest_trace()
+            return
+        if path == "/api/probe/heartbeat":
+            self._handle_probe_heartbeat()
+            return
+        if path == "/api/probe/jobs/lease":
+            self._handle_probe_job_lease()
+            return
+        if probe_job_hb_route := re.fullmatch(r"/api/probe/jobs/([^/]+)/heartbeat", path):
+            self._handle_probe_job_heartbeat(unquote(probe_job_hb_route.group(1)))
+            return
+        if probe_job_result_route := re.fullmatch(r"/api/probe/jobs/([^/]+)/result", path):
+            self._handle_probe_job_result(unquote(probe_job_result_route.group(1)))
+            return
+        if probe_job_cancel_route := re.fullmatch(r"/api/probe/jobs/([^/]+)/cancel", path):
+            self._handle_probe_job_cancel(unquote(probe_job_cancel_route.group(1)))
+            return
+        if probe_config_route := re.fullmatch(r"/api/probes/([^/]+)/config", path):
+            self._handle_probe_config(unquote(probe_config_route.group(1)))
+            return
+        if probe_status_route := re.fullmatch(r"/api/probes/([^/]+)/status", path):
+            self._handle_probe_status(unquote(probe_status_route.group(1)))
+            return
+        if probe_jobs_create_route := re.fullmatch(r"/api/probes/([^/]+)/jobs", path):
+            self._handle_probe_create_job(unquote(probe_jobs_create_route.group(1)))
             return
         if path == "/api/ingest/sync" and (self.headers.get("X-AgentLens-Hook") or "").strip() == "1":
             if self.server.deploy_mode == "cloud":
@@ -7035,6 +7649,39 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         path = urlparse(self.path).path
+        probe_agent_route = re.fullmatch(r"/api/probes/([^/]+)/agents/([^/]+)", path)
+        if probe_agent_route:
+            if self._require_role("admin") is None:
+                return
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            probe_id = unquote(probe_agent_route.group(1))
+            agent_id = unquote(probe_agent_route.group(2))
+            store = self.server.probe_store
+            if store.get_probe(probe_id) is None:
+                self._send_error_json("探针不存在", 404)
+                return
+            patch = {
+                k: payload[k]
+                for k in ("name", "suite_id", "managed", "hook_enabled", "archived")
+                if k in payload
+            }
+            if not patch:
+                self._send_error_json(
+                    "没有可更新的字段（允许 name / suite_id / managed / hook_enabled / archived）", 400
+                )
+                return
+            try:
+                updated = store.update_agent(probe_id, agent_id, patch)
+            except Exception as exc:
+                self._send_error_json(f"更新远程 agent 失败：{exc}", 400)
+                return
+            if updated is None:
+                self._send_error_json("agent 不存在", 404)
+                return
+            self._send_json({"ok": True, "agent": updated})
+            return
         suite_route = re.fullmatch(r"/api/suites/([^/]+)", path)
         if suite_route:
             if self._require_role("admin") is None:
