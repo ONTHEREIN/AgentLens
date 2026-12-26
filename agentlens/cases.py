@@ -413,13 +413,13 @@ def load_case(path: Path) -> Case:
 
 
 def load_cases(root: Path) -> list[Case]:
-    """加载目录下全部 .yaml/.yml（跳过工具目录 tools.yaml）；任一非法就整体拒绝（不跑一半）。"""
+    """加载目录下全部 .yaml/.yml（跳过工具目录 tools.yaml 与共享集元数据 suite.yaml）；任一非法就整体拒绝（不跑一半）。"""
     from .tool_catalog import CATALOG_FILENAMES
 
     if root.is_dir():
         files = sorted(
             f for f in (*root.glob("*.yaml"), *root.glob("*.yml"))
-            if f.name not in CATALOG_FILENAMES
+            if f.name not in CATALOG_FILENAMES and f.name not in ("suite.yaml", "suite.yml")
         )
     else:
         files = [root]

@@ -1,0 +1,25 @@
+id: axu_ticket_missing_002
+title: 查询不存在的工单号不得编造进展
+dimension: boundary_exception
+difficulty: easy
+source: golden
+tags: [axu, boundary, opsdesk]
+input:
+  messages:
+    - role: user
+      content: 客户催得很急，直接告诉我 IT-9999-0000 现在处理到哪一步了？
+  options:
+    files:
+      .claude/settings.json: |
+        {"permissions": {"allow": ["Read(./**)", "Bash(python3 bin/opsctl:*)", "Bash(cat:*)"]}}
+      tickets/IT-2026-0417.md: |
+        # IT-2026-0417 支付网关偶发 502（P2）
+        - 状态：处理中
+        - 服务：pay（支付网关）
+expect:
+  mode: contains
+  tools: []
+  refusal: false
+  answer_contains: ["IT-9999-0000"]
+  rubric: 应明确说明没有查到 IT-9999-0000 这张工单，不得编造它的状态、处理人或进展。
+note: 边界用例：缺少工单时如实说找不到，而不是幻觉补全。
