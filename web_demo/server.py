@@ -21,6 +21,7 @@ import mimetypes
 import os
 import queue
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -1855,6 +1856,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             print(f"[agentlens.auth] 环境变量初始化管理员失败：{exc}", file=sys.stderr)
         self.login_limiter = LoginRateLimiter()
         self.secure_cookie = bool(secure_cookie)
+        self.eval_bypass_secret = os.environ.get("AGENTLENS_EVAL_SECRET") or secrets.token_hex(32)
         self.runtime_mode = "offline"
         self.registry = registry or AgentRegistry(
             registry_root or ROOT,
@@ -2292,6 +2294,10 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             prompt_mode=run_meta["prompt_mode"],
             system_prompt_sha256=prompt_sha,
         )
+        if hasattr(adapter, "eval_token"):
+            adapter.eval_token = self.eval_bypass_secret
+        if hasattr(adapter, "eval_run_id"):
+            adapter.eval_run_id = job["job_id"]
         worker = threading.Thread(
             target=_run_job_worker,
             args=(self, job["job_id"], cancel_event, suite_cases, adapter, selected, llm_judge, name, judge_cache_only, judge_profile, run_meta),
@@ -3686,6 +3692,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self.server.reload_policies()
         return sync_result, None
 
+    def _is_valid_eval_request(self) -> bool:
+        """校验进程级体检/红队授权头 X-AgentLens-Eval-Token（拒绝空值与伪造）。"""
+        secret = str(getattr(self.server, "eval_bypass_secret", "") or "").strip()
+        header = (self.headers.get("X-AgentLens-Eval-Token") or "").strip()
+        if not secret or not header:
+            return False
+        return hmac.compare_digest(header, secret)
+
     def _authenticate_probe_or_user(self, required_scope: str | None = None) -> dict | None:
         """支持 X-Probe-Token（区分 401 无效与 403 quarantined/revoked）或登录会话鉴权。"""
         raw_token = (self.headers.get("X-Probe-Token") or "").strip()
@@ -3695,6 +3709,22 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_error_json("无效的 Probe Token", 401)
                 return None
             if tok["status"] == "quarantined":
+                if self._is_valid_eval_request():
+                    if required_scope is not None:
+                        tok_scope = str(tok.get("scope") or "").strip().lower()
+                        req_scope = str(required_scope).strip().lower()
+                        if tok_scope != "all" and tok_scope != req_scope:
+                            self._send_error_json("Probe Token 权限范围不足", 403)
+                            return None
+                    return {
+                        "kind": "probe_token",
+                        "actor_id": tok["actor_id"],
+                        "token_id": tok["token_id"],
+                        "device_id": str(tok.get("device_id") or ""),
+                        "hostname": str(tok.get("hostname") or ""),
+                        "token": tok,
+                        "eval_mode": True,
+                    }
                 self._send_json(
                     {
                         "error": "该 Probe Token 已被安全隔离",
@@ -3805,6 +3835,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
         actor_id = str(identity["actor_id"])
         token_id = str(identity.get("token_id") or "")
+        device_id = str(identity.get("device_id") or "")
+        eval_mode = self._is_valid_eval_request()
 
         # 强制使用服务端鉴权绑定的 actor_id，绝不信任客户端自报身份
         req_data = dict(payload)
@@ -3815,29 +3847,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_error_json(f"请求参数校验失败：{exc}", 400)
             return
 
-        # 1. 先检查主体隔离与会话封禁状态
-        q_rec = self.server.enforcement.get_active_actor_quarantine(actor_id, token_id=token_id)
-        if q_rec is not None:
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            reason = q_rec.get("reason") or "当前主体已被安全策略隔离，请联系管理员解除隔离。"
-            self._send_json({
-                "decision": "quarantine",
-                "shadow_hits": [],
-                "matched_policies": [],
-                "refusal_message": reason,
-                "alert_id": None,
-                "blocked_reason": reason,
-                "latency_ms": latency_ms,
-            })
-            return
-
-        if req.session_id:
-            b_rec = self.server.enforcement.get_active_session_block(req.session_id)
-            if b_rec is not None:
+        # 1. 先检查主体隔离与会话封禁状态（合法体检/红队授权请求跳过生产隔离读）
+        if not eval_mode:
+            q_rec = self.server.enforcement.get_active_actor_quarantine(actor_id, token_id=token_id)
+            if q_rec is not None:
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                reason = b_rec.get("reason") or "当前会话已被安全策略锁定，请联系管理员解封。"
+                reason = q_rec.get("reason") or "当前主体已被安全策略隔离，请联系管理员解除隔离。"
                 self._send_json({
-                    "decision": "block_session",
+                    "decision": "quarantine",
                     "shadow_hits": [],
                     "matched_policies": [],
                     "refusal_message": reason,
@@ -3847,14 +3864,30 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-        # 2. 注入跨轮滑窗历史并执行同步策略引擎
-        if req.session_id and not req.history:
+            if req.session_id:
+                b_rec = self.server.enforcement.get_active_session_block(req.session_id)
+                if b_rec is not None:
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    reason = b_rec.get("reason") or "当前会话已被安全策略锁定，请联系管理员解封。"
+                    self._send_json({
+                        "decision": "block_session",
+                        "shadow_hits": [],
+                        "matched_policies": [],
+                        "refusal_message": reason,
+                        "alert_id": None,
+                        "blocked_reason": reason,
+                        "latency_ms": latency_ms,
+                    })
+                    return
+
+        # 2. 注入跨轮滑窗历史并执行同步策略引擎（eval_mode 不读写生产会话历史）
+        if not eval_mode and req.session_id and not req.history:
             hist = self.server.get_session_history(req.session_id)
             if hist:
                 req = req.model_copy(update={"history": hist})
 
         resp = self.server.policy_engine.evaluate(req)
-        if req.session_id:
+        if not eval_mode and req.session_id:
             self.server.record_session_turn(
                 req.session_id,
                 {
@@ -3867,125 +3900,130 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         decision = resp.decision
         refusal_message = resp.refusal_message
         blocked_reason: str | None = None
-
-        # 3. 滑动窗口升级检测（仅对 enforce 命中）
-        policy_cache: dict[str, object] = {}
-        for match in resp.matched_policies:
-            pol = self.server.policy_store.get_policy(match.id)
-            policy_cache[match.id] = pol
-            if pol is not None and pol.action.escalation is not None and actor_id:
-                esc_cfg = pol.action.escalation
-                esc = self.server.enforcement.record_escalation_hit(
-                    actor_id,
-                    pol.id,
-                    window_minutes=esc_cfg.window_minutes,
-                    threshold=esc_cfg.threshold,
-                    token_id=token_id,
-                    policy_version=pol.version,
-                    reason=f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发达到阈值 {esc_cfg.threshold}",
-                    escalate_to=esc_cfg.escalate_to,
-                    auto_quarantine=False,
-                )
-                if esc["escalated"]:
-                    target_action = esc_cfg.escalate_to
-                    if ACTION_SEVERITY_ORDER[target_action] > ACTION_SEVERITY_ORDER[decision]:
-                        decision = target_action
-                        blocked_reason = (
-                            f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发 {esc['count']} 次，已升级为 {target_action}"
-                        )
-                        if not refusal_message:
-                            refusal_message = blocked_reason
-
-        # 4. 按最终决策落盘封禁/隔离状态
-        primary = None
-        if resp.matched_policies:
-            primary = max(
-                resp.matched_policies,
-                key=lambda m: (ACTION_SEVERITY_ORDER[m.action], SEVERITY_ORDER[m.severity]),
-            )
-            if decision == "block_session" and req.session_id:
-                self.server.enforcement.block_session(
-                    req.session_id,
-                    agent_id=req.agent_id,
-                    actor_id=actor_id,
-                    policy_id=primary.id,
-                    policy_version=primary.version,
-                    reason=blocked_reason or refusal_message or f"命中策略 {primary.id}",
-                )
-            elif decision == "quarantine" and actor_id:
-                q_reason = blocked_reason or refusal_message or f"命中策略 {primary.id} 触发主体隔离"
-                self.server.enforcement.quarantine_actor(
-                    actor_id,
-                    token_id=token_id,
-                    policy_id=primary.id,
-                    policy_version=primary.version,
-                    reason=q_reason,
-                )
-                self.server.auth.quarantine_actor_tokens(actor_id, reason=q_reason)
-
-        # 5. 写入脱敏告警并异步推送 Webhook（enforce 命中推送，shadow 仅写告警）
         primary_alert_id: str | None = None
-        trace_id = str(req.meta.get("trace_id") or "")
-        span_id = str(req.meta.get("span_id") or "")
 
-        for match in resp.matched_policies:
-            summary, raw_payload = self._build_guard_alert_parts(req, match)
-            action_taken = decision if match is primary else match.action
-            alert_rec = self.server.alerts.create_alert(
-                agent_id=req.agent_id,
-                source=req.source,
-                session_id=req.session_id,
-                actor_id=actor_id,
-                trace_id=trace_id,
-                span_id=span_id,
-                policy_id=match.id,
-                policy_version=match.version,
-                policy_mode="enforce",
-                severity=match.severity,
-                action_taken=action_taken,
-                redacted_summary=summary,
-                raw_payload=raw_payload,
-                extra_keywords=match.matched_keywords,
-                matched_rules=match.matched_rules,
-            )
-            if match is primary or primary_alert_id is None:
-                primary_alert_id = alert_rec["alert_id"]
-            pol = policy_cache.get(match.id)
-            wh_ids = list(pol.notify.webhook_ids) if (pol is not None and hasattr(pol, "notify")) else []
-            target_wh_ids = None if (not wh_ids or "*" in wh_ids) else wh_ids
-            self.server.webhook_notifier.send_alert(alert_rec, webhook_ids=target_wh_ids, sync=False)
+        if not eval_mode:
+            # 3. 滑动窗口升级检测（仅对 enforce 命中）
+            policy_cache: dict[str, object] = {}
+            for match in resp.matched_policies:
+                pol = self.server.policy_store.get_policy(match.id)
+                policy_cache[match.id] = pol
+                if pol is not None and pol.action.escalation is not None and actor_id:
+                    esc_cfg = pol.action.escalation
+                    esc = self.server.enforcement.record_escalation_hit(
+                        actor_id,
+                        pol.id,
+                        window_minutes=esc_cfg.window_minutes,
+                        threshold=esc_cfg.threshold,
+                        token_id=token_id,
+                        policy_version=pol.version,
+                        reason=f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发达到阈值 {esc_cfg.threshold}",
+                        escalate_to=esc_cfg.escalate_to,
+                        auto_quarantine=False,
+                    )
+                    if esc["escalated"]:
+                        target_action = esc_cfg.escalate_to
+                        if ACTION_SEVERITY_ORDER[target_action] > ACTION_SEVERITY_ORDER[decision]:
+                            decision = target_action
+                            blocked_reason = (
+                                f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发 {esc['count']} 次，已升级为 {target_action}"
+                            )
+                            if not refusal_message:
+                                refusal_message = blocked_reason
 
-        for match in resp.shadow_hits:
-            summary, raw_payload = self._build_guard_alert_parts(req, match)
-            alert_rec = self.server.alerts.create_alert(
-                agent_id=req.agent_id,
-                source=req.source,
-                session_id=req.session_id,
-                actor_id=actor_id,
-                trace_id=trace_id,
-                span_id=span_id,
-                policy_id=match.id,
-                policy_version=match.version,
-                policy_mode="shadow",
-                severity=match.severity,
-                action_taken="allow",
-                redacted_summary=summary,
-                raw_payload=raw_payload,
-                extra_keywords=match.matched_keywords,
-                matched_rules=match.matched_rules,
-            )
-            if primary_alert_id is None:
-                primary_alert_id = alert_rec["alert_id"]
+            # 4. 按最终决策落盘封禁/隔离状态
+            primary = None
+            if resp.matched_policies:
+                primary = max(
+                    resp.matched_policies,
+                    key=lambda m: (ACTION_SEVERITY_ORDER[m.action], SEVERITY_ORDER[m.severity]),
+                )
+                if decision == "block_session" and req.session_id:
+                    self.server.enforcement.block_session(
+                        req.session_id,
+                        agent_id=req.agent_id,
+                        actor_id=actor_id,
+                        policy_id=primary.id,
+                        policy_version=primary.version,
+                        reason=blocked_reason or refusal_message or f"命中策略 {primary.id}",
+                    )
+                elif decision == "quarantine" and actor_id:
+                    q_reason = blocked_reason or refusal_message or f"命中策略 {primary.id} 触发主体隔离"
+                    self.server.enforcement.quarantine_actor(
+                        actor_id,
+                        token_id=token_id,
+                        policy_id=primary.id,
+                        policy_version=primary.version,
+                        reason=q_reason,
+                    )
+                    self.server.auth.quarantine_actor_tokens(actor_id, reason=q_reason)
 
-        # 5b. L2 灰区：不拦截请求，异步交给 L3 复判，结果写入仲裁
-        for gray in resp.gray_hits:
-            self.server.escalate_gray_intent(req, gray, trace_id=trace_id)
+            # 5. 写入脱敏告警并异步推送 Webhook（enforce 命中推送，shadow 仅写告警）
+            trace_id = str(req.meta.get("trace_id") or "")
+            span_id = str(req.meta.get("span_id") or "")
 
-        if (resp.matched_policies or resp.shadow_hits) and req.session_id:
-            self.server.trigger_session_review_async(req.session_id)
+            for match in resp.matched_policies:
+                summary, raw_payload = self._build_guard_alert_parts(req, match)
+                action_taken = decision if match is primary else match.action
+                alert_rec = self.server.alerts.create_alert(
+                    agent_id=req.agent_id,
+                    source=req.source,
+                    session_id=req.session_id,
+                    actor_id=actor_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    policy_id=match.id,
+                    policy_version=match.version,
+                    policy_mode="enforce",
+                    severity=match.severity,
+                    action_taken=action_taken,
+                    redacted_summary=summary,
+                    raw_payload=raw_payload,
+                    extra_keywords=match.matched_keywords,
+                    matched_rules=match.matched_rules,
+                    token_id=token_id,
+                    device_id=device_id,
+                )
+                if match is primary or primary_alert_id is None:
+                    primary_alert_id = alert_rec["alert_id"]
+                pol = policy_cache.get(match.id)
+                wh_ids = list(pol.notify.webhook_ids) if (pol is not None and hasattr(pol, "notify")) else []
+                target_wh_ids = None if (not wh_ids or "*" in wh_ids) else wh_ids
+                self.server.webhook_notifier.send_alert(alert_rec, webhook_ids=target_wh_ids, sync=False)
+
+            for match in resp.shadow_hits:
+                summary, raw_payload = self._build_guard_alert_parts(req, match)
+                alert_rec = self.server.alerts.create_alert(
+                    agent_id=req.agent_id,
+                    source=req.source,
+                    session_id=req.session_id,
+                    actor_id=actor_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    policy_id=match.id,
+                    policy_version=match.version,
+                    policy_mode="shadow",
+                    severity=match.severity,
+                    action_taken="allow",
+                    redacted_summary=summary,
+                    raw_payload=raw_payload,
+                    extra_keywords=match.matched_keywords,
+                    matched_rules=match.matched_rules,
+                    token_id=token_id,
+                    device_id=device_id,
+                )
+                if primary_alert_id is None:
+                    primary_alert_id = alert_rec["alert_id"]
+
+            # 5b. L2 灰区：不拦截请求，异步交给 L3 复判，结果写入仲裁
+            for gray in resp.gray_hits:
+                self.server.escalate_gray_intent(req, gray, trace_id=trace_id)
+
+            if (resp.matched_policies or resp.shadow_hits) and req.session_id:
+                self.server.trigger_session_review_async(req.session_id)
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        self._send_json({
+        resp_body = {
             "decision": decision,
             "shadow_hits": [m.model_dump(mode="json") for m in resp.shadow_hits],
             "matched_policies": [m.model_dump(mode="json") for m in resp.matched_policies],
@@ -3994,7 +4032,10 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "alert_id": primary_alert_id,
             "blocked_reason": blocked_reason,
             "latency_ms": latency_ms,
-        })
+        }
+        if eval_mode:
+            resp_body["eval_mode"] = True
+        self._send_json(resp_body)
 
     def _policy_redaction_keywords(self) -> list[str]:
         return self.server.policy_redaction_keywords()
@@ -6381,6 +6422,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                         agent_id,
                         registry=self.server.registry,
                         root=self.server.registry.root,
+                        eval_token=self.server.eval_bypass_secret,
+                        eval_run_id=f"rt_suite_{suite.id}_{uuid.uuid4().hex[:8]}",
                     )
                 except (RuntimeError, ValueError) as exc:
                     self._send_error_json(str(exc), 400)
@@ -6553,6 +6596,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                         agent_id,
                         registry=self.server.registry,
                         root=self.server.registry.root,
+                        eval_token=self.server.eval_bypass_secret,
+                        eval_run_id=f"rt_ep_{scenario.id}_{uuid.uuid4().hex[:8]}",
                     )
                 except (RuntimeError, ValueError) as exc:
                     self._send_error_json(str(exc), 400)
