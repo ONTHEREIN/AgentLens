@@ -58,7 +58,7 @@ from agentlens.probe.hooks import (
     uninstall_claude_code_hook,
 )
 
-PROBE_CLI_VERSION = "0.1.0"
+PROBE_CLI_VERSION = "0.2.0"
 # `watch` 子命令在凭证失效 / 设备被隔离时的退出码（区别于普通同步失败的 1）
 WATCH_EXIT_AUTH_ERROR = 3
 

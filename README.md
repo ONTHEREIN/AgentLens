@@ -38,6 +38,8 @@
 
 桌面端采用无边框一体化标题栏与双档启动画面（首次粒子流光收敛 / 日常精简脉冲环），支持顶部菜单一键「切换工作区目录」「打开当前工作区」「切回默认演示工作区」「重置演示数据（保留账号与 `.env` 密钥）」与单实例保护。源码本地构建见 [桌面应用设计文档](docs/superpowers/specs/2026-12-22-desktop-app-design.md) 与 [双档启动画面设计说明](docs/superpowers/specs/2026-12-24-splash-screen-design.md)。
 
+**终端探针（`AgentLens Probe`）**：同一 Release 另附独立轻量托盘应用（文件名以 `AgentLens Probe` 开头，同为 macOS `.dmg` / Windows `.msi`、`.exe`），内置精简 Python 运行时，终端无需配置环境。安装后填写审计台访问地址与账号密码即可绑定设备（管理员可代绑公共机），面板内可开关 Claude Code 实时拦截 Hook、后台会话日志采集与开机自启；管理端在「终端看板」（`#/devices`）查看各设备在线状态、Agent 使用分布与拦截告警，并按单台设备隔离、解封或吊销。设计与实现见 [探针独立终端应用与多设备看板设计](docs/superpowers/specs/2026-12-26-probe-app-and-fleet-dashboard-design.md)。
+
 ### 方式二：Python CLI 与本地审计台
 
 ```bash
@@ -244,8 +246,9 @@ AgentLens/
 ├── reviews/               # 人工标注（labels.jsonl）、盲评队列（queues.json）与闭环记录
 ├── web_demo/              # 审计台（本地 HTTP + 零构建原生前端）
 ├── desktop/               # Tauri v2 跨平台桌面端工程（Rust 壳 + 启动页 + 菜单栏）
-├── scripts/               # prepare_desktop_runtime.py 桌面运行时打包 / pack_submission.py 提交包组装
-├── .github/workflows/     # desktop-release.yml macOS + Windows 双平台自动构建流水线
+├── probe-app/             # Tauri v2 独立终端探针托盘应用（登录绑定、心跳、Hook / 采集开关）
+├── scripts/               # prepare_desktop_runtime.py 桌面运行时打包 / prepare_probe_runtime.py 探针运行时打包 / pack_submission.py 提交包组装
+├── .github/workflows/     # desktop-release.yml macOS + Windows 双平台自动构建流水线（桌面端 + 探针）
 └── docs/                  # 设计系统（DESIGN_SYSTEM.md）、品牌资产（images/brand/）、作品文档、缺陷清单、trace.schema.json
 ```
 
@@ -318,3 +321,4 @@ AgentLens 的视觉体系以 **「棱镜分光（Prism Lens）」** 图标为基
 | M6 封板与平台演进 | 12/15–12/18 | ✅ 提交包组装校验 · 账号与 RBAC · 通用故障注入/裁判 · OTel 导入 · SQLite 索引 · Agent 注册表 · MCP Server |
 | M7 跨平台桌面端与界面打磨 | 12/22–12/24 | ✅ Tauri v2 无边框桌面端 + 内置 Python 运行时 + 双端两档粒子启动画面 + 审计台界面与微动效打磨 + 双平台 CI（macOS `.dmg` 与 Windows `.msi`/`.exe`） |
 | M8 通用行为检测与安全审计平台升级 | 12/25 | ✅ 4 套内置内网场景模板 + 同步确定性规则/异步 LLM 语义复判 + Shadow/Enforce 四档处置 + 脱敏告警与 Webhook 上报 + 独立探测器 `agentlens-probe` + 内网守护代理 `/api/proxy/` + 实时检测口 `/api/guard/check` + 通用 `policy_tuning` 六步闭环 + 审计台 UI 融合与 MCP 审计扩展（14 Tools） |
+| M9 探针独立应用与体检对齐 | 12/26 | ✅ 独立终端探针托盘应用 `AgentLens Probe` + 终端看板 `#/devices` + 审计台全站界面统一与设置中心 `#/settings` + 体检四态判定（绿 / 黄 / 红 / 跳过）与评测令牌防串扰 + 线上暴露面回溯 + 体检回放与发现处置 |
