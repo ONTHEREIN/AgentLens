@@ -1878,6 +1878,13 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             dataset_store=self.policy_dataset,
             loops_dir=effective_loops_dir,
         )
+        restored_shadows = self.policy_loop.restore_active_shadows()
+        if restored_shadows:
+            print(
+                f"已恢复 {len(restored_shadows)} 个并行 Shadow 候选策略："
+                + ", ".join(f"{r['policy_id']}({r['loop_id']})" for r in restored_shadows),
+                flush=True,
+            )
         self._semantic_submitted_lock = threading.Lock()
         self._semantic_submitted_traces: set[str] = set()
         self._session_history_lock = threading.RLock()
@@ -4847,6 +4854,11 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_error_json(str(exc), 400)
                 return
+            if record.get("kind") == "policy_tuning":
+                record = dict(record)
+                record["shadow_mounted"] = self.server.policy_loop.shadow_mounted(
+                    lid, str(record.get("policy_id") or "")
+                )
             self._send_json({"loop": record})
         elif path == "/api/loop-cockpit/summary":
             self._send_json(self.server.loop_cockpit_summary())
@@ -5953,9 +5965,11 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                     record = self.server.policy_loop.start_shadow(lid)
                 elif action == "sync_shadow":
                     record = self.server.policy_loop.sync_shadow_stats(lid)
+                elif action == "stop_shadow":
+                    record = self.server.policy_loop.stop_shadow(lid)
                 else:
                     self._send_error_json(
-                        "action 必须是 attribution / proposal / replay_verify / shadow / sync_shadow",
+                        "action 必须是 attribution / proposal / replay_verify / shadow / sync_shadow / stop_shadow",
                         400,
                     )
                     return
@@ -5965,6 +5979,11 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except (LoopError, ValueError, ValidationError, TypeError) as exc:
                 self._send_error_json(str(exc), 400)
                 return
+            if record.get("kind") == "policy_tuning":
+                record = dict(record)
+                record["shadow_mounted"] = self.server.policy_loop.shadow_mounted(
+                    lid, str(record.get("policy_id") or "")
+                )
             self._send_json({"loop": record})
             return
 

@@ -1351,6 +1351,21 @@ def _render_policy_yaml(policy: Policy) -> str:
     )
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _alert_matches_loop(alert: dict[str, Any], loop_id: str) -> bool:
     if str(alert.get("loop_id") or "").strip() == loop_id:
         return True
@@ -1851,22 +1866,75 @@ class PolicyLoopEngine:
         return record
 
     # -------------------------------------------------------- ⑤ shadow
-    def _collect_shadow_stats(self, loop_id: str, policy_id: str) -> dict[str, Any]:
+    def _collect_shadow_stats(
+        self,
+        loop_id: str,
+        policy_id: str,
+        *,
+        started_at: str | None = None,
+    ) -> dict[str, Any]:
         shadow_alert_ids: list[str] = []
         active_hits = 0
+        active_hits_total = 0
+        started_dt = _parse_iso_utc(started_at)
         if self.alerts_store is not None:
             alerts = self.alerts_store.list_alerts(policy_id=policy_id)
             for item in alerts:
                 if _alert_matches_loop(item, loop_id):
                     shadow_alert_ids.append(str(item.get("alert_id") or ""))
                 elif item.get("policy_mode") == "enforce":
-                    active_hits += 1
+                    active_hits_total += 1
+                    if started_dt is None:
+                        active_hits += 1
+                    else:
+                        item_dt = _parse_iso_utc(item.get("created_at"))
+                        if item_dt is not None and item_dt >= started_dt:
+                            active_hits += 1
         return {
             "shadow_hits": len(shadow_alert_ids),
             "candidate_hits": len(shadow_alert_ids),
             "active_hits": active_hits,
+            "active_hits_total": active_hits_total,
             "alert_ids": shadow_alert_ids,
         }
+
+    def shadow_mounted(self, loop_id: str, policy_id: str) -> bool:
+        """检查该 loop_id 的候选策略当前是否真实挂载在内存 policy_engine 中。"""
+        cand = self.policy_engine.list_candidates().get(policy_id)
+        return bool(cand and cand.get("loop_id") == loop_id)
+
+    def restore_active_shadows(self) -> list[dict[str, Any]]:
+        """服务启动时扫描闭环记录，将 shadow.active=true 的候选策略重新挂载到内存引擎。"""
+        restored: list[dict[str, Any]] = []
+        items = sorted(
+            self.list_loops(),
+            key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""),
+        )
+        for record in items:
+            if record.get("status") in ("approved", "rejected", "auto_applied"):
+                continue
+            shadow = record.get("shadow")
+            if not isinstance(shadow, dict) or not shadow.get("active"):
+                continue
+            proposal = record.get("proposal")
+            if not isinstance(proposal, dict) or "candidate_policy" not in proposal:
+                continue
+            lid = str(record.get("id") or "")
+            if not lid:
+                continue
+            try:
+                candidate = Policy.model_validate(proposal["candidate_policy"])
+            except Exception:
+                continue
+            self.policy_engine.set_candidate(candidate, loop_id=lid)
+            restored.append(
+                {
+                    "loop_id": lid,
+                    "policy_id": candidate.id,
+                    "version": candidate.version,
+                }
+            )
+        return restored
 
     def start_shadow(self, loop_id: str) -> dict[str, Any]:
         """⑤ shadow 阶段：将候选策略以并行 shadow 挂载到 policy_engine，不中断现役 enforce 防护。"""
@@ -1879,12 +1947,19 @@ class PolicyLoopEngine:
         self.policy_engine.set_candidate(candidate, loop_id=loop_id)
 
         now = _now()
-        stats = self._collect_shadow_stats(loop_id, str(record["policy_id"]))
         prev_shadow = record.get("shadow") if isinstance(record.get("shadow"), dict) else {}
+        started_at = (
+            prev_shadow.get("started_at")
+            if prev_shadow.get("active") and prev_shadow.get("started_at")
+            else now
+        )
+        stats = self._collect_shadow_stats(
+            loop_id, str(record["policy_id"]), started_at=started_at
+        )
         record["shadow"] = {
             "active": True,
             "loop_id": loop_id,
-            "started_at": prev_shadow.get("started_at") or now,
+            "started_at": started_at,
             "last_synced_at": now,
             "stopped_at": None,
             **stats,
@@ -1901,10 +1976,40 @@ class PolicyLoopEngine:
         if not isinstance(shadow, dict):
             raise LoopError(f"闭环 {loop_id!r} 尚未启动 shadow 观察")
 
-        stats = self._collect_shadow_stats(loop_id, str(record["policy_id"]))
+        stats = self._collect_shadow_stats(
+            loop_id,
+            str(record["policy_id"]),
+            started_at=shadow.get("started_at"),
+        )
         shadow["last_synced_at"] = _now()
         shadow.update(stats)
         record["shadow"] = shadow
+        save_loop(self.loops_dir, record)
+        return record
+
+    def stop_shadow(self, loop_id: str) -> dict[str, Any]:
+        """结束并行 shadow 观察：卸载内存候选策略并记录最终统计与结束时间。"""
+        record = self.get_loop(loop_id)
+        shadow = record.get("shadow")
+        if not isinstance(shadow, dict):
+            raise LoopError(f"闭环 {loop_id!r} 尚未启动 shadow 观察")
+
+        policy_id = str(record["policy_id"])
+        cand = self.policy_engine.list_candidates().get(policy_id)
+        if cand is None or cand.get("loop_id") == loop_id:
+            self.policy_engine.clear_candidate(policy_id)
+
+        now = _now()
+        stats = self._collect_shadow_stats(
+            loop_id, policy_id, started_at=shadow.get("started_at")
+        )
+        shadow["active"] = False
+        shadow["stopped_at"] = now
+        shadow["last_synced_at"] = now
+        shadow.update(stats)
+        record["shadow"] = shadow
+        if record.get("status") == "shadow":
+            record["status"] = "in_progress"
         save_loop(self.loops_dir, record)
         return record
 
