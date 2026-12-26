@@ -1,6 +1,6 @@
 [package]
 name = "agentlens-probe-app"
-version = "0.3.2"
+version = "0.3.3"
 description = "AgentLens Probe - Lightweight Endpoint Agent Monitor & Hook Guard"
 authors = ["AgentLens"]
 edition = "2021"
