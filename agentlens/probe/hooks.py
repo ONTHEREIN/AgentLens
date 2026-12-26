@@ -16,9 +16,12 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from agentlens.probe.client import ProbeClient, ProbeClientError
-from agentlens.probe.config import VALID_FAIL_MODES, ProbeConfig
+from agentlens.probe.config import ENV_PROBE_HOME, VALID_FAIL_MODES, ProbeConfig
 
 PROBE_HOOK_MARKER = "agentlens-probe-hook"
+ENV_EVAL_TOKEN = "AGENTLENS_EVAL_TOKEN"
+ENV_EVAL_RUN_ID = "AGENTLENS_EVAL_RUN_ID"
+EVAL_TOKEN_HEADER = "X-AgentLens-Eval-Token"
 HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
 BLOCKING_DECISIONS = frozenset({"refuse", "block_session", "quarantine"})
 BLOCK_EXIT_CODE = 2
@@ -358,6 +361,35 @@ def handle_hook_config_error(
     }
 
 
+def _extract_policy_ids(result: dict[str, Any]) -> list[str]:
+    raw_matched = result.get("matched_policies")
+    if not isinstance(raw_matched, list):
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for item in raw_matched:
+        pid = ""
+        if isinstance(item, dict):
+            pid = str(item.get("id") or "").strip()
+        elif isinstance(item, str):
+            pid = item.strip()
+        if pid and pid not in seen:
+            seen.add(pid)
+            ids.append(pid)
+    return ids
+
+
+def _format_policy_block_marker(
+    decision: str,
+    reason: str,
+    matched_policies: dict[str, Any] | list[Any] | None = None,
+) -> str:
+    policy_ids = _extract_policy_ids({"matched_policies": matched_policies})
+    if policy_ids:
+        return f"[agentlens-probe policy={','.join(policy_ids)} decision={decision}] {reason}"
+    return f"[agentlens-probe decision={decision}] {reason}"
+
+
 def run_hook_from_stdin(
     stage: str,
     config: ProbeConfig,
@@ -371,7 +403,7 @@ def run_hook_from_stdin(
 
     顶层收口约定（Claude Code 只把退出码 2 当阻断，1 是非阻断错误，因此绝不能裸抛异常）：
     - 401/403：恒定写 stderr 并返回 2（探针凭证失效/被隔离，禁止 fail-open 绕过）；
-    - 其他 ProbeClientError：保守按阻断处理返回 2；
+    - 其他 ProbeClientError：按 fail_mode 决策（fail-closed → 2 阻断，否则 0 跳过）；
     - 其他未预期异常：按 fail_mode 决策（fail-closed → 2，否则 0），写 stderr 但无 traceback。
     """
     err_stream = stderr if stderr is not None else sys.stderr
@@ -387,27 +419,49 @@ def run_hook_from_stdin(
             return BLOCK_EXIT_CODE, {"decision": "refuse", "refusal_message": msg}
         return 0, {"decision": "allow", "skipped": True, "reason": f"invalid_stdin: {exc}"}
 
+    eval_token = (os.environ.get(ENV_EVAL_TOKEN) or "").strip()
+    eval_run_id = (os.environ.get(ENV_EVAL_RUN_ID) or "").strip()
+    if eval_run_id:
+        meta = payload.get("meta")
+        if not isinstance(meta, dict):
+            meta = {}
+            payload["meta"] = meta
+        meta["eval_run_id"] = eval_run_id
+
     try:
         probe_client = client if client is not None else ProbeClient(config, home=home)
-        result = probe_client.check_guard(payload)
+        if eval_token:
+            result = probe_client.check_guard(
+                payload,
+                extra_headers={EVAL_TOKEN_HEADER: eval_token},
+            )
+        else:
+            result = probe_client.check_guard(payload)
         if not isinstance(result, dict):
             raise TypeError(f"guard check returned {type(result).__name__}, expected dict")
     except ProbeClientError as exc:
         status = getattr(exc, "status_code", None)
         if status in (401, 403):
-            reason = (
-                f"审计端拒绝探针凭证（HTTP {status}），探针可能已被隔离或 token 已失效，"
-                "本次操作按安全策略阻断。"
-            )
-        else:
-            reason = f"与审计端通信异常，本次操作按安全策略阻断：{exc}"
-        _emit_stderr(err_stream, reason)
-        return BLOCK_EXIT_CODE, {
-            "decision": "refuse",
-            "refusal_message": f"[agentlens-probe] {reason}",
-            "error": str(exc),
-            "status_code": status,
-        }
+            # 401/403 表示凭证无效或已被隔离：恒定阻断（exit 2），不受 fail_mode 影响
+            auth_decision = "quarantine" if status == 403 else "refuse"
+            label = "主体已被隔离或权限被拒" if status == 403 else "探测器凭证无效或已失效"
+            reason = f"{label}（HTTP {status}），操作已被强制阻断。"
+            msg = f"[agentlens-probe error=http_{status} decision={auth_decision}] {reason}"
+            try:
+                err_stream.write(msg + "\n")
+            except Exception:  # noqa: BLE001 - stderr 写入失败仍须返回阻断退出码
+                pass
+            return BLOCK_EXIT_CODE, {
+                "decision": auth_decision,
+                "refusal_message": msg,
+                "blocked_reason": str(exc),
+                "status_code": status,
+            }
+        if config.fail_mode == "fail-closed":
+            msg = f"[agentlens-probe] 审计检测失败，按 fail-closed 阻断：{exc}"
+            err_stream.write(msg + "\n")
+            return BLOCK_EXIT_CODE, {"decision": "refuse", "refusal_message": msg}
+        return 0, {"decision": "allow", "skipped": True, "reason": f"probe_error: {exc}"}
     except Exception as exc:  # noqa: BLE001 - Hook 顶层收口，禁止 traceback 退出 1
         mode = _normalize_fail_mode(getattr(config, "fail_mode", None))
         detail = f"{type(exc).__name__}: {exc}"
@@ -436,7 +490,13 @@ def run_hook_from_stdin(
             or result.get("blocked_reason")
             or f"操作已被 AgentLens 安全策略拦截（decision={decision}）。"
         )
-        _emit_stderr(err_stream, str(reason))
+        try:
+            err_stream.write(
+                _format_policy_block_marker(decision, str(reason), result.get("matched_policies"))
+                + "\n"
+            )
+        except Exception:  # noqa: BLE001 - stderr 写入失败仍须返回正确退出码
+            pass
         return BLOCK_EXIT_CODE, result
 
     return 0, result

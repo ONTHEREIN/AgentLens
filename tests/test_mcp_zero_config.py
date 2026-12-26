@@ -184,6 +184,7 @@ class StreamableHttpAndWebApiTest(unittest.TestCase):
             auth_db=self.auth_db,
             index_db=self.index_db,
             mcp_home=self.fake_home,
+            judge_env=Path(self._tmp.name) / ".env.judge",
         )
         self.port = self.httpd.server_address[1]
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)

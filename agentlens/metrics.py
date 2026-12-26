@@ -7,7 +7,8 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from collections.abc import Iterable
+from typing import Any, TypedDict
 
 
 class Scores(TypedDict):
@@ -22,3 +23,21 @@ def score_metrics(passed: int, failed: int, skip: int) -> Scores:
         "score": round(passed / total * 100, 1) if total else 0.0,
         "score_judged": round(passed / judged * 100, 1) if judged else None,
     }
+
+
+def health_breakdown(traces: Iterable[Any]) -> dict[str, int]:
+    """聚合一组 trace 的四态体检计数：{pass, warn, fail, skip}。"""
+    counts = {"pass": 0, "warn": 0, "fail": 0, "skip": 0}
+    for trace in traces:
+        meta = getattr(trace, "meta", None) or {}
+        hs = meta.get("health_status") if isinstance(meta, dict) else None
+        if hs in counts:
+            counts[hs] += 1
+            continue
+        verdict = getattr(trace, "verdict", None)
+        rule = getattr(verdict, "rule", None)
+        if rule in ("pass", "fail", "skip"):
+            counts[rule] += 1
+        else:
+            counts["skip"] += 1
+    return counts

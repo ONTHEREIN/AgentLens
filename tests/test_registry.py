@@ -95,7 +95,11 @@ class TestRepoBuiltinConfigs(unittest.TestCase):
         reg = AgentRegistry(REPO_ROOT)
         agents = reg.list_agents(include_disabled=True)
         by_id = {a.id: a for a in agents}
-        self.assertEqual(set(by_id.keys()), {"onegzus"})
+        # agents/ 下每个配置文件都要能加载出来，文件名即智能体 id；不写死名单，新增被测对象不必改这里
+        yaml_files = sorted((REPO_ROOT / "agents").glob("*.yaml")) + sorted((REPO_ROOT / "agents").glob("*.yml"))
+        self.assertTrue(yaml_files)
+        self.assertEqual(len(agents), len(by_id))
+        self.assertEqual(sorted(by_id), sorted(p.stem for p in yaml_files))
         self.assertTrue(by_id["onegzus"].protected)
         self.assertEqual(by_id["onegzus"].name, "软帮手智能体（演示）")
         self.assertEqual(by_id["onegzus"].short, "软帮手（演示）")

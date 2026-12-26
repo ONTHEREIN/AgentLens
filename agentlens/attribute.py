@@ -129,9 +129,11 @@ def attribute(case: Case, trace: Trace) -> Attribution:
 
     # 0 —— 环境层：整轮不可用 / 单条超时，不该记在 Agent 头上
     if trace.status in ("timeout", "blocked"):
+        error = str(trace.meta.get("error") or "").strip()
+        detail = f"（status={trace.status}，{error}）" if error else f"（status={trace.status}）"
         return _finish(
             "L0",
-            f"执行未正常完成（status={trace.status}），先排除环境与工具可用性",
+            f"执行未正常完成{detail}，先排除环境与工具可用性",
             [s.span_id for s in trace.observations if not s.ok],
         )
     if trace.status == "error":

@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agentlens.cases import load_cases  # noqa: E402
+from agentlens.cases import iter_case_files, load_cases  # noqa: E402
 from agentlens.judge.rules import SEMANTIC_CHECKS  # noqa: E402
 
 KINDS = ("stub", "real")
@@ -213,12 +213,8 @@ def check_whitelist(entries: list[dict]) -> None:
 
 def check_case_yaml(entries: list[dict], cases_root: Path) -> None:
     """名单 → 用例：每个 case_id 在 cases/ 下必须有 YAML。"""
-    from agentlens.tool_catalog import CATALOG_FILENAMES
-
     known: dict[str, Path] = {}
-    for file in sorted(cases_root.rglob("*.yaml")):
-        if file.name in CATALOG_FILENAMES:
-            continue
+    for file in iter_case_files(cases_root):
         for case in load_cases(file):
             known[case.id] = file
     for entry in entries:

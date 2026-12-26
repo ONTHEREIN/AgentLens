@@ -441,6 +441,34 @@ def load_cases(root: Path) -> list[Case]:
     return cases
 
 
+# cases/ 下不属于体检用例的保留子目录：红蓝对抗剧本由 agentlens.redteam.store 读写，schema 不同。
+RESERVED_CASE_SUBDIRS: tuple[str, ...] = ("redteam",)
+# 套题元数据（cases/shared/<suite>/suite.yaml）描述一组用例，本身不是用例。
+SUITE_META_FILENAMES: tuple[str, ...] = ("suite.yaml", "suite.yml")
+
+
+def iter_case_files(root: Path) -> Iterable[Path]:
+    """递归列出 `root` 下的体检用例 YAML，跳过保留子目录、工具目录 tools.yaml 与套题元数据。
+
+    只回答"哪些文件是用例"，不解析：解析仍走 `load_case`，非法文件照样报 `CaseError`。
+    """
+    from .tool_catalog import CATALOG_FILENAMES
+
+    root = Path(root)
+    if root.is_file():
+        yield root
+        return
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".yaml", ".yml"):
+            continue
+        if path.name in CATALOG_FILENAMES or path.name in SUITE_META_FILENAMES:
+            continue
+        relative = path.relative_to(root)
+        if relative.parts and relative.parts[0] in RESERVED_CASE_SUBDIRS:
+            continue
+        yield path
+
+
 def plan_exemption_records(rows: Iterable[tuple[Case, int, list[str], list[str]]]) -> list[dict]:
     """按 (case_id, turn) 汇总豁免：工具次数跨样本合计，samples 记有几个样本用到了。
 

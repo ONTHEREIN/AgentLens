@@ -62,11 +62,17 @@ def _normalize_rule_result(rule_result: dict[str, Any] | bool | None) -> dict[st
     hit = bool(raw.get("hit", False))
     decision = str(raw.get("decision") or ("warn" if hit else "allow"))
     matched_rules = [str(r) for r in (raw.get("matched_rules") or [])]
-    return {
+    norm = {
         "hit": hit,
         "decision": decision,
         "matched_rules": matched_rules,
     }
+    # 灰区（L2 判定介于拦截与放行之间）不是命中：保留标记与规则给出的理由，供仲裁复核与驾驶舱计数
+    if raw.get("gray"):
+        norm["gray"] = True
+    if raw.get("reason"):
+        norm["reason"] = str(raw["reason"])
+    return norm
 
 
 def _normalize_llm_result(llm_result: dict[str, Any] | None) -> dict[str, Any]:

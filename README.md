@@ -139,9 +139,10 @@ python -m agentlens mcp
 | 评测记录 / 线上对话 | 历史运行与线上会话（按会话统一呈现整段对话流、自动脱敏），异步发起新体检、单次运行详情筛选、两次运行按用例对齐对比，以及多智能体横向对比 |
 | 缺陷定位 | 已定位缺陷清单、分层分布、修复前后对照与复现证据链 |
 | 人工复核 | 待复核队列（双轨分歧、仅 LLM 检出、跨轮预警等）、盲评一致度抽样队列、专注复核模式与裁判校准指标 |
-| 闭环驾驶舱 | 双飞轮 Loop 可视化：三级仲裁分歧、加权资源库沉淀、规则深化与自动生效、红蓝对抗剧本 CRUD / 大纲生成 / 套题演练与遗忘衰减战报，以及 `code_patch` 与 `policy_tuning` 两类六步闭环 |
+| 闭环驾驶舱 | 双飞轮 Loop 可视化：三级仲裁分歧、加权资源库沉淀、规则深化与自动生效、红蓝对抗剧本 CRUD / 大纲生成 / 套题演练与遗忘衰减战报，`code_patch` 与 `policy_tuning` 两类六步闭环（含 Recall / FPR 回归对照与并行 Shadow 观察计数），以及历史基线清单与体检发现处置入口（原 `#/defects…` 旧地址自动跳转至此） |
 | 告警中心 | 按会话或逐条告警呈现运行时风险，按严重度、场景、处置动作与状态筛选，支持脱敏摘要、管理员审计展开原文、确认违规/标记误报、解封会话/解除隔离，以及直接发起 `policy_tuning` 闭环 |
-| 策略与场景 | 6 套内置内网场景模板开关、自定义场景规则（确定性 / 语义 / 序列 / 事实核验）编辑、Shadow / Enforce 一键切换、版本历史与一键回滚、人工干预（锁定 / 降级 / 回滚）、通用 Webhook 管理与测试、终端探测器 Token 签发与吊销 |
+| 策略与场景 | 6 套内置内网场景模板开关、自定义场景规则（确定性 / 语义 / 序列 / 事实核验）编辑、Shadow / Enforce 一键切换、版本历史与一键回滚、人工干预（锁定 / 降级 / 回滚） |
+| 设置中心（`#/settings`） | 运行与模型、被测智能体、外部接入与探针（实时采集 / MCP、终端探测器 Token 签发与吊销、局域网探针接入）、通知渠道（通用 Webhook 管理与测试）、成员管理（待审核申请、角色、启停）与个人与安全（主题、修改密码、恢复码）；所有角色均可进入，非管理员只见「个人与安全」，旧地址 `#/policies?tab=webhooks`、`#/policies?tab=tokens`、`#/users` 自动跳转到对应分组 |
 
 数据真相源仍为纯文件（`results/<run_id>/traces.jsonl`、`policies/*.yaml`、`reviews/alerts.jsonl`、`reviews/redteam/`、`reviews/arbitrations.jsonl` 与 `reviews/`），同时由 `.local/index.db` 提供本地只读 SQLite 增量索引加速（可随时删除重建），会话封禁与隔离状态落盘于 `.local/enforcement.db`，AI 助手会话与待确认提案落盘于 `.local/assistant.db`。统计逻辑统一在 `agentlens/audit.py`，前端零构建、零 CDN。
 
@@ -316,8 +317,8 @@ AgentLens/
 ├── docker-compose.yml     # 云端编排（agentlens + 可选 Caddy HTTPS profile）
 ├── deploy/                # Caddyfile 与 cloud.env.example
 ├── scripts/               # prepare_desktop_runtime.py 桌面运行时打包 / pack_submission.py 提交包组装 / 各类自检脚本
-├── .github/workflows/     # desktop-release.yml macOS + Windows 双平台自动构建流水线
-└── docs/                  # 设计系统、品牌资产、作品文档、缺陷清单、CLOUD_DEPLOYMENT.md、trace.schema.json
+├── .github/workflows/     # desktop-release.yml macOS + Windows 双平台自动构建流水线（桌面端）
+└── docs/                  # 设计系统（DESIGN_SYSTEM.md）、品牌资产（images/brand/）、作品文档、缺陷清单、CLOUD_DEPLOYMENT.md、trace.schema.json
 ```
 
 ---
@@ -391,3 +392,4 @@ AgentLens 的视觉体系以 **「棱镜分光（Prism Lens）」** 图标为基
 | M7 跨平台桌面端与界面打磨 | 12/22–12/24 | ✅ Tauri v2 无边框桌面端 + 内置 Python 运行时 + 双端两档粒子启动画面 + 审计台界面与微动效打磨 + 双平台 CI（macOS `.dmg` 与 Windows `.msi`/`.exe`） |
 | M8 通用行为检测与安全审计平台升级 | 12/25 | ✅ 内置内网场景模板 + 同步确定性规则/异步 LLM 语义复判 + Shadow/Enforce 四档处置 + 脱敏告警与 Webhook 上报 + 独立探测器 `agentlens-probe` + 内网守护代理 `/api/proxy/` + 实时检测口 `/api/guard/check` + 通用 `policy_tuning` 六步闭环 + 审计台 UI 融合与 MCP 审计扩展（14 Tools） |
 | M9 双飞轮自进化与平台服务化 | 12/25–12/26 | ✅ 6 套场景模板与跨轮序列规则/整段会话复盘 + 三级仲裁（Rule < LLM < Human）与加权资源库 + 规则自动生成 `loop synthesize` + 红蓝对抗大纲展开/在线编辑/原生续聊/遗忘衰减曲线 + 跨智能体通用测试集与 CLI 主动体检（Agent/模型拒绝归因） + 内置 AI 助手（tool-calling + 两阶段确认） + Docker/Caddy 云端部署与 `--cloud` 安全收敛 |
+| M10 体检对齐与终端看板 | 12/26 | ✅ 终端看板 `#/devices` + 审计台全站界面统一与设置中心 `#/settings` + 体检四态判定（绿 / 黄 / 红 / 跳过）与评测令牌防串扰 + 线上暴露面回溯 + 体检回放与发现处置 |

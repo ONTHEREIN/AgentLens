@@ -118,6 +118,54 @@ AgentLens 的全部视觉决策都从主图标 [agentlens-icon.svg](images/agent
 3. **全局 Trace 抽屉**：所有页面共享右侧同一抽屉查看完整思考—行动链路与双轨判定，宽度为 `min(960px, calc(100vw - 196px))`（折叠态与窄屏自动对齐），避免与侧边栏之间留出尴尬窄缝。
 4. **直白文案原则**：界面面向一线工程与测试人员，优先使用直白中文——「人机一致率」（悬停显示 Cohen's $\kappa$ 口径）、「对比达标 / 未达标」、「出错环节变化」、「修复前后对照」。
 
+### 5.1 四类容器底座（Overlay Primitives）
+
+全站只有四类浮层容器。纯逻辑（Esc 栈、通知队列、抽屉状态机、旧地址重定向、Lucide 图标字典）在 [web_demo/static/ui-core.js](../web_demo/static/ui-core.js)（`window.AgentLensUI`，浏览器与 Node 单测共用），DOM 控制器在 `app.js`。**超过 5 个输入项的表单不进弹窗，一律进抽屉。**
+
+| 容器 | 入口 | 规格 | 适用 |
+|---|---|---|---|
+| 弹窗 Modal | `openModal(html, { size, onCancel })`、`confirmModal({ title, body, confirmText, danger, onConfirm })`、`closeModal({ confirmed })` | 居中，三档 `sm 420px / md 540px / lg 680px`（`wide`、`xl` 为兼容别名）；`scale(.98) → 1` + `160ms`；存在 `.modal-head` 时自动补右上角关闭键 | 确认、危险操作、≤ 5 个输入项的小表单、命令面板 |
+| 抽屉 Drawer | `Drawer.open({ mode, size, title, subtitle, badges, body, foot, rawHtml, dirty, dirtyCheck, onClose, cursor, ariaLabel })`、`Drawer.close({ force, silent })`、`Drawer.requestClose()`、`Drawer.toggleFull()` | 右侧滑入，三档 `sm 440px / md 680px / lg 960px`，均受 `max-width: calc(100vw - var(--nav-w))` 约束；头部动作区固定为 `[↑ ↓ 计数] [铺满 / 还原] [关闭]` | 详情查看、编辑表单、多字段录入 |
+| 全屏 Workspace | 抽屉头部「铺满工作区」（`.drawer.is-full`，`width: calc(100vw - var(--nav-w))`） | 宽度切换不做过渡，只做一次 `160ms` 透明度过渡；URL 驱动的抽屉记住上次的铺满态 | 长时间对照、宽表格、多轮回放 |
+| 轻提示 Toast | `toast(message, { tone, duration })`、`toastAction(html, duration)` | 右下角 `.notify-stack`（`--z-toast`），最多 3 条叠放、先进先出、悬停暂停；`info` 停留 `2600ms`、`fail` 停留 `4200ms`，带操作区的通知自带时长；任务胶囊 `#jobDock` 在同一栈内 | 操作结果、任务进度、可跳转的提示 |
+
+抽屉有两种驱动方式：
+
+| `mode` | 行为 | 关闭 |
+|---|---|---|
+| `url` | 由地址参数决定开合（`?peek=`、`?suite_run=`、`?episode=` 等），可刷新、可分享、可后退 | 清掉对应参数；遮罩、Esc、「关闭」都走 `onClose` |
+| `action`（默认） | 由一次点击打开，不进地址栏 | Esc / 「关闭」；`dirty` 或 `dirtyCheck()` 为真时先弹「放弃未保存修改？」；点遮罩不关 |
+
+Esc 自顶向下逐层剥离（`nextEscape`）：账号或标题栏菜单 → 弹窗 → 移动端导航 → 退出铺满态 → 抽屉 / 助手面板 → 专注模式。抽屉与助手面板互斥，互相打开前先关对方（有未保存修改时先确认）。容器打开时聚焦首个可交互控件，关闭时把焦点还给触发元素。
+
+### 5.2 页面骨架四件套
+
+每个页面自上而下固定四段，新旧页面同构：
+
+| 区块 | 类 | 约束 |
+|---|---|---|
+| 页头 | `.page-head`（二级页另有 `.crumbs` 面包屑） | `<h1>` + `.meta` 一句说明 + 右侧 `.actions`；**整页只有一个 `.btn.primary`，位于 `.actions` 最右**，其余为描边或幽灵按钮；行内「批准 / 自动生成」这类次级操作不得使用主按钮 |
+| 一级标签 | `.page-tabs` | 页内切换子视图；`.n` 为计数徽标，`.page-tabs-add` 为行内「+ 新建」；当前项底部为透镜蓝下划线 |
+| 筛选条 | `.filters` | 左侧放 `.seg`（筛选状态，可多组），`.spacer` 之后放搜索、选择器与批量操作。**切换子视图用 `.page-tabs`，表达筛选状态用 `.seg`** |
+| 指标卡 | `.kpis`（`.ck-kpis` 为别名，`.k6` 六列） | 4 列等分的一体化卡片（整块描边、格间无缝），数字使用等宽数字 |
+
+其他约定：空态统一 `.empty`（`.roomy` 宽松、`.tight` / `.tight-y` 紧凑）；可展开的说明块用 `<details class="diag-details">`；点击查看详情的表格行加 `tabindex="0"` 并响应 `Enter`；运行详情顶部的多条状态条合并为单条 `.run-summary`。
+
+### 5.3 设置中心
+
+设置是页面而不是弹窗：`#/settings`，`.page-head` + 左侧 `200px` 分组导航（`.settings-nav`）+ 右侧内容区（`.set-card` 卡片）；窗口宽度 `< 860px` 时导航转为顶部横向标签。侧栏入口对所有角色显示。
+
+| 分组 | 地址 | 承接内容 |
+|---|---|---|
+| 运行与模型 | `#/settings?tab=general` | 运行模式、裁判模型、助手模型 |
+| 被测智能体 | `#/settings?tab=agents` | 智能体列表；新增 / 编辑为 `md` 动作抽屉 |
+| 外部接入与探针 | `#/settings?tab=integrations` | 实时采集 / MCP、终端探测器 Token（`&sec=tokens` 直达）、终端设备看板入口 |
+| 通知渠道 | `#/settings?tab=notifications` | Webhook 管理与测试 |
+| 成员管理 | `#/settings?tab=members` | 待审核申请、重置密码申请、角色、启停 |
+| 个人与安全 | `#/settings?tab=account` | 身份信息、主题三选一、修改密码、恢复码 |
+
+非管理员只能进入「个人与安全」，访问其他分组时回落。旧地址自动重定向（`redirectLegacy`）：`#/policies?tab=webhooks` → `#/settings?tab=notifications`，`#/policies?tab=tokens` → `#/settings?tab=integrations&sec=tokens`，`#/users` → `#/settings?tab=members`，其余参数保留。
+
 ---
 
 ## 6. 动效物理（Motion Grammar）
@@ -125,10 +173,20 @@ AgentLens 的全部视觉决策都从主图标 [agentlens-icon.svg](images/agent
 动效性格延续光学仪器的 **「精确、克制、有据」**，严禁果冻回弹与布局属性重排：
 
 - **只驱动合成器属性**：所有过渡仅允许作用于 `transform` 与 `opacity`，禁止对 `width` / `height` / `top` / `left` 做动画。
-- **标准时长与曲线**：
-  - 按钮、表格行悬停与按压：`≤ 140ms ease-out`
-  - 页面切换（`#view > .page`）与弹窗（`scale(0.98) → 1`）：`160ms ease-out`
-  - 抽屉滑入与归位：`180ms cubic-bezier(0.16, 1, 0.3, 1)`
+- **动效令牌**（定义在 `app.css` 的 `:root`，业务样式不得另写时长与曲线）：
+
+  | Token | 值 | 用途 |
+  |---|---|---|
+  | `--ease-out` | `cubic-bezier(.22, 1, .36, 1)` | 全站唯一标准曲线 |
+  | `--dur-fast` | `120ms` | 按钮、表格行悬停与按压 |
+  | `--dur-base` | `160ms` | 页面切换、弹窗、淡入 |
+  | `--dur-drawer` | `180ms` | 抽屉滑入与归位 |
+
+- **标准组合**：
+  - 按钮、表格行悬停与按压：`var(--dur-fast) var(--ease-out)`（不超过 `140ms`）
+  - 页面切换（`#view > .page`，`translateY(4px) → 0` 加淡入）与弹窗（`scale(0.98) → 1`）：`var(--dur-base) var(--ease-out)`
+  - 抽屉滑入与归位：`transform var(--dur-drawer) var(--ease-out), opacity var(--dur-base) var(--ease-out)`
+  - 进度、分布、衰减柱等数值条用 `scaleX / scaleY(var(--p))` 表达；抽屉铺满与还原的宽度切换不做过渡
   - 桌面端双档启动页：首次启动展示棱镜粒子流光汇聚，日常启动切换为精简透镜脉冲环（详见 [双档启动画面设计说明](superpowers/specs/2026-12-24-splash-screen-design.md)）。
 - **无障碍退避**：完整覆盖 `@media (prefers-reduced-motion: reduce)`，减弱动态环境下直接关闭位移动画；弹窗与抽屉打开时自动聚焦首个可交互控件，关闭时归还焦点至触发元素。
 
@@ -138,7 +196,7 @@ AgentLens 的全部视觉决策都从主图标 [agentlens-icon.svg](images/agent
 
 | 载体 | 实现位置 | 一致性要点 |
 |---|---|---|
-| **Web 审计台** | `web_demo/static/`（`index.html`、`app.css`、`icon.svg`、`favicon.svg`） | 零构建原生 CSS Token；双主题自动跟随系统并支持手动切换 |
+| **Web 审计台** | `web_demo/static/`（`index.html`、`ui-core.js`、`app.css`、`icon.svg`、`favicon.svg`） | 零构建原生 CSS Token；双主题自动跟随系统并支持在「个人与安全」手动切换 |
 | **跨平台桌面端** | `desktop/`（Tauri v2 + `icons/`） | 无边框一体化标题栏与审计台底色无缝衔接；双档启动页沿用暗场透镜蓝 |
 | **离线 HTML 报告** | `agentlens/report.py` | 零外部依赖内联棱镜 SVG 页眉与 Favicon，通过离线自包含测试门禁 |
 | **终端 CLI** | `agentlens/render.py` | 使用 Rich 终端树与统一语义色（蓝强调、绿通过、红失败、黄告警） |

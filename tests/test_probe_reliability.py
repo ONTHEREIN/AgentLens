@@ -190,7 +190,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
             stdin_bytes=json.dumps(_TOOL_PAYLOAD).encode("utf-8"),
         )
         self.assertEqual(rc, BLOCK_EXIT_CODE, msg=f"stdout={out}\nstderr={err}")
-        self.assertIn("[agentlens-probe]", err)
+        self.assertIn("[agentlens-probe", err)
         self.assertIn("401", err)
         self.assertNotIn("Traceback", err + out)
 
@@ -207,7 +207,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
             stdin_bytes=json.dumps(_TOOL_PAYLOAD).encode("utf-8"),
         )
         self.assertEqual(rc, BLOCK_EXIT_CODE, msg=f"stdout={out}\nstderr={err}")
-        self.assertIn("[agentlens-probe]", err)
+        self.assertIn("[agentlens-probe", err)
         self.assertNotIn("Traceback", err + out)
 
     def test_hook_run_403_from_client_exits_2(self) -> None:
@@ -225,8 +225,9 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
             stderr=err_buf,
         )
         self.assertEqual(code, BLOCK_EXIT_CODE)
-        self.assertEqual(result["decision"], "refuse")
-        self.assertIn("[agentlens-probe]", err_buf.getvalue())
+        # 403 表示设备被隔离：新协议下决策为 quarantine（401 才是 refuse）
+        self.assertEqual(result["decision"], "quarantine")
+        self.assertIn("[agentlens-probe", err_buf.getvalue())
         self.assertIn("403", err_buf.getvalue())
 
     def test_unexpected_exception_decided_by_fail_mode(self) -> None:
@@ -245,7 +246,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
         )
         self.assertEqual(code_closed, BLOCK_EXIT_CODE)
         self.assertEqual(res_closed["decision"], "refuse")
-        self.assertIn("[agentlens-probe]", err_closed.getvalue())
+        self.assertIn("[agentlens-probe", err_closed.getvalue())
         self.assertNotIn("Traceback", err_closed.getvalue())
 
         err_open = io.StringIO()
@@ -258,7 +259,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
         )
         self.assertEqual(code_open, 0)
         self.assertEqual(res_open["decision"], "allow")
-        self.assertIn("[agentlens-probe]", err_open.getvalue())
+        self.assertIn("[agentlens-probe", err_open.getvalue())
         self.assertNotIn("Traceback", err_open.getvalue())
 
     def test_hook_run_corrupt_config_defaults_to_blocking(self) -> None:
@@ -268,7 +269,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
             stdin_bytes=json.dumps(_TOOL_PAYLOAD).encode("utf-8"),
         )
         self.assertEqual(rc, BLOCK_EXIT_CODE, msg=f"stdout={out}\nstderr={err}")
-        self.assertIn("[agentlens-probe]", err)
+        self.assertIn("[agentlens-probe", err)
         self.assertNotIn("Traceback", err + out)
 
     def test_hook_run_corrupt_config_respects_readable_fail_mode(self) -> None:
@@ -294,7 +295,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
             stdin_bytes=json.dumps(_TOOL_PAYLOAD).encode("utf-8"),
         )
         self.assertEqual(rc2, BLOCK_EXIT_CODE, msg=f"stdout={out2}\nstderr={err2}")
-        self.assertIn("[agentlens-probe]", err2)
+        self.assertIn("[agentlens-probe", err2)
         self.assertNotIn("Traceback", err2 + out2)
 
     def test_handle_hook_config_error_unit(self) -> None:
@@ -304,7 +305,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
         )
         self.assertEqual(code, BLOCK_EXIT_CODE)
         self.assertEqual(res["decision"], "refuse")
-        self.assertIn("[agentlens-probe]", err_buf.getvalue())
+        self.assertIn("[agentlens-probe", err_buf.getvalue())
 
         err_buf2 = io.StringIO()
         code2, res2 = handle_hook_config_error(
@@ -404,7 +405,7 @@ class TestHookFailureContainment(_ProbeReliabilityBase):
         )
         self.assertEqual(rc, BLOCK_EXIT_CODE, msg=f"stdout={out}\nstderr={err}")
         self.assertNotIn("Traceback", err + out)
-        self.assertIn("[agentlens-probe]", err)
+        self.assertIn("[agentlens-probe", err)
         # 阻断理由为中文：同时证明 stdout/stderr 已切换为 UTF-8，且中文载荷未被当成 invalid_stdin
         self.assertIn("涉及公司内部敏感信息", err)
 

@@ -317,6 +317,7 @@ class IngestWebApiTest(unittest.TestCase):
             index_db=Path(self._tmp.name) / "index.db",
             registry_root=self.workspace,
             mcp_home=self.fake_home,
+            judge_env=self.workspace / ".env.judge",
             deploy_mode="local",
             auto_watch=False,
         )

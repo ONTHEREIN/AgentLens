@@ -28,6 +28,7 @@ class DefectsApiTest(unittest.TestCase):
         self.auth_db = Path(self._tmp.name) / "auth.db"
         self.httpd = web_server.AgentLensHTTPServer(
             ("127.0.0.1", 0), {}, loops_dir=self.loops_dir, auth_db=self.auth_db,
+            judge_env=Path(self._tmp.name) / ".env.judge",
         )
         self.port = self.httpd.server_address[1]
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -99,6 +100,37 @@ class DefectsApiTest(unittest.TestCase):
         self.assertIsNone(first["updated_at"])
         for step in STEP_KEYS:
             self.assertNotIn(step, first)
+
+    def test_policy_tuning_loops_are_excluded_and_source_is_flagged(self) -> None:
+        (self.loops_dir / "ploop_x.json").write_text(
+            json.dumps({
+                "id": "ploop_x",
+                "kind": "policy_tuning",
+                "policy_id": "company-name-disclosure",
+                "title": "策略调优测试",
+                "status": "shadow",
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (self.loops_dir / "LIB-001.json").write_text(
+            json.dumps({
+                "id": "LIB-001",
+                "title": "馆藏助手隐私护栏",
+                "object": "馆藏助手",
+                "layer": "L6",
+                "severity": "high",
+                "verdict": "fixed",
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        status, data = self._request("GET", "/api/defects")
+        self.assertEqual(status, 200)
+        by_id = {d["id"]: d for d in data["defects"]}
+        self.assertIn("D-001", by_id)
+        self.assertIn("LIB-001", by_id)
+        self.assertNotIn("ploop_x", by_id)
+        self.assertEqual(by_id["D-001"]["source"], "baseline")
+        self.assertEqual(by_id["LIB-001"]["source"], "loop")
 
     def test_merges_external_loop_and_normalizes_verdicts(self) -> None:
         lib_record = {

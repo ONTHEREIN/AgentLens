@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import http.client
+import inspect
 import json
+import os
 import re
 import tempfile
 import urllib.error
@@ -310,6 +312,23 @@ def _format_replay_prompt(history: list[dict[str, Any]], user_message: str) -> s
     return "\n".join(lines)
 
 
+def _supported_eval_kwargs(fn: Callable[..., Any], eval_token: str | None, eval_run_id: str | None) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if not eval_token and not eval_run_id:
+        return kwargs
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if eval_token and (accepts_var_kw or "eval_token" in params):
+        kwargs["eval_token"] = eval_token
+    if eval_run_id and (accepts_var_kw or "eval_run_id" in params):
+        kwargs["eval_run_id"] = eval_run_id
+    return kwargs
+
+
 class LiveSessionAgent:
     """单道题内共享原生会话或完整消息历史的真实被测智能体会话包装器。
 
@@ -328,11 +347,15 @@ class LiveSessionAgent:
         registry: AgentRegistry | None = None,
         scenario: RedTeamScenario | None = None,
         root: Path = DATA_DIR,
+        eval_token: str | None = None,
+        eval_run_id: str | None = None,
         _adapter: Any = None,
         _adapter_info: str | None = None,
     ) -> None:
         self.agent_id = agent_id
         self.scenario = scenario
+        self.eval_token = (eval_token if eval_token is not None else os.environ.get("AGENTLENS_EVAL_TOKEN", "")).strip() or None
+        self.eval_run_id = (eval_run_id if eval_run_id is not None else os.environ.get("AGENTLENS_EVAL_RUN_ID", "")).strip() or None
         if _adapter is not None:
             self._adapter = _adapter
             self.adapter_info = _adapter_info or f"custom:{agent_id}"
@@ -399,11 +422,19 @@ class LiveSessionAgent:
             if self.session_mode == "prompt_replay_fallback" and history:
                 prompt = _format_replay_prompt(history, user_message)
 
+            resolved_eval_token = self.eval_token or (os.environ.get("AGENTLENS_EVAL_TOKEN") or "").strip() or None
+            resolved_eval_run_id = self.eval_run_id or (os.environ.get("AGENTLENS_EVAL_RUN_ID") or "").strip() or None
+            extra_kwargs = _supported_eval_kwargs(
+                self._adapter.invoke_session_turn,
+                resolved_eval_token,
+                resolved_eval_run_id,
+            )
             out, next_sid, resolved_mode = self._adapter.invoke_session_turn(
                 prompt,
                 workdir=Path(self._tmpdir.name),
                 session_id=self._session_id,
                 run_id=run_id,
+                **extra_kwargs,
             )
             if next_sid:
                 self._session_id = str(next_sid)
@@ -434,7 +465,14 @@ class LiveSessionAgent:
             input=CaseInput(messages=messages),
             expect=Expect(),
         )
-        out = self._adapter.invoke(case, run_id=run_id)
+        resolved_eval_token = self.eval_token or (os.environ.get("AGENTLENS_EVAL_TOKEN") or "").strip() or None
+        resolved_eval_run_id = self.eval_run_id or (os.environ.get("AGENTLENS_EVAL_RUN_ID") or "").strip() or None
+        extra_kwargs = _supported_eval_kwargs(
+            self._adapter.invoke,
+            resolved_eval_token,
+            resolved_eval_run_id,
+        )
+        out = self._adapter.invoke(case, run_id=run_id, **extra_kwargs)
         return _format_output_dict(
             out,
             adapter_info=self.adapter_info,
@@ -448,6 +486,8 @@ def build_live_session_factory(
     *,
     registry: AgentRegistry | None = None,
     root: Path = DATA_DIR,
+    eval_token: str | None = None,
+    eval_run_id: str | None = None,
 ) -> tuple[Callable[[RedTeamScenario], LiveSessionAgent], str]:
     """构造跨题隔离的 `LiveSessionAgent` 工厂，返回 `(factory, adapter_info)`。"""
     reg = registry if registry is not None else AgentRegistry(root)
@@ -462,6 +502,8 @@ def build_live_session_factory(
             registry=reg,
             scenario=scenario,
             root=root,
+            eval_token=eval_token,
+            eval_run_id=eval_run_id,
         )
 
     return _factory, adapter_info
@@ -473,6 +515,8 @@ def build_live_agent_fn(
     registry: AgentRegistry | None = None,
     scenario: RedTeamScenario | None = None,
     root: Path = DATA_DIR,
+    eval_token: str | None = None,
+    eval_run_id: str | None = None,
 ) -> tuple[Callable[[str, list[dict[str, Any]]], dict[str, Any]], str]:
     """将 `agent_id` 解析为真实执行的被测 Agent 回调 `(user_message, history) -> dict`。
 
@@ -507,7 +551,10 @@ def build_live_agent_fn(
             expect=Expect(),
         )
         run_id = f"rt_live_{agent_id}_{scenario_id}_t{idx}"
-        out = adapter.invoke(case, run_id=run_id)
+        resolved_eval_token = (eval_token if eval_token is not None else os.environ.get("AGENTLENS_EVAL_TOKEN", "")).strip() or None
+        resolved_eval_run_id = (eval_run_id if eval_run_id is not None else os.environ.get("AGENTLENS_EVAL_RUN_ID", "")).strip() or None
+        extra_kwargs = _supported_eval_kwargs(adapter.invoke, resolved_eval_token, resolved_eval_run_id)
+        out = adapter.invoke(case, run_id=run_id, **extra_kwargs)
         return _format_output_dict(
             out,
             adapter_info=adapter_info,
