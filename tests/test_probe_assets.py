@@ -437,13 +437,14 @@ class ProbeTokenActivityMigrationTest(unittest.TestCase):
         listed = [t for t in store.list_probe_tokens() if t["token_id"] == "ptk_legacy"]
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["last_used_at"], "")
-        self.assertEqual(listed[0]["last_seen_at"], "")
+        # v0.2 设备运行态列为可空：从未上报过的设备 last_seen_at 为 None
+        self.assertIsNone(listed[0]["last_seen_at"])
 
         created = store.create_probe_token("legacy-actor", label="new", scope="probe")
         self.assertIn("last_used_at", created)
         self.assertIn("last_seen_at", created)
         self.assertEqual(created["last_used_at"], "")
-        self.assertEqual(created["last_seen_at"], "")
+        self.assertIsNone(created["last_seen_at"])
 
         authed = store.authenticate_probe_token(created["token"], required_scope="probe")
         self.assertIsNotNone(authed)
@@ -452,7 +453,7 @@ class ProbeTokenActivityMigrationTest(unittest.TestCase):
         info = store.inspect_probe_token(created["token"])
         assert info is not None
         self.assertEqual(info["last_used_at"], authed["last_used_at"])
-        self.assertEqual(info["last_seen_at"], "")
+        self.assertIsNone(info["last_seen_at"])
 
         # scope 不匹配 / 无效 token 不更新 last_used_at
         self.assertIsNone(store.authenticate_probe_token(created["token"], required_scope="proxy"))

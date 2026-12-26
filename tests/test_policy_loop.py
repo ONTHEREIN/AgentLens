@@ -489,6 +489,79 @@ class TestPolicyLoopEngine(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.loop_engine.submit_proposal("PLOOP-VAL", candidate_policy=wrong_id)
 
+    def test_shadow_restore_stop_and_window_counts(self) -> None:
+        # 先写入一条历史 enforce 告警（早于 shadow 启动时间）
+        self.alerts_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.alerts_path.open("a", encoding="utf-8") as fp:
+            fp.write(
+                json.dumps(
+                    {
+                        "alert_id": "alrt_old_enforce",
+                        "created_at": "2020-01-01T00:00:00Z",
+                        "agent_id": "dev-agent",
+                        "source": "hook",
+                        "policy_id": "intranet-reverse-proxy",
+                        "policy_version": 1,
+                        "policy_mode": "enforce",
+                        "severity": "critical",
+                        "action_taken": "block_session",
+                        "redacted_summary": "old enforce hit",
+                        "status": "open",
+                    }
+                )
+                + "\n"
+            )
+
+        self.loop_engine.create_loop("intranet-reverse-proxy", loop_id="PLOOP-SHD")
+        self.loop_engine.submit_proposal(
+            "PLOOP-SHD",
+            candidate_policy=_make_tightened_proxy_policy(),
+            summary="shadow persistence test",
+        )
+        rec = self.loop_engine.start_shadow("PLOOP-SHD")
+        self.assertTrue(rec["shadow"]["active"])
+        self.assertEqual(rec["shadow"]["active_hits"], 0)
+        self.assertEqual(rec["shadow"]["active_hits_total"], 1)
+        self.assertTrue(self.loop_engine.shadow_mounted("PLOOP-SHD", "intranet-reverse-proxy"))
+
+        # 再写入一条观察期内的 enforce 告警
+        self.alerts_store.create_alert(
+            agent_id="dev-agent",
+            source="hook",
+            policy_id="intranet-reverse-proxy",
+            policy_version=1,
+            policy_mode="enforce",
+            severity="critical",
+            action_taken="block_session",
+            redacted_summary="new enforce hit",
+        )
+        rec = self.loop_engine.sync_shadow_stats("PLOOP-SHD")
+        self.assertEqual(rec["shadow"]["active_hits"], 1)
+        self.assertEqual(rec["shadow"]["active_hits_total"], 2)
+
+        # 模拟服务重启：构造新的 PolicyEngine（内存 candidates 为空）并调用 restore_active_shadows
+        fresh_engine = PolicyEngine(self.policy_store.list_policies())
+        fresh_loop = PolicyLoopEngine(
+            policy_store=self.policy_store,
+            policy_engine=fresh_engine,
+            alerts_store=self.alerts_store,
+            dataset_store=self.dataset_store,
+            loops_dir=self.loops_dir,
+        )
+        self.assertFalse(fresh_loop.shadow_mounted("PLOOP-SHD", "intranet-reverse-proxy"))
+        restored = fresh_loop.restore_active_shadows()
+        self.assertEqual(len(restored), 1)
+        self.assertEqual(restored[0]["loop_id"], "PLOOP-SHD")
+        self.assertTrue(fresh_loop.shadow_mounted("PLOOP-SHD", "intranet-reverse-proxy"))
+
+        # 结束 shadow 观察后不再被恢复
+        stopped = fresh_loop.stop_shadow("PLOOP-SHD")
+        self.assertFalse(stopped["shadow"]["active"])
+        self.assertIsNotNone(stopped["shadow"]["stopped_at"])
+        self.assertEqual(stopped["status"], "in_progress")
+        self.assertFalse(fresh_loop.shadow_mounted("PLOOP-SHD", "intranet-reverse-proxy"))
+        self.assertEqual(fresh_loop.restore_active_shadows(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

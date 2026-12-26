@@ -17,12 +17,15 @@ from typing import Any
 
 from agentlens.policy.store import DEFAULT_PRESETS_DIR, PolicyStore
 from agentlens.probe import cli as probe_cli
-from agentlens.probe.client import ProbeClient
+from agentlens.probe.client import ProbeClient, ProbeClientError
 from agentlens.probe.config import (
     ENV_PROBE_HOME,
     ProbeConfig,
+    config_path,
+    ensure_device_id,
     load_config,
     load_snapshot,
+    save_config,
     save_snapshot,
 )
 from agentlens.probe.hooks import (
@@ -42,6 +45,40 @@ class _MockAuditState:
         self.guard_requests: list[tuple[dict[str, str], dict[str, Any]]] = []
         self.ingested_traces: list[tuple[dict[str, str], dict[str, Any]]] = []
         self.snapshot_requests: list[dict[str, str]] = []
+        self.enroll_requests: list[tuple[dict[str, str], dict[str, Any]]] = []
+        self.heartbeat_requests: list[tuple[dict[str, str], dict[str, Any]]] = []
+        self.logout_requests: list[dict[str, str]] = []
+        self.enroll_status: int = 201
+        self.enroll_response: dict[str, Any] = {
+            "token": "tok-enrolled-999",
+            "token_id": "ptid-999",
+            "actor_id": "alice",
+            "device_id": "dev-enrolled-1",
+            "hostname": "test-host",
+            "label": "Alice MBP",
+            "scope": "probe",
+            "status": "active",
+            "snapshot": snapshot,
+            "policies_updated_at": snapshot.get("generated_at") or "2026-12-26T00:00:00Z",
+        }
+        self.heartbeat_status: int = 200
+        self.heartbeat_response: dict[str, Any] = {
+            "ok": True,
+            "status": "active",
+            "server_time": "2026-12-26T01:00:00Z",
+            "policies_updated_at": snapshot.get("generated_at") or "2026-12-26T00:00:00Z",
+            "token_id": "ptid-999",
+            "actor_id": "alice",
+        }
+        self.logout_status: int = 200
+        self.logout_response: dict[str, Any] = {
+            "ok": True,
+            "revoked": True,
+            "token_id": "ptid-999",
+        }
+        self.ingest_status: int = 200
+        # 非空时 /api/policies/snapshot 返回 302 并指向该地址（模拟误配的反向代理 / 强制门户）
+        self.redirect_snapshot_to: str | None = None
         self.next_guard_response: dict[str, Any] = {
             "decision": "allow",
             "matched_policies": [],
@@ -76,6 +113,12 @@ def _start_mock_audit_server(
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/api/policies/snapshot":
+                if state.redirect_snapshot_to:
+                    self.send_response(302)
+                    self.send_header("Location", state.redirect_snapshot_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if not self._check_token():
                     return
                 state.snapshot_requests.append(dict(self.headers.items()))
@@ -84,18 +127,33 @@ def _start_mock_audit_server(
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
-            if not self._check_token():
-                return
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length).decode("utf-8") if length else "{}"
             payload = json.loads(raw) if raw.strip() else {}
             headers = dict(self.headers.items())
+            if self.path == "/api/probe/enroll":
+                state.enroll_requests.append((headers, payload))
+                self._send_json(state.enroll_status, state.enroll_response)
+                return
+            if not self._check_token():
+                return
+            if self.path == "/api/probe/heartbeat":
+                state.heartbeat_requests.append((headers, payload))
+                self._send_json(state.heartbeat_status, state.heartbeat_response)
+                return
+            if self.path == "/api/probe/logout":
+                state.logout_requests.append(headers)
+                self._send_json(state.logout_status, state.logout_response)
+                return
             if self.path == "/api/guard/check":
                 state.guard_requests.append((headers, payload))
                 self._send_json(200, state.next_guard_response)
                 return
             if self.path == "/api/ingest/trace":
                 state.ingested_traces.append((headers, payload))
+                if state.ingest_status != 200:
+                    self._send_json(state.ingest_status, {"error": "token rejected"})
+                    return
                 self._send_json(
                     200,
                     {
@@ -711,6 +769,378 @@ class TestProbeCLI(unittest.TestCase):
         self.assertEqual(res3["pushed"], 1)
         self.assertEqual(res3["skipped"], 1)
         self.assertEqual(len(self.state.ingested_traces), 2)
+
+        # Verify meta.probe attached without clobbering existing meta fields
+        cfg_after = load_config(home=self.probe_home)
+        self.assertTrue(cfg_after.device_id)
+        for _, trace_body in self.state.ingested_traces:
+            meta = trace_body.get("meta") or {}
+            self.assertIn("input", meta)
+            self.assertIn("probe", meta)
+            self.assertEqual(meta["probe"]["device_id"], cfg_after.device_id)
+            self.assertTrue(meta["probe"]["hostname"])
+            self.assertEqual(meta["probe"]["actor_id"], cfg_after.actor_id)
+
+    def test_backward_compatible_config_and_ensure_device_id(self) -> None:
+        cfg_file = config_path(self.probe_home)
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        old_config = {
+            "server_url": "http://127.0.0.1:8765",
+            "token": "tok-legacy",
+            "fail_mode": "local-cache",
+            "sources": ["claude-code"],
+            "timeout_s": 3.5,
+        }
+        cfg_file.write_text(json.dumps(old_config), encoding="utf-8")
+
+        loaded = load_config(home=self.probe_home)
+        self.assertEqual(loaded.token, "tok-legacy")
+        self.assertEqual(loaded.device_id, "")
+        self.assertEqual(loaded.actor_id, "")
+        self.assertEqual(loaded.label, "")
+
+        # ensure_device_id generates and persists a stable UUID
+        dev_id = ensure_device_id(loaded, home=self.probe_home)
+        self.assertTrue(dev_id)
+        self.assertEqual(len(dev_id), 36)
+        reloaded = load_config(home=self.probe_home)
+        self.assertEqual(reloaded.device_id, dev_id)
+        self.assertEqual(ensure_device_id(reloaded, home=self.probe_home), dev_id)
+
+        # save_config auto-populates device_id if empty
+        fresh_home = self.tmp_path / "fresh_cfg_home"
+        fresh_cfg = ProbeConfig(server_url="http://127.0.0.1:9999", token="t1")
+        save_config(fresh_cfg, home=fresh_home)
+        self.assertTrue(fresh_cfg.device_id)
+        self.assertEqual(load_config(home=fresh_home).device_id, fresh_cfg.device_id)
+
+    def test_enroll_heartbeat_refresh_and_logout(self) -> None:
+        # 1. Pre-seed an old stale token to make sure enroll does NOT send it
+        stale_cfg = ProbeConfig(
+            server_url=self.server_url,
+            token="tok-stale-should-not-be-sent",
+            device_id="dev-local-stable-1",
+        )
+        save_config(stale_cfg, home=self.probe_home)
+
+        self.state.enroll_response = {
+            "token": "tok-probe-secret",
+            "token_id": "ptid-abc",
+            "actor_id": "bob",
+            "device_id": "dev-local-stable-1",
+            "hostname": "bob-mac",
+            "label": "Bob Work Mac",
+            "scope": "probe",
+            "status": "active",
+            "snapshot": {
+                **self.snapshot,
+                "generated_at": "2026-12-26T01:00:00Z",
+            },
+            "policies_updated_at": "2026-12-26T01:00:00Z",
+        }
+        code, out, err = self._run_cli(
+            [
+                "enroll",
+                "--server",
+                self.server_url,
+                "--username",
+                "admin",
+                "--password-stdin",
+                "--target-actor",
+                "bob",
+                "--label",
+                "Bob Work Mac",
+                "--fail-mode",
+                "local-cache",
+            ],
+            stdin_text="super-secret-pw\n",
+        )
+        self.assertEqual(code, 0, msg=err)
+        self.assertNotIn("tok-probe-secret", out)
+        self.assertNotIn("super-secret-pw", out)
+        res = json.loads(out)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["actor_id"], "bob")
+        self.assertEqual(res["device_id"], "dev-local-stable-1")
+        self.assertTrue(res["snapshot_fetched"])
+
+        # Verify request details: no X-Probe-Token header sent on enroll
+        self.assertEqual(len(self.state.enroll_requests), 1)
+        e_headers, e_payload = self.state.enroll_requests[0]
+        self.assertNotIn("X-Probe-Token", e_headers)
+        self.assertEqual(e_payload["username"], "admin")
+        self.assertEqual(e_payload["password"], "super-secret-pw")
+        self.assertEqual(e_payload["target_actor_id"], "bob")
+        self.assertEqual(e_payload["device_id"], "dev-local-stable-1")
+        self.assertEqual(e_payload["label"], "Bob Work Mac")
+
+        saved_cfg = load_config(home=self.probe_home)
+        self.assertEqual(saved_cfg.token, "tok-probe-secret")
+        self.assertEqual(saved_cfg.actor_id, "bob")
+        self.assertEqual(saved_cfg.label, "Bob Work Mac")
+        self.assertEqual(saved_cfg.device_id, "dev-local-stable-1")
+        saved_snap = load_snapshot(home=self.probe_home)
+        self.assertIsNotNone(saved_snap)
+        assert saved_snap is not None
+        self.assertEqual(saved_snap["generated_at"], "2026-12-26T01:00:00Z")
+
+        # status reports device_id, actor_id, label, hostname
+        st_code, st_out, _ = self._run_cli(["status"])
+        self.assertEqual(st_code, 0)
+        st = json.loads(st_out)
+        self.assertEqual(st["device_id"], "dev-local-stable-1")
+        self.assertEqual(st["actor_id"], "bob")
+        self.assertEqual(st["label"], "Bob Work Mac")
+        self.assertTrue(st["hostname"])
+
+        # 2. Heartbeat when policies_updated_at <= local generated_at -> NO snapshot refetch
+        snap_reqs_before_hb1 = len(self.state.snapshot_requests)
+        fake_agents_home = self.tmp_path / "hb_agents_home"
+        (fake_agents_home / ".claude").mkdir(parents=True)
+        (fake_agents_home / ".codex").mkdir(parents=True)
+        self.state.heartbeat_response = {
+            "ok": True,
+            "status": "active",
+            "server_time": "2026-12-26T01:05:00Z",
+            "policies_updated_at": "2026-12-26T01:00:00Z",
+            "token_id": "ptid-abc",
+            "actor_id": "bob",
+        }
+        hb1_code, hb1_out, hb1_err = self._run_cli(
+            [
+                "heartbeat",
+                "--hook-installed",
+                "true",
+                "--watch-running",
+                "false",
+                "--sessions-home",
+                str(fake_agents_home),
+            ]
+        )
+        self.assertEqual(hb1_code, 0, msg=hb1_err)
+        hb1 = json.loads(hb1_out)
+        self.assertTrue(hb1["ok"])
+        self.assertFalse(hb1["snapshot_refreshed"])
+        self.assertEqual(len(self.state.snapshot_requests), snap_reqs_before_hb1)
+        self.assertEqual(hb1["detected_agents"], ["claude-code", "codex"])
+        _, hb1_req = self.state.heartbeat_requests[0]
+        self.assertTrue(hb1_req["hook_installed"])
+        self.assertFalse(hb1_req["watch_running"])
+        self.assertEqual(hb1_req["detected_agents"], ["claude-code", "codex"])
+        self.assertEqual(hb1_req["snapshot_synced_at"], "2026-12-26T01:00:00Z")
+
+        # 3. Heartbeat when policies_updated_at > local generated_at -> AUTO-FETCH snapshot
+        updated_snap = {**self.snapshot, "generated_at": "2026-12-26T02:00:00Z"}
+        self.state.snapshot = updated_snap
+        self.state.heartbeat_response["policies_updated_at"] = "2026-12-26T02:00:00Z"
+        hb2_code, hb2_out, hb2_err = self._run_cli(
+            [
+                "heartbeat",
+                "--hook-installed",
+                "false",
+                "--watch-running",
+                "true",
+                "--sessions-home",
+                str(fake_agents_home),
+            ]
+        )
+        self.assertEqual(hb2_code, 0, msg=hb2_err)
+        hb2 = json.loads(hb2_out)
+        self.assertTrue(hb2["snapshot_refreshed"])
+        self.assertEqual(len(self.state.snapshot_requests), snap_reqs_before_hb1 + 1)
+        refreshed = load_snapshot(home=self.probe_home)
+        self.assertIsNotNone(refreshed)
+        assert refreshed is not None
+        self.assertEqual(refreshed["generated_at"], "2026-12-26T02:00:00Z")
+
+        # 4. Logout clears token & actor_id while keeping server_url & device_id
+        lo_code, lo_out, lo_err = self._run_cli(["logout"])
+        self.assertEqual(lo_code, 0, msg=lo_err)
+        lo = json.loads(lo_out)
+        self.assertTrue(lo["ok"])
+        self.assertTrue(lo["server_revoked"])
+        self.assertEqual(len(self.state.logout_requests), 1)
+        self.assertEqual(self.state.logout_requests[0].get("X-Probe-Token"), "tok-probe-secret")
+
+        after_lo = load_config(home=self.probe_home)
+        self.assertEqual(after_lo.token, "")
+        self.assertEqual(after_lo.actor_id, "")
+        self.assertEqual(after_lo.server_url, self.server_url)
+        self.assertEqual(after_lo.device_id, "dev-local-stable-1")
+
+    def test_enroll_and_heartbeat_errors(self) -> None:
+        self.state.enroll_status = 403
+        self.state.enroll_response = {"error": "forbidden target_actor_id"}
+        code, _, err = self._run_cli(
+            [
+                "enroll",
+                "--server",
+                self.server_url,
+                "--username",
+                "alice",
+                "--password",
+                "pw",
+                "--target-actor",
+                "bob",
+            ]
+        )
+        self.assertEqual(code, 1)
+        parsed = json.loads(err)
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["status_code"], 403)
+
+        # Heartbeat 403 (quarantined) returns exit 1
+        save_config(
+            ProbeConfig(server_url=self.server_url, token="tok-probe-secret", device_id="d1"),
+            home=self.probe_home,
+        )
+        self.state.heartbeat_status = 403
+        self.state.heartbeat_response = {"error": "quarantined"}
+        h_code, _, h_err = self._run_cli(["heartbeat", "--hook-installed", "false"])
+        self.assertEqual(h_code, 1)
+        h_parsed = json.loads(h_err)
+        self.assertFalse(h_parsed["ok"])
+        self.assertEqual(h_parsed["status_code"], 403)
+
+    def test_detect_local_agents(self) -> None:
+        empty_home = self.tmp_path / "empty_agents"
+        empty_home.mkdir()
+        self.assertEqual(probe_cli.detect_local_agents(home=empty_home), [])
+
+        mixed_home = self.tmp_path / "mixed_agents"
+        (mixed_home / ".claude").mkdir(parents=True)
+        (mixed_home / ".gemini").mkdir(parents=True)
+        (mixed_home / ".cursor").mkdir(parents=True)
+        (mixed_home / ".workbuddy").mkdir(parents=True)
+        (mixed_home / ".local" / "share" / "opencode").mkdir(parents=True)
+        detected = probe_cli.detect_local_agents(home=mixed_home)
+        self.assertEqual(
+            detected,
+            ["claude-code", "workbuddy", "opencode", "gemini-cli", "cursor"],
+        )
+
+    def test_client_refuses_redirects_and_never_forwards_token(self) -> None:
+        # 第二个服务扮演"别的主机"：若客户端跟随重定向，凭证就会被带到这里
+        leaked: list[dict[str, str]] = []
+
+        class Sink(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                leaked.append(dict(self.headers.items()))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        sink = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        sink_thread = threading.Thread(target=sink.serve_forever, daemon=True)
+        sink_thread.start()
+        try:
+            self.state.redirect_snapshot_to = (
+                f"http://127.0.0.1:{sink.server_address[1]}/api/policies/snapshot"
+            )
+            client = ProbeClient(
+                ProbeConfig(server_url=self.server_url, token="tok-probe-secret"),
+                home=self.probe_home,
+            )
+            ping = client.ping()
+            self.assertFalse(ping["reachable"])
+            self.assertEqual(ping["status_code"], 302)
+
+            with self.assertRaises(ProbeClientError) as ctx:
+                client.fetch_snapshot()
+            self.assertEqual(ctx.exception.status_code, 302)
+
+            self.assertEqual(leaked, [], "probe token must not follow a redirect to another host")
+            self.assertIsNone(load_snapshot(home=self.probe_home))
+        finally:
+            sink.shutdown()
+            sink.server_close()
+
+    def test_sync_stops_on_auth_error_and_watch_exits(self) -> None:
+        self._run_cli(
+            [
+                "init",
+                "--server",
+                self.server_url,
+                "--token",
+                "tok-probe-secret",
+                "--sources",
+                "claude-code",
+            ]
+        )
+        fake_home = self.tmp_path / "auth_err_home"
+        session_files = [
+            fake_home / ".claude" / "projects" / "demo" / f"{sess}.jsonl"
+            for sess in ("sess-a", "sess-b")
+        ]
+
+        def append_turn(session_file: Path, idx: int) -> None:
+            session_file.parent.mkdir(parents=True, exist_ok=True)
+            with session_file.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "sessionId": session_file.stem,
+                            "timestamp": f"2026-12-25T10:0{idx}:00Z",
+                            "message": {"role": "user", "content": f"第 {idx} 轮提问"},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "sessionId": session_file.stem,
+                            "timestamp": f"2026-12-25T10:0{idx}:05Z",
+                            "message": {
+                                "role": "assistant",
+                                "model": "claude-sonnet-4",
+                                "content": [{"type": "text", "text": f"第 {idx} 轮回答"}],
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+        for session_file in session_files:
+            append_turn(session_file, 1)
+
+        # 1) 凭证有效：两个会话各推送一条
+        code, out, err = self._run_cli(
+            ["sync", "--source", "claude-code", "--sessions-home", str(fake_home)]
+        )
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out)["pushed"], 2)
+
+        # 2) 服务端已吊销 Token：第一条 401 即终止本轮，其余 Trace 不再尝试
+        for session_file in session_files:
+            append_turn(session_file, 2)
+        self.state.ingest_status = 401
+        self.state.ingested_traces.clear()
+        code, out, err = self._run_cli(
+            ["sync", "--source", "claude-code", "--sessions-home", str(fake_home)]
+        )
+        self.assertEqual(code, 1, msg=err)
+        res = json.loads(out)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["auth_error"]["status_code"], 401)
+        self.assertEqual(res["pushed"], 0)
+        self.assertEqual(len(self.state.ingested_traces), 1)
+
+        # 3) watch 用专用退出码自行退出，而不是带着失效凭证无限重试
+        self.state.ingested_traces.clear()
+        code, out, err = self._run_cli(
+            ["watch", "--once", "--source", "claude-code", "--sessions-home", str(fake_home)]
+        )
+        self.assertEqual(code, probe_cli.WATCH_EXIT_AUTH_ERROR, msg=err)
+        self.assertEqual(json.loads(out)["auth_error"]["status_code"], 401)
+        self.assertEqual(len(self.state.ingested_traces), 1)
 
     def test_import_probe_cli_does_not_load_web_demo_or_rich(self) -> None:
         env = dict(os.environ)

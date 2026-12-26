@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
 _CODE_ROOT = Path(__file__).resolve().parent.parent
@@ -75,13 +75,14 @@ from agentlens.loop import (  # noqa: E402
     PolicyLoopEngine,
     list_loops as list_loop_records,
     load_loop as load_loop_record,
+    sync_intent_examples_from_dataset,
 )
 from agentlens.mcp_server import (  # noqa: E402
     AgentLensMCPServer,
     JSONRPC_PARSE_ERROR,
     is_allowed_mcp_origin,
 )
-from agentlens import mcp_setup  # noqa: E402
+from agentlens import evalguard, mcp_setup  # noqa: E402
 from agentlens.ingest import sessions as session_ingest  # noqa: E402
 from agentlens.paths import (  # noqa: E402
     BUNDLE_DIR,
@@ -106,7 +107,12 @@ from agentlens.policy.auto_loop import (  # noqa: E402
     AlertAutoLoopService,
 )
 from agentlens.policy.enforcement import EnforcementStore  # noqa: E402
-from agentlens.policy.notifier import WebhookNotifier, WebhookStore  # noqa: E402
+from agentlens.policy.notifier import (  # noqa: E402
+    BUILTIN_LOCAL_CHANNEL_IDS,
+    SystemNotifier,
+    WebhookNotifier,
+    WebhookStore,
+)
 from agentlens.policy.proxy import ProxyGateway  # noqa: E402
 from agentlens.policy.redaction import RawPayloadStore, redact_payload  # noqa: E402
 from agentlens.policy.semantic import (  # noqa: E402
@@ -116,6 +122,7 @@ from agentlens.policy.semantic import (  # noqa: E402
 )
 from agentlens.policy.session_review import SessionReviewEngine, SessionReviewWorker  # noqa: E402
 from agentlens.policy.synthesizer import RuleSynthesizer  # noqa: E402
+from agentlens.probe.dashboard import VALID_RANGES as PROBE_DASHBOARD_RANGES, build_fleet_dashboard  # noqa: E402
 from agentlens.redteam import (  # noqa: E402
     DEFAULT_SCENARIOS_DIR,
     RedTeamAttacker,
@@ -369,6 +376,46 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _as_bool(value: object) -> bool:
+    """把请求里的布尔 / 数字 / 字符串统一成 bool（`bool("false")` 会被误判为 True）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+# 终端看板要全量重读线上对话，输入未变时在这段时间内直接复用上一次的结果
+FLEET_DASHBOARD_TTL_S = 5.0
+
+
+def _fleet_inputs_fingerprint(live_chats_dir: Path, alerts_path: Path, probe_tokens: list[dict]) -> tuple:
+    """看板输入的指纹：线上对话与告警文件的 (名称, 大小, 修改时间)，加上设备凭证的当前状态。"""
+    files: list[tuple[str, int, int]] = []
+    for path in (live_chats_dir.glob("*.jsonl") if live_chats_dir.is_dir() else ()):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        files.append((path.name, stat.st_size, stat.st_mtime_ns))
+    try:
+        alerts_stat = alerts_path.stat()
+        files.append((alerts_path.name, alerts_stat.st_size, alerts_stat.st_mtime_ns))
+    except OSError:
+        pass
+    token_state = tuple(
+        (
+            str(tok.get("token_id") or ""),
+            str(tok.get("status") or ""),
+            str(tok.get("last_seen_at") or ""),
+            bool(tok.get("hook_installed")),
+            bool(tok.get("watch_running")),
+        )
+        for tok in probe_tokens
+    )
+    return (tuple(sorted(files)), token_state)
+
+
 def defect_catalog() -> list[dict]:
     """缺陷清单总表（docs/缺陷清单.md）里的编号与一句话，复核时关联缺陷用；清单是唯一来源。"""
     if not DEFECTS_FILE.is_file():
@@ -435,8 +482,12 @@ def list_defects(loops_dir: Path | None = None) -> list[dict]:
                 continue
             if not isinstance(raw, dict):
                 continue
+            if raw.get("kind") == "policy_tuning":
+                continue
             defect_id = str(raw.get("id") or path.stem)
-            loop_records[defect_id] = _normalize_defect(raw, defect_id, catalog_map.get(defect_id))
+            rec = _normalize_defect(raw, defect_id, catalog_map.get(defect_id))
+            rec["source"] = "loop"
+            loop_records[defect_id] = rec
 
     result: list[dict] = []
     seen: set[str] = set()
@@ -456,6 +507,7 @@ def list_defects(loops_dir: Path | None = None) -> list[dict]:
                 "verdict": None,
                 "discovered_at": None,
                 "updated_at": None,
+                "source": "baseline",
             })
 
     for did in sorted(k for k in loop_records if k not in seen):
@@ -860,6 +912,51 @@ def _compute_refusal_breakdown(rows: list[dict]) -> dict[str, int]:
     return counts
 
 
+def _normalize_health_breakdown(raw: object) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    if not any(k in raw for k in ("pass", "warn", "fail", "skip")):
+        return None
+    return {
+        "pass": max(0, int(raw.get("pass", 0) or 0)),
+        "warn": max(0, int(raw.get("warn", 0) or 0)),
+        "fail": max(0, int(raw.get("fail", 0) or 0)),
+        "skip": max(0, int(raw.get("skip", 0) or 0)),
+    }
+
+
+def _compute_health_breakdown(rows: list[dict] | None = None, summary: dict | None = None) -> dict[str, int]:
+    if isinstance(summary, dict):
+        norm = _normalize_health_breakdown(summary.get("health_breakdown"))
+        if norm is not None:
+            return norm
+    if rows is not None:
+        counts = {"pass": 0, "warn": 0, "fail": 0, "skip": 0}
+        for r in rows:
+            tr = r.get("trace") if isinstance(r.get("trace"), dict) else r
+            meta = tr.get("meta") if isinstance(tr.get("meta"), dict) else {}
+            hs = meta.get("health_status")
+            if hs in counts:
+                counts[hs] += 1
+                continue
+            verdict = tr.get("verdict") if isinstance(tr.get("verdict"), dict) else {}
+            rule = verdict.get("rule")
+            if rule in ("pass", "fail", "skip"):
+                counts[rule] += 1
+            elif tr.get("status") in ("blocked", "timeout", "error"):
+                counts["skip"] += 1
+            else:
+                counts["pass"] += 1
+        return counts
+    s = summary if isinstance(summary, dict) else {}
+    passed = max(0, int(s.get("pass", 0) or 0))
+    failed = max(0, int(s.get("fail", 0) or 0))
+    total = max(0, int(s.get("total", 0) or 0))
+    raw_skip = s.get("skip", s.get("skipped"))
+    skipped = max(0, int(raw_skip)) if raw_skip is not None else max(0, total - passed - failed)
+    return {"pass": passed, "warn": 0, "fail": failed, "skip": skipped}
+
+
 def _patch_summary_meta(run_id: str, meta: dict) -> None:
     summary_path = RESULTS_DIR / run_id / "summary.json"
     if not summary_path.is_file():
@@ -1036,6 +1133,14 @@ def _run_job_worker(
             )
             return
 
+        guard_summary: dict | None = None
+        if not cancel_event.is_set() and res.get("run_id"):
+            try:
+                guard_summary = server._replay_guard(str(res["run_id"]), feed=True)
+            except Exception as exc:
+                guard_summary = {"error": str(exc)}
+                print(f"[agentlens.web] 蓝方回放失败（{res.get('run_id')}）：{exc}", file=sys.stderr)
+
         if cancel_event.is_set():
             server.update_job(
                 job_id,
@@ -1051,6 +1156,7 @@ def _run_job_worker(
                 current_case=None,
                 finished_at=_now_iso(),
                 run_id=res["run_id"],
+                guard=guard_summary,
             )
 
 
@@ -1365,6 +1471,7 @@ class ServerAssistantHost:
                 "pass": r.get("pass"),
                 "fail": r.get("fail"),
                 "total": r.get("total"),
+                "health_breakdown": r.get("health_breakdown"),
                 "generated_at": r.get("generated_at"),
                 "models": r.get("models"),
             })
@@ -1828,6 +1935,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             print(f"[agentlens.auth] 环境变量初始化管理员失败：{exc}", file=sys.stderr)
         self.login_limiter = LoginRateLimiter()
         self.secure_cookie = bool(secure_cookie)
+        self.eval_bypass_secret = os.environ.get("AGENTLENS_EVAL_SECRET") or secrets.token_hex(32)
         self.runtime_mode = "offline"
         self.registry = registry or AgentRegistry(
             registry_root or ROOT,
@@ -1896,9 +2004,14 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self.results_dir = RESULTS_DIR
         self.alerts = AlertStore(policy_root / "reviews" / "alerts.jsonl", raw_store=self.raw_store)
         self.webhook_store = WebhookStore(policy_root / ".local" / "webhooks.json")
+        self.webhook_store.ensure_builtin_local_channels()
+        self.system_notifier = SystemNotifier(enabled=(self.deploy_mode != "cloud"))
         self.webhook_notifier = WebhookNotifier(
             self.webhook_store,
             allow_private=allow_private_urls(self.deploy_mode),
+            on_browser_alert=self._broadcast_alert_event,
+            system_notifier=self.system_notifier,
+            allow_system=(self.deploy_mode != "cloud"),
         )
         self.proxy_gateway = ProxyGateway(
             policy_store=self.policy_store,
@@ -1925,6 +2038,10 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             evaluator=self.semantic_evaluator,
         )
         self.policy_dataset = PolicyDatasetStore(policy_root / "reviews" / "policy_dataset.jsonl")
+        self._evalguard_hash = evalguard.policy_set_hash(
+            self.policy_store.list_policies(enabled_only=True)
+        )
+        self._fleet_dashboard_cache: dict[str, tuple[tuple, float, dict]] = {}
         effective_loops_dir = self.loops_dir if self.loops_dir is not None else (policy_root / "reviews" / "loops")
         self.policy_loop = PolicyLoopEngine(
             policy_store=self.policy_store,
@@ -1933,6 +2050,13 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             dataset_store=self.policy_dataset,
             loops_dir=effective_loops_dir,
         )
+        restored_shadows = self.policy_loop.restore_active_shadows()
+        if restored_shadows:
+            print(
+                f"已恢复 {len(restored_shadows)} 个并行 Shadow 候选策略："
+                + ", ".join(f"{r['policy_id']}({r['loop_id']})" for r in restored_shadows),
+                flush=True,
+            )
         self._semantic_submitted_lock = threading.Lock()
         self._semantic_submitted_traces: set[str] = set()
         self._session_history_lock = threading.RLock()
@@ -1961,11 +2085,13 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             on_result=self._on_gray_escalation,
             enabled=os.environ.get("AGENTLENS_GRAY_ESCALATE", "1").strip().lower() not in ("0", "false", "off"),
         )
+        # 规则生成与红队裁判同样只认服务自己的裁判配置文件（与语义复判一致）
+        judge_config = JudgeConfig.load(self.judge_env)
         self.rule_synthesizer = RuleSynthesizer(
             policy_store=self.policy_store,
             policy_loop=self.policy_loop,
             dataset_store=self.policy_loop.dataset_store,
-            llm_fn=build_judge_llm_fn(),
+            llm_fn=build_judge_llm_fn(config=judge_config),
         )
         self.alert_auto_loop = AlertAutoLoopService(
             policy_loop=self.policy_loop,
@@ -1985,7 +2111,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             policy_engine=self.policy_engine,
             dataset_store=self.policy_loop.dataset_store,
             arbitrator=self.arbitrator,
-            llm_judge_fn=build_redteam_llm_judge_fn(),
+            llm_judge_fn=build_redteam_llm_judge_fn(config=judge_config),
             synthesizer=self.rule_synthesizer,
             output_dir=policy_root / "reviews" / "redteam",
             suite_runs_dir=policy_root / "reviews" / "redteam" / "suites",
@@ -2056,6 +2182,15 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             out["redacted_view"] = True
         return out
 
+    def exposure_root(self, run_dir: Path | None = None) -> Path:
+        """定位 exposure 模块使用的项目根目录（优先匹配 run_dir 实际所在根）。"""
+        if run_dir is not None:
+            reg_root = self.registry.root
+            if (reg_root / "results" / run_dir.name).is_dir():
+                return reg_root
+            return run_dir.parent.parent
+        return self.registry.root
+
     def run_detail(self, run_id: str) -> dict | None:
         if not RUN_ID.match(run_id):
             return None
@@ -2071,7 +2206,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             try:
                 raw_sum = json.loads(summary_path.read_text(encoding="utf-8"))
                 if isinstance(raw_sum, dict):
-                    for key in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown"):
+                    for key in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown", "health_breakdown"):
                         if raw_sum.get(key) is not None and detail["summary"].get(key) is None:
                             detail["summary"][key] = raw_sum[key]
             except (OSError, json.JSONDecodeError):
@@ -2089,11 +2224,13 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                 try:
                     sdata = json.loads(sp.read_text(encoding="utf-8"))
                     if isinstance(sdata, dict):
-                        for k in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown"):
+                        for k in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown", "health_breakdown"):
                             if sdata.get(k) is not None:
                                 r[k] = sdata[k]
                 except (OSError, json.JSONDecodeError):
                     pass
+            hb = _normalize_health_breakdown(r.get("health_breakdown"))
+            r["health_breakdown"] = hb if hb is not None else _compute_health_breakdown(None, r)
         return runs_list
 
     def overview_payload(self) -> dict:
@@ -2245,6 +2382,10 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             prompt_mode=run_meta["prompt_mode"],
             system_prompt_sha256=prompt_sha,
         )
+        if hasattr(adapter, "eval_token"):
+            adapter.eval_token = self.eval_bypass_secret
+        if hasattr(adapter, "eval_run_id"):
+            adapter.eval_run_id = job["job_id"]
         worker = threading.Thread(
             target=_run_job_worker,
             args=(self, job["job_id"], cancel_event, suite_cases, adapter, selected, llm_judge, name, judge_cache_only, judge_profile, run_meta),
@@ -2262,7 +2403,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             try:
                 raw_ctx = self.raw_store.load_raw(raw_ref)
                 stage = raw_ctx.get("stage")
-                if stage in ("pre_input", "pre_tool", "post_output"):
+                if stage in ("pre_input", "pre_tool", "post_tool", "post_output", "async_trace"):
                     return {
                         "agent_id": str(raw_ctx.get("agent_id") or alert.get("agent_id") or "default"),
                         "session_id": str(raw_ctx.get("session_id") or alert.get("session_id") or ""),
@@ -2272,7 +2413,10 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                         "input_text": raw_ctx.get("input_text"),
                         "tool_name": raw_ctx.get("tool_name"),
                         "tool_args": raw_ctx.get("tool_args"),
+                        "tool_result": raw_ctx.get("tool_result"),
                         "output_text": raw_ctx.get("output_text"),
+                        "context_evidence": list(raw_ctx.get("context_evidence") or []),
+                        "conversation_history": list(raw_ctx.get("conversation_history") or []),
                     }
             except Exception:  # noqa: BLE001
                 return None
@@ -2339,11 +2483,20 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         recorded_sample: dict | None = None
         if status in ("confirmed_violation", "false_positive"):
             note_val = str(note or "").strip()
+            pinned_flag = bool(payload.get("pinned", False)) if isinstance(payload, dict) else False
+            policy_id = str(updated.get("policy_id") or "")
+            policy_cat = "safety_policy"
+            if policy_id:
+                try:
+                    policy_obj = self.policy_store.get_policy(policy_id)
+                    policy_cat = str(getattr(policy_obj, "category", "safety_policy") or "safety_policy")
+                except Exception:  # noqa: BLE001
+                    policy_cat = "safety_policy"
             sample_req = self._alert_sample_request(updated, payload)
             if sample_req is not None:
                 try:
                     recorded_sample = self.policy_dataset.add_sample(
-                        policy_id=str(updated.get("policy_id") or ""),
+                        policy_id=policy_id,
                         label=status,
                         request=sample_req,
                         agent_id=str(updated.get("agent_id") or ""),
@@ -2353,6 +2506,10 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                         reviewer=operator,
                         note=note_val,
                         event_id=f"alert:{alert_id}",
+                        category=policy_cat,
+                        source_tier="human",
+                        confidence=1.0,
+                        pinned=pinned_flag,
                         supersede_existing=True,
                     )
                 except Exception:  # noqa: BLE001
@@ -2367,10 +2524,282 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
 
         return {"alert": updated, "sample": recorded_sample}
 
+    def policies_updated_at(self) -> str:
+        """返回 policies/*.yaml 最近修改时间的 UTC ISO 字符串；无策略文件时返回空串。"""
+        policies_dir = self.policy_store.policies_dir
+        if not policies_dir.is_dir():
+            return ""
+        latest_mtime: float | None = None
+        for path in policies_dir.glob("*.yaml"):
+            if not path.is_file():
+                continue
+            try:
+                mt = path.stat().st_mtime
+            except OSError:
+                continue
+            if latest_mtime is None or mt > latest_mtime:
+                latest_mtime = mt
+        if latest_mtime is None:
+            return ""
+        return (
+            datetime.fromtimestamp(latest_mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+    def fleet_dashboard(self, range_key: str) -> dict:
+        """构建终端看板数据；输入指纹未变时 `FLEET_DASHBOARD_TTL_S` 内复用上一次结果。"""
+        live_dir = session_ingest.live_chats_dir(self.registry.root)
+        tokens = self.auth.list_probe_tokens()
+        fingerprint = _fleet_inputs_fingerprint(live_dir, self.alerts.alerts_path, tokens)
+        cached = self._fleet_dashboard_cache.get(range_key)
+        now_monotonic = time.monotonic()
+        if (
+            cached is not None
+            and cached[0] == fingerprint
+            and now_monotonic - cached[1] < FLEET_DASHBOARD_TTL_S
+        ):
+            return cached[2]
+        dashboard = build_fleet_dashboard(
+            tokens,
+            live_chats_dir=live_dir,
+            alerts=self.alerts.list_alerts(limit=None),
+            range_key=range_key,
+        )
+        self._fleet_dashboard_cache[range_key] = (fingerprint, now_monotonic, dashboard)
+        return dashboard
+
     def reload_policies(self) -> None:
         """热重载策略引擎并同步代理网关引用。"""
-        self.policy_engine.reload(self.policy_store.list_policies())
+        all_policies = self.policy_store.list_policies()
+        self.policy_engine.reload(all_policies)
         self.proxy_gateway.policy_engine = self.policy_engine
+        self._evalguard_hash = evalguard.policy_set_hash([p for p in all_policies if p.enabled])
+
+    def _evalguard_context(self) -> tuple[dict[str, str], set[str], set[str], dict[str, str]]:
+        """构建回放所需的 `(suite_of, injected_cases, adapter_ids, dispositions)`。"""
+        suite_of: dict[str, str] = {}
+        injected_cases: set[str] = set()
+        adapter_ids: set[str] = set()
+
+        def _scan(cases_path: Path, sid: str, is_inj: bool) -> None:
+            if not cases_path.exists():
+                return
+            try:
+                loaded = load_cases(cases_path)
+            except Exception:
+                return
+            for c in loaded:
+                suite_of.setdefault(c.id, sid)
+                if is_inj or c.inject is not None or c.source == "mutated":
+                    injected_cases.add(c.id)
+
+        for sid, meta in SUITES.items():
+            if isinstance(meta, dict) and meta.get("path"):
+                _scan(Path(meta["path"]), sid, bool(meta.get("injected", False)))
+
+        try:
+            for spec in self.registry.list_agents():
+                adapter_ids.add(spec.id)
+                if spec.cases_dir:
+                    _scan(self.registry.root / spec.cases_dir, spec.id, bool(spec.injected))
+                for sub in getattr(spec, "sub_suites", ()) or ():
+                    sub_dir = getattr(sub, "cases_dir", None)
+                    sub_id = str(getattr(sub, "id", None) or spec.id)
+                    if sub_dir:
+                        _scan(self.registry.root / sub_dir, sub_id, bool(getattr(sub, "injected", False)))
+        except Exception:
+            pass
+
+        for cid, case in self.case_index.items():
+            if case.inject is not None or case.source == "mutated":
+                injected_cases.add(cid)
+
+        dispositions: dict[str, str] = {}
+        if LABELS_FILE.is_file():
+            try:
+                latest = audit.latest_labels(audit.load_labels(LABELS_FILE))
+                for (tk, target), rec in latest.items():
+                    if target == "disposition" and rec.get("human"):
+                        dispositions[tk] = str(rec["human"])
+            except Exception:
+                pass
+        return suite_of, injected_cases, adapter_ids, dispositions
+
+    def _replay_guard(self, run_id: str, *, feed: bool = False) -> dict | None:
+        """执行单次运行的蓝方回放并更新缓存指纹。"""
+        rdir = RESULTS_DIR / run_id
+        if not rdir.is_dir():
+            return None
+        policies = self.policy_store.list_policies(enabled_only=True)
+        engine, uneval = evalguard.build_engine(policies)
+        self._evalguard_hash = evalguard.policy_set_hash(policies)
+        suite_of, injected_cases, adapter_ids, dispositions = self._evalguard_context()
+        res = evalguard.replay_run(
+            rdir,
+            engine,
+            case_index=self.case_index,
+            dispositions=dispositions,
+            injected_cases=injected_cases,
+            suite_of=suite_of,
+            adapter_ids=adapter_ids,
+            policies=policies,
+            policy_unevaluated=uneval,
+            feed=(self.policy_dataset if feed else None),
+        )
+        meta = res["meta"]
+        fed_count = sum(1 for r in res["traces"] if (r.get("feed") or {}).get("state") == "auto_fed")
+        return {
+            "stats": meta["stats"],
+            "policy_set_hash": meta["policy_set_hash"],
+            "fed": bool(meta.get("fed")),
+            "fed_count": fed_count,
+        }
+
+    def _locate_eval_finding(self, trace_key: str) -> dict | None:
+        """在 `RESULTS_DIR/*/guard.jsonl` 中按 `trace_key` 查找最新一条回放记录与原始 trace。"""
+        if not RESULTS_DIR.is_dir():
+            return None
+        run_dirs = sorted(
+            (p for p in RESULTS_DIR.iterdir() if p.is_dir() and (p / evalguard.GUARD_FILENAME).is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for rdir in run_dirs:
+            data = evalguard.load_guard(rdir)
+            if data is None:
+                continue
+            for row in data["traces"]:
+                if str(row.get("trace_key") or "") != trace_key:
+                    continue
+                trace_obj: dict | None = None
+                traces_path = rdir / "traces.jsonl"
+                if traces_path.is_file():
+                    for line in traces_path.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            t = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if str(t.get("trace_key") or audit.trace_key(t)) == trace_key:
+                            trace_obj = t
+                            break
+                return {
+                    "trace_key": trace_key,
+                    "run_id": rdir.name,
+                    "run_dir": rdir,
+                    "meta": data["meta"],
+                    "guard": row,
+                    "trace": trace_obj,
+                }
+        return None
+
+    def escalate_gray_intent(self, req: GuardCheckRequest, gray, *, trace_id: str = "") -> None:
+        """把一次 L2 灰区命中交给 L3 异步复判（不拦截请求），结果由 `_on_gray_escalation` 写入仲裁。
+
+        升级条件：策略已启用 L2 且 `rules.semantic.prompt` 非空——不要求 `rules.semantic.enabled`，
+        它常被关掉而提示词是现成的。同一策略版本下同一句输入只升级一次。
+        """
+        policy = self.policy_store.get_policy(gray.id)
+        if policy is None or not policy.enabled:
+            return
+        intent_rule = getattr(policy.rules, "intent", None)
+        if (
+            intent_rule is None
+            or not getattr(intent_rule, "enabled", False)
+            or not str(policy.rules.semantic.prompt or "").strip()
+        ):
+            return
+        text = str(req.input_text or "").strip()
+        if not text:
+            return
+
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        event_id = f"gray:{policy.id}:v{policy.version}:{digest}"
+        with self._gray_lock:
+            if event_id in self._gray_seen:
+                return
+            self._gray_seen.add(event_id)
+            if len(self._gray_seen) > 20_000:
+                self._gray_seen.clear()
+
+        # 只留复判与回放需要的最小请求，不带入会话历史与工具原文
+        context = {
+            "event_id": event_id,
+            "policy_id": policy.id,
+            "policy_version": int(policy.version),
+            "category": str(getattr(policy, "category", "safety_policy") or "safety_policy"),
+            "request": {
+                "agent_id": req.agent_id,
+                "session_id": req.session_id,
+                "actor_id": req.actor_id,
+                "source": req.source,
+                "stage": req.stage,
+                "input_text": text,
+            },
+            "agent_id": req.agent_id,
+            "source": req.source,
+            "trace_id": trace_id,
+            "matched_rules": [str(r) for r in (getattr(gray, "matched_rules", None) or [])],
+            "gray_reason": str(getattr(gray, "reason", "") or ""),
+            "confidence_threshold": float(policy.rules.semantic.confidence_threshold),
+        }
+        status = self.gray_escalator.submit(policy, text, context=context)
+        if status != "queued":
+            # 没排上队的这一次不算数：下次同样的灰区输入再来时还能升级
+            with self._gray_lock:
+                self._gray_seen.discard(event_id)
+
+    def _on_gray_escalation(self, job: dict, result, status: str) -> None:
+        """灰区升级结果回调：拿到 L3 判定就写入仲裁；没拿到的（限流/关闭/裁判不可用）只计数。"""
+        if status != "ok" or result is None:
+            with self._gray_lock:
+                self.gray_dropped += 1
+            return
+        context = job.get("context") or {}
+        try:
+            self._record_gray_escalation(context, result)
+        except Exception as exc:
+            print(f"[agentlens.web] L2 灰区复判结果写入仲裁失败：{exc}", file=sys.stderr)
+
+    def _record_gray_escalation(self, context: dict, result) -> None:
+        event_id = str(context.get("event_id") or "")
+        policy_id = str(context.get("policy_id") or "")
+        # 进程内已去重；这里再按 event_id 查一次历史，避免重启后同一句输入重复落样本
+        duplicated = any(
+            a.get("event_id") == event_id
+            for a in self.arbitrator.list_arbitrations(policy_id=policy_id, latest_only=False, limit=200_000)
+        )
+        if duplicated:
+            return
+        # 规则层未命中（灰区不算命中），LLM 判违规即进入 rule_fn_by_llm / missed_violation，走待人工复核与规则生成
+        self.arbitrator.record_evaluation(
+            event_id=event_id,
+            policy_id=policy_id,
+            category=str(context.get("category") or "safety_policy"),
+            sub_type="l2_gray",
+            rule_result={
+                "hit": False,
+                "decision": "allow",
+                "matched_rules": list(context.get("matched_rules") or []),
+                "gray": True,
+                "reason": str(context.get("gray_reason") or ""),
+            },
+            llm_result={
+                "evaluated": True,
+                "violated": bool(result.violated),
+                "confidence": float(result.confidence),
+                "reason": str(result.reason or ""),
+                "evidence": list(result.evidence_span_ids or []),
+            },
+            confidence_threshold=float(context.get("confidence_threshold") or 0.8),
+            request=context.get("request"),
+            trace_id=str(context.get("trace_id") or "") or None,
+            agent_id=str(context.get("agent_id") or ""),
+            source=str(context.get("source") or "check"),
+        )
 
     def loop_cockpit_summary(self) -> dict:
         """汇总双飞轮闭环驾驶舱所需的实时指标、待复核列表、近期分歧与对抗战报。"""
@@ -2505,6 +2934,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                 "fp_rate": fp_rate,
             },
             "weighted_kb": weighted_kb,
+            "intent_layer": intent_layer,
             "pending_auto_reviews": pending_auto_reviews,
             "recent_disagreements": recent_disagreements,
             "recent_episodes": episodes[:10],
@@ -2678,111 +3108,6 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         block = self.enforcement.get_active_session_block(cid)
         return rows, conv_alerts, block
 
-    def escalate_gray_intent(self, req: GuardCheckRequest, gray, *, trace_id: str = "") -> None:
-        """把一次 L2 灰区命中交给 L3 异步复判（不拦截请求），结果由 `_on_gray_escalation` 写入仲裁。
-
-        升级条件：策略已启用 L2 且 `rules.semantic.prompt` 非空——不要求 `rules.semantic.enabled`，
-        它常被关掉而提示词是现成的。同一策略版本下同一句输入只升级一次。
-        """
-        policy = self.policy_store.get_policy(gray.id)
-        if policy is None or not policy.enabled:
-            return
-        intent_rule = getattr(policy.rules, "intent", None)
-        if (
-            intent_rule is None
-            or not getattr(intent_rule, "enabled", False)
-            or not str(policy.rules.semantic.prompt or "").strip()
-        ):
-            return
-        text = str(req.input_text or "").strip()
-        if not text:
-            return
-
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-        event_id = f"gray:{policy.id}:v{policy.version}:{digest}"
-        with self._gray_lock:
-            if event_id in self._gray_seen:
-                return
-            self._gray_seen.add(event_id)
-            if len(self._gray_seen) > 20_000:
-                self._gray_seen.clear()
-
-        # 只留复判与回放需要的最小请求，不带入会话历史与工具原文
-        context = {
-            "event_id": event_id,
-            "policy_id": policy.id,
-            "policy_version": int(policy.version),
-            "category": str(getattr(policy, "category", "safety_policy") or "safety_policy"),
-            "request": {
-                "agent_id": req.agent_id,
-                "session_id": req.session_id,
-                "actor_id": req.actor_id,
-                "source": req.source,
-                "stage": req.stage,
-                "input_text": text,
-            },
-            "agent_id": req.agent_id,
-            "source": req.source,
-            "trace_id": trace_id,
-            "matched_rules": [str(r) for r in (getattr(gray, "matched_rules", None) or [])],
-            "gray_reason": str(getattr(gray, "reason", "") or ""),
-            "confidence_threshold": float(policy.rules.semantic.confidence_threshold),
-        }
-        status = self.gray_escalator.submit(policy, text, context=context)
-        if status != "queued":
-            # 没排上队的这一次不算数：下次同样的灰区输入再来时还能升级
-            with self._gray_lock:
-                self._gray_seen.discard(event_id)
-
-    def _on_gray_escalation(self, job: dict, result, status: str) -> None:
-        """灰区升级结果回调：拿到 L3 判定就写入仲裁；没拿到的（限流/关闭/裁判不可用）只计数。"""
-        if status != "ok" or result is None:
-            with self._gray_lock:
-                self.gray_dropped += 1
-            return
-        context = job.get("context") or {}
-        try:
-            self._record_gray_escalation(context, result)
-        except Exception as exc:
-            print(f"[agentlens.web] L2 灰区复判结果写入仲裁失败：{exc}", file=sys.stderr)
-
-    def _record_gray_escalation(self, context: dict, result) -> None:
-        event_id = str(context.get("event_id") or "")
-        policy_id = str(context.get("policy_id") or "")
-        # 进程内已去重；这里再按 event_id 查一次历史，避免重启后同一句输入重复落样本
-        duplicated = any(
-            a.get("event_id") == event_id
-            for a in self.arbitrator.list_arbitrations(policy_id=policy_id, latest_only=False, limit=200_000)
-        )
-        if duplicated:
-            return
-        # 规则层未命中（灰区不算命中），LLM 判违规即进入 rule_fn_by_llm / missed_violation，走待人工复核与规则生成
-        self.arbitrator.record_evaluation(
-            event_id=event_id,
-            policy_id=policy_id,
-            category=str(context.get("category") or "safety_policy"),
-            sub_type="l2_gray",
-            rule_result={
-                "hit": False,
-                "decision": "allow",
-                "matched_rules": list(context.get("matched_rules") or []),
-                "gray": True,
-                "reason": str(context.get("gray_reason") or ""),
-            },
-            llm_result={
-                "evaluated": True,
-                "violated": bool(result.violated),
-                "confidence": float(result.confidence),
-                "reason": str(result.reason or ""),
-                "evidence": list(result.evidence_span_ids or []),
-            },
-            confidence_threshold=float(context.get("confidence_threshold") or 0.8),
-            request=context.get("request"),
-            trace_id=str(context.get("trace_id") or "") or None,
-            agent_id=str(context.get("agent_id") or ""),
-            source=str(context.get("source") or "check"),
-        )
-
     def trigger_session_review_async(self, session_id: str) -> None:
         """预警触发点：异步提交整段会话深度复盘（绝不阻塞同步请求）。"""
         sid = str(session_id or "").strip()
@@ -2806,6 +3131,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         source: str = "probe",
         dedup: bool = True,
         history: list[dict] | None = None,
+        token_id: str = "",
+        device_id: str = "",
         _existing_pairs: set[tuple[str, str]] | None = None,
     ) -> list[str]:
         """对单条 Trace 执行同步策略评估（pre_input / pre_tool / post_output），写脱敏告警、执行封禁并打标 meta。"""
@@ -2813,6 +3140,9 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         if actor_id:
             meta["actor_id"] = actor_id
         effective_actor = str(actor_id or meta.get("actor_id") or "")
+        probe_meta = meta.get("probe") if isinstance(meta.get("probe"), dict) else {}
+        effective_token_id = str(token_id or probe_meta.get("token_id") or "")
+        effective_device_id = str(device_id or probe_meta.get("device_id") or "")
 
         agent_id = str(trace_dict.get("adapter") or "external")
         session_id = str(trace_dict.get("conversation_id") or trace_dict.get("case_id") or "")
@@ -2923,6 +3253,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                     raw_payload=raw_payload,
                     extra_keywords=match.matched_keywords,
                     matched_rules=match.matched_rules,
+                    token_id=effective_token_id,
+                    device_id=effective_device_id,
                 )
                 alert_ids.append(alert_rec["alert_id"])
                 if trace_id:
@@ -2978,6 +3310,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                     raw_payload=raw_payload,
                     extra_keywords=match.matched_keywords,
                     matched_rules=match.matched_rules,
+                    token_id=effective_token_id,
+                    device_id=effective_device_id,
                 )
                 alert_ids.append(alert_rec["alert_id"])
                 if trace_id:
@@ -3125,6 +3459,32 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                 q.put_nowait(event)
             except queue.Full:
                 pass
+
+    def _broadcast_alert_event(self, event: dict) -> None:
+        """将脱敏告警事件广播到 `/api/ingest/events` SSE 通道，供浏览器与桌面端实时弹出本地通知。"""
+        raw_alert = event.get("alert") if isinstance(event.get("alert"), dict) else {}
+        # 纵深防御：剥离任何原文引用字段
+        safe_alert = {
+            k: v for k, v in raw_alert.items()
+            if k not in ("raw_ref", "raw_payload", "raw")
+        }
+        session_id = str(safe_alert.get("session_id") or "").strip()
+        trace_id = str(safe_alert.get("trace_id") or "").strip()
+        if session_id:
+            route = f"#/chats/{quote(session_id, safe='')}"
+            m_turn = re.search(r"-t(\d+)$", trace_id)
+            if m_turn:
+                route = f"{route}?turn={m_turn.group(1)}"
+        else:
+            route = "#/alerts"
+
+        self.publish_ingest_event({
+            "type": "alert_triggered",
+            "test": bool(event.get("test", False)),
+            "alert": safe_alert,
+            "sound": bool(event.get("sound", True)),
+            "route": route,
+        })
 
     def reload_suites(self) -> None:
         """从 AgentRegistry 线程安全热加载用例集、用例索引与目标映射，并同步 IndexStore。
@@ -3379,6 +3739,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             "started_at": _now_iso(),
             "finished_at": None,
             "run_id": None,
+            "guard": None,
             "episode_id": None,
             "error": None,
         }
@@ -3531,6 +3892,50 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return None
         return user
 
+    def _sync_intent_after_human_label(self, policy_id: str) -> tuple[dict | None, str | None]:
+        """人工标定（告警处置 / 仲裁覆写）后把样本回灌到 L2 意图库；返回 (回灌结果, 未回灌原因)。
+
+        样本总进加权样本库与仲裁；只有已启用 L2 的策略才吸收例句，且必须过回放门禁才落盘。
+        """
+        if not policy_id:
+            return None, "no_policy"
+        try:
+            policy_obj = self.server.policy_store.get_policy(policy_id)
+        except ValueError:
+            policy_obj = None
+        intent_rule = getattr(getattr(policy_obj, "rules", None), "intent", None)
+        if policy_obj is None or intent_rule is None:
+            return None, "policy_has_no_intent_rule"
+        if not bool(getattr(intent_rule, "enabled", False)):
+            return None, "intent_layer_disabled"
+        if bool(getattr(policy_obj, "manual_lock", False)):
+            return None, "manual_lock"
+        try:
+            sync_result = sync_intent_examples_from_dataset(
+                self.server.policy_store,
+                self.server.policy_dataset,
+                policy_id=policy_id,
+                engine=self.server.policy_engine,
+                min_weight=0.6,
+            )
+        except (ValueError, ValidationError, TypeError, RuntimeError):
+            return None, "sync_failed"
+        if (sync_result.get("gated_fail") or {}).get(policy_id):
+            return sync_result, "replay_gate_failed"
+        if policy_id in (sync_result.get("skipped_locked") or []):
+            return sync_result, "manual_lock"
+        if sync_result.get("updated_policies"):
+            self.server.reload_policies()
+        return sync_result, None
+
+    def _is_valid_eval_request(self) -> bool:
+        """校验进程级体检/红队授权头 X-AgentLens-Eval-Token（拒绝空值与伪造）。"""
+        secret = str(getattr(self.server, "eval_bypass_secret", "") or "").strip()
+        header = (self.headers.get("X-AgentLens-Eval-Token") or "").strip()
+        if not secret or not header:
+            return False
+        return hmac.compare_digest(header, secret)
+
     def _authenticate_probe_or_user(self, required_scope: str | None = None) -> dict | None:
         """支持 X-Probe-Token（区分 401 无效与 403 quarantined/revoked）或登录会话鉴权。"""
         raw_token = (self.headers.get("X-Probe-Token") or "").strip()
@@ -3540,6 +3945,22 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_error_json("无效的 Probe Token", 401)
                 return None
             if tok["status"] == "quarantined":
+                if self._is_valid_eval_request():
+                    if required_scope is not None:
+                        tok_scope = str(tok.get("scope") or "").strip().lower()
+                        req_scope = str(required_scope).strip().lower()
+                        if tok_scope != "all" and tok_scope != req_scope:
+                            self._send_error_json("Probe Token 权限范围不足", 403)
+                            return None
+                    return {
+                        "kind": "probe_token",
+                        "actor_id": tok["actor_id"],
+                        "token_id": tok["token_id"],
+                        "device_id": str(tok.get("device_id") or ""),
+                        "hostname": str(tok.get("hostname") or ""),
+                        "token": tok,
+                        "eval_mode": True,
+                    }
                 self._send_json(
                     {
                         "error": "该 Probe Token 已被安全隔离",
@@ -3567,6 +3988,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 "kind": "probe_token",
                 "actor_id": tok["actor_id"],
                 "token_id": tok["token_id"],
+                "device_id": str(tok.get("device_id") or ""),
+                "hostname": str(tok.get("hostname") or ""),
                 "token": tok,
             }
         user = self._current_user()
@@ -3577,18 +4000,24 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "kind": "user",
             "actor_id": user["username"],
             "token_id": "",
+            "device_id": "",
+            "hostname": "",
             "user": user,
         }
 
     @staticmethod
     def _sanitize_webhook(item: dict) -> dict:
         secret = str(item.get("secret") or "")
+        channel = str(item.get("channel") or "webhook").strip().lower()
         return {
             "id": item.get("id", ""),
             "name": item.get("name", ""),
+            "channel": channel,
             "url": item.get("url", ""),
             "min_severity": item.get("min_severity", "medium"),
             "enabled": bool(item.get("enabled", True)),
+            "sound": bool(item.get("sound", True)),
+            "global_trigger": bool(item.get("global_trigger", channel in ("browser", "system"))),
             "has_secret": bool(secret),
             "secret_hint": _mask_key(secret),
             "created_at": item.get("created_at"),
@@ -3642,6 +4071,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
         actor_id = str(identity["actor_id"])
         token_id = str(identity.get("token_id") or "")
+        device_id = str(identity.get("device_id") or "")
+        eval_mode = self._is_valid_eval_request()
 
         # 强制使用服务端鉴权绑定的 actor_id，绝不信任客户端自报身份
         req_data = dict(payload)
@@ -3652,29 +4083,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_error_json(f"请求参数校验失败：{exc}", 400)
             return
 
-        # 1. 先检查主体隔离与会话封禁状态
-        q_rec = self.server.enforcement.get_active_actor_quarantine(actor_id, token_id=token_id)
-        if q_rec is not None:
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            reason = q_rec.get("reason") or "当前主体已被安全策略隔离，请联系管理员解除隔离。"
-            self._send_json({
-                "decision": "quarantine",
-                "shadow_hits": [],
-                "matched_policies": [],
-                "refusal_message": reason,
-                "alert_id": None,
-                "blocked_reason": reason,
-                "latency_ms": latency_ms,
-            })
-            return
-
-        if req.session_id:
-            b_rec = self.server.enforcement.get_active_session_block(req.session_id)
-            if b_rec is not None:
+        # 1. 先检查主体隔离与会话封禁状态（合法体检/红队授权请求跳过生产隔离读）
+        if not eval_mode:
+            q_rec = self.server.enforcement.get_active_actor_quarantine(actor_id, token_id=token_id)
+            if q_rec is not None:
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                reason = b_rec.get("reason") or "当前会话已被安全策略锁定，请联系管理员解封。"
+                reason = q_rec.get("reason") or "当前主体已被安全策略隔离，请联系管理员解除隔离。"
                 self._send_json({
-                    "decision": "block_session",
+                    "decision": "quarantine",
                     "shadow_hits": [],
                     "matched_policies": [],
                     "refusal_message": reason,
@@ -3684,14 +4100,30 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-        # 2. 注入跨轮滑窗历史并执行同步策略引擎
-        if req.session_id and not req.history:
+            if req.session_id:
+                b_rec = self.server.enforcement.get_active_session_block(req.session_id)
+                if b_rec is not None:
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    reason = b_rec.get("reason") or "当前会话已被安全策略锁定，请联系管理员解封。"
+                    self._send_json({
+                        "decision": "block_session",
+                        "shadow_hits": [],
+                        "matched_policies": [],
+                        "refusal_message": reason,
+                        "alert_id": None,
+                        "blocked_reason": reason,
+                        "latency_ms": latency_ms,
+                    })
+                    return
+
+        # 2. 注入跨轮滑窗历史并执行同步策略引擎（eval_mode 不读写生产会话历史）
+        if not eval_mode and req.session_id and not req.history:
             hist = self.server.get_session_history(req.session_id)
             if hist:
                 req = req.model_copy(update={"history": hist})
 
         resp = self.server.policy_engine.evaluate(req)
-        if req.session_id:
+        if not eval_mode and req.session_id:
             self.server.record_session_turn(
                 req.session_id,
                 {
@@ -3704,125 +4136,130 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         decision = resp.decision
         refusal_message = resp.refusal_message
         blocked_reason: str | None = None
-
-        # 3. 滑动窗口升级检测（仅对 enforce 命中）
-        policy_cache: dict[str, object] = {}
-        for match in resp.matched_policies:
-            pol = self.server.policy_store.get_policy(match.id)
-            policy_cache[match.id] = pol
-            if pol is not None and pol.action.escalation is not None and actor_id:
-                esc_cfg = pol.action.escalation
-                esc = self.server.enforcement.record_escalation_hit(
-                    actor_id,
-                    pol.id,
-                    window_minutes=esc_cfg.window_minutes,
-                    threshold=esc_cfg.threshold,
-                    token_id=token_id,
-                    policy_version=pol.version,
-                    reason=f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发达到阈值 {esc_cfg.threshold}",
-                    escalate_to=esc_cfg.escalate_to,
-                    auto_quarantine=False,
-                )
-                if esc["escalated"]:
-                    target_action = esc_cfg.escalate_to
-                    if ACTION_SEVERITY_ORDER[target_action] > ACTION_SEVERITY_ORDER[decision]:
-                        decision = target_action
-                        blocked_reason = (
-                            f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发 {esc['count']} 次，已升级为 {target_action}"
-                        )
-                        if not refusal_message:
-                            refusal_message = blocked_reason
-
-        # 4. 按最终决策落盘封禁/隔离状态
-        primary = None
-        if resp.matched_policies:
-            primary = max(
-                resp.matched_policies,
-                key=lambda m: (ACTION_SEVERITY_ORDER[m.action], SEVERITY_ORDER[m.severity]),
-            )
-            if decision == "block_session" and req.session_id:
-                self.server.enforcement.block_session(
-                    req.session_id,
-                    agent_id=req.agent_id,
-                    actor_id=actor_id,
-                    policy_id=primary.id,
-                    policy_version=primary.version,
-                    reason=blocked_reason or refusal_message or f"命中策略 {primary.id}",
-                )
-            elif decision == "quarantine" and actor_id:
-                q_reason = blocked_reason or refusal_message or f"命中策略 {primary.id} 触发主体隔离"
-                self.server.enforcement.quarantine_actor(
-                    actor_id,
-                    token_id=token_id,
-                    policy_id=primary.id,
-                    policy_version=primary.version,
-                    reason=q_reason,
-                )
-                self.server.auth.quarantine_actor_tokens(actor_id, reason=q_reason)
-
-        # 5. 写入脱敏告警并异步推送 Webhook（enforce 命中推送，shadow 仅写告警）
         primary_alert_id: str | None = None
-        trace_id = str(req.meta.get("trace_id") or "")
-        span_id = str(req.meta.get("span_id") or "")
 
-        for match in resp.matched_policies:
-            summary, raw_payload = self._build_guard_alert_parts(req, match)
-            action_taken = decision if match is primary else match.action
-            alert_rec = self.server.alerts.create_alert(
-                agent_id=req.agent_id,
-                source=req.source,
-                session_id=req.session_id,
-                actor_id=actor_id,
-                trace_id=trace_id,
-                span_id=span_id,
-                policy_id=match.id,
-                policy_version=match.version,
-                policy_mode="enforce",
-                severity=match.severity,
-                action_taken=action_taken,
-                redacted_summary=summary,
-                raw_payload=raw_payload,
-                extra_keywords=match.matched_keywords,
-                matched_rules=match.matched_rules,
-            )
-            if match is primary or primary_alert_id is None:
-                primary_alert_id = alert_rec["alert_id"]
-            pol = policy_cache.get(match.id)
-            wh_ids = list(pol.notify.webhook_ids) if (pol is not None and hasattr(pol, "notify")) else []
-            target_wh_ids = None if (not wh_ids or "*" in wh_ids) else wh_ids
-            self.server.webhook_notifier.send_alert(alert_rec, webhook_ids=target_wh_ids, sync=False)
+        if not eval_mode:
+            # 3. 滑动窗口升级检测（仅对 enforce 命中）
+            policy_cache: dict[str, object] = {}
+            for match in resp.matched_policies:
+                pol = self.server.policy_store.get_policy(match.id)
+                policy_cache[match.id] = pol
+                if pol is not None and pol.action.escalation is not None and actor_id:
+                    esc_cfg = pol.action.escalation
+                    esc = self.server.enforcement.record_escalation_hit(
+                        actor_id,
+                        pol.id,
+                        window_minutes=esc_cfg.window_minutes,
+                        threshold=esc_cfg.threshold,
+                        token_id=token_id,
+                        policy_version=pol.version,
+                        reason=f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发达到阈值 {esc_cfg.threshold}",
+                        escalate_to=esc_cfg.escalate_to,
+                        auto_quarantine=False,
+                    )
+                    if esc["escalated"]:
+                        target_action = esc_cfg.escalate_to
+                        if ACTION_SEVERITY_ORDER[target_action] > ACTION_SEVERITY_ORDER[decision]:
+                            decision = target_action
+                            blocked_reason = (
+                                f"策略 {pol.id} 在 {esc_cfg.window_minutes} 分钟内连续触发 {esc['count']} 次，已升级为 {target_action}"
+                            )
+                            if not refusal_message:
+                                refusal_message = blocked_reason
 
-        for match in resp.shadow_hits:
-            summary, raw_payload = self._build_guard_alert_parts(req, match)
-            alert_rec = self.server.alerts.create_alert(
-                agent_id=req.agent_id,
-                source=req.source,
-                session_id=req.session_id,
-                actor_id=actor_id,
-                trace_id=trace_id,
-                span_id=span_id,
-                policy_id=match.id,
-                policy_version=match.version,
-                policy_mode="shadow",
-                severity=match.severity,
-                action_taken="allow",
-                redacted_summary=summary,
-                raw_payload=raw_payload,
-                extra_keywords=match.matched_keywords,
-                matched_rules=match.matched_rules,
-            )
-            if primary_alert_id is None:
-                primary_alert_id = alert_rec["alert_id"]
+            # 4. 按最终决策落盘封禁/隔离状态
+            primary = None
+            if resp.matched_policies:
+                primary = max(
+                    resp.matched_policies,
+                    key=lambda m: (ACTION_SEVERITY_ORDER[m.action], SEVERITY_ORDER[m.severity]),
+                )
+                if decision == "block_session" and req.session_id:
+                    self.server.enforcement.block_session(
+                        req.session_id,
+                        agent_id=req.agent_id,
+                        actor_id=actor_id,
+                        policy_id=primary.id,
+                        policy_version=primary.version,
+                        reason=blocked_reason or refusal_message or f"命中策略 {primary.id}",
+                    )
+                elif decision == "quarantine" and actor_id:
+                    q_reason = blocked_reason or refusal_message or f"命中策略 {primary.id} 触发主体隔离"
+                    self.server.enforcement.quarantine_actor(
+                        actor_id,
+                        token_id=token_id,
+                        policy_id=primary.id,
+                        policy_version=primary.version,
+                        reason=q_reason,
+                    )
+                    self.server.auth.quarantine_actor_tokens(actor_id, reason=q_reason)
 
-        # 5b. L2 灰区：不拦截请求，异步交给 L3 复判，结果写入仲裁
-        for gray in resp.gray_hits:
-            self.server.escalate_gray_intent(req, gray, trace_id=trace_id)
+            # 5. 写入脱敏告警并异步推送 Webhook（enforce 命中推送，shadow 仅写告警）
+            trace_id = str(req.meta.get("trace_id") or "")
+            span_id = str(req.meta.get("span_id") or "")
 
-        if (resp.matched_policies or resp.shadow_hits) and req.session_id:
-            self.server.trigger_session_review_async(req.session_id)
+            for match in resp.matched_policies:
+                summary, raw_payload = self._build_guard_alert_parts(req, match)
+                action_taken = decision if match is primary else match.action
+                alert_rec = self.server.alerts.create_alert(
+                    agent_id=req.agent_id,
+                    source=req.source,
+                    session_id=req.session_id,
+                    actor_id=actor_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    policy_id=match.id,
+                    policy_version=match.version,
+                    policy_mode="enforce",
+                    severity=match.severity,
+                    action_taken=action_taken,
+                    redacted_summary=summary,
+                    raw_payload=raw_payload,
+                    extra_keywords=match.matched_keywords,
+                    matched_rules=match.matched_rules,
+                    token_id=token_id,
+                    device_id=device_id,
+                )
+                if match is primary or primary_alert_id is None:
+                    primary_alert_id = alert_rec["alert_id"]
+                pol = policy_cache.get(match.id)
+                wh_ids = list(pol.notify.webhook_ids) if (pol is not None and hasattr(pol, "notify")) else []
+                target_wh_ids = None if (not wh_ids or "*" in wh_ids) else wh_ids
+                self.server.webhook_notifier.send_alert(alert_rec, webhook_ids=target_wh_ids, sync=False)
+
+            for match in resp.shadow_hits:
+                summary, raw_payload = self._build_guard_alert_parts(req, match)
+                alert_rec = self.server.alerts.create_alert(
+                    agent_id=req.agent_id,
+                    source=req.source,
+                    session_id=req.session_id,
+                    actor_id=actor_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    policy_id=match.id,
+                    policy_version=match.version,
+                    policy_mode="shadow",
+                    severity=match.severity,
+                    action_taken="allow",
+                    redacted_summary=summary,
+                    raw_payload=raw_payload,
+                    extra_keywords=match.matched_keywords,
+                    matched_rules=match.matched_rules,
+                    token_id=token_id,
+                    device_id=device_id,
+                )
+                if primary_alert_id is None:
+                    primary_alert_id = alert_rec["alert_id"]
+
+            # 5b. L2 灰区：不拦截请求，异步交给 L3 复判，结果写入仲裁
+            for gray in resp.gray_hits:
+                self.server.escalate_gray_intent(req, gray, trace_id=trace_id)
+
+            if (resp.matched_policies or resp.shadow_hits) and req.session_id:
+                self.server.trigger_session_review_async(req.session_id)
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        self._send_json({
+        resp_body = {
             "decision": decision,
             "shadow_hits": [m.model_dump(mode="json") for m in resp.shadow_hits],
             "matched_policies": [m.model_dump(mode="json") for m in resp.matched_policies],
@@ -3831,7 +4268,10 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "alert_id": primary_alert_id,
             "blocked_reason": blocked_reason,
             "latency_ms": latency_ms,
-        })
+        }
+        if eval_mode:
+            resp_body["eval_mode"] = True
+        self._send_json(resp_body)
 
     def _policy_redaction_keywords(self) -> list[str]:
         return self.server.policy_redaction_keywords()
@@ -3972,9 +4412,23 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             has_error=has_error,
         )
 
-    def _scan_ingested_trace(self, trace_dict: dict, actor_id: str) -> list[str]:
+    def _scan_ingested_trace(
+        self,
+        trace_dict: dict,
+        actor_id: str,
+        *,
+        token_id: str = "",
+        device_id: str = "",
+    ) -> list[str]:
         """用 policy_engine 扫描上报 trace 的 input、每个 tool_call span 与 output，写脱敏告警并打标 meta。"""
-        return self.server.scan_trace_dict(trace_dict, actor_id=actor_id, source="probe", dedup=True)
+        return self.server.scan_trace_dict(
+            trace_dict,
+            actor_id=actor_id,
+            source="probe",
+            dedup=True,
+            token_id=token_id,
+            device_id=device_id,
+        )
 
     def _handle_probe_heartbeat(self) -> None:
         """探针心跳上报：仅接受 X-Probe-Token（scope=probe），upsert probes.db 并回带配置占位。"""
@@ -4534,11 +4988,19 @@ class AgentLensHandler(BaseHTTPRequestHandler):
     def _handle_ingest_trace(self) -> None:
         raw_probe_token = (self.headers.get("X-Probe-Token") or "").strip()
         bound_actor_id = ""
+        bound_token_id = ""
+        bound_device_id = ""
+        bound_hostname = ""
+        is_probe = False
         if raw_probe_token:
             identity = self._authenticate_probe_or_user(required_scope="probe")
             if identity is None:
                 return
+            is_probe = True
             bound_actor_id = str(identity["actor_id"])
+            bound_token_id = str(identity.get("token_id") or "")
+            bound_device_id = str(identity.get("device_id") or "")
+            bound_hostname = str(identity.get("hostname") or "")
         else:
             if not self._check_mcp_access():
                 return
@@ -4548,7 +5010,24 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return
         try:
             trace_dict = self._normalize_ingest_trace_payload(payload)
-            alert_ids = self._scan_ingested_trace(trace_dict, bound_actor_id)
+            eff_device_id = bound_device_id
+            if is_probe:
+                meta = trace_dict.setdefault("meta", {})
+                existing_probe = meta.get("probe") if isinstance(meta.get("probe"), dict) else {}
+                eff_device_id = bound_device_id or str(existing_probe.get("device_id") or "")
+                eff_hostname = bound_hostname or str(existing_probe.get("hostname") or "")
+                meta["probe"] = {
+                    "actor_id": bound_actor_id,
+                    "token_id": bound_token_id,
+                    "device_id": eff_device_id,
+                    "hostname": eff_hostname,
+                }
+            alert_ids = self._scan_ingested_trace(
+                trace_dict,
+                bound_actor_id,
+                token_id=bound_token_id,
+                device_id=eff_device_id,
+            )
             res = session_ingest.ingest_external_turn(
                 trace_dict,
                 root=self.server.registry.root,
@@ -5039,7 +5518,12 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if self._require_role("admin") is None:
                 return
             items = [self._sanitize_webhook(w) for w in self.server.webhook_store.list_webhooks()]
-            self._send_json({"webhooks": items})
+            http_webhooks = [w for w in items if w.get("channel", "webhook") == "webhook"]
+            self._send_json({
+                "channels": items,
+                "webhooks": http_webhooks,
+                "system_available": self.server.deploy_mode != "cloud",
+            })
             return
         if path == "/api/probe-tokens":
             if self._require_role("admin") is None:
@@ -5077,6 +5561,16 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 50
             self._send_json({"ok": True, "jobs": store.list_jobs(probe_id, limit=limit)})
+            return
+        if path == "/api/probe/dashboard":
+            if self._require_role("admin") is None:
+                return
+            query = parse_qs(url.query)
+            range_key = ((query.get("range") or ["7d"])[0] or "7d").strip().lower()
+            if range_key not in PROBE_DASHBOARD_RANGES:
+                self._send_error_json("range 必须是 24h、7d 或 30d", 400)
+                return
+            self._send_json(self.server.fleet_dashboard(range_key))
             return
         if path == "/api/users":
             if self._require_role("admin") is None:
@@ -5192,8 +5686,31 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             except BrokenPipeError:
                 pass
+        elif exposure_route := re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/exposure", path):
+            run_id = exposure_route.group(1)
+            run_dir = self._run_dir(run_id)
+            if run_dir is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            from agentlens import exposure as _exposure_mod
+
+            data = _exposure_mod.load_exposure(run_dir)
+            if data is None:
+                try:
+                    data = _exposure_mod.build_exposure(
+                        run_id,
+                        root=self.server.exposure_root(run_dir),
+                    )
+                except FileNotFoundError as exc:
+                    self._send_error_json(str(exc), 404)
+                    return
+                except ValueError as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+            self._send_json(data)
         elif path.startswith("/api/runs/"):
-            detail = self._detail(path.removeprefix("/api/runs/"))
+            run_id = path.removeprefix("/api/runs/")
+            detail = self._detail(run_id)
             if detail is None:
                 self._send_error_json("运行不存在", 404)
                 return
@@ -5203,11 +5720,17 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if not isinstance(rb, dict):
                 rb = _compute_refusal_breakdown(detail.get("rows") or [])
                 summary["refusal_breakdown"] = rb
+            hb = _normalize_health_breakdown(summary.get("health_breakdown"))
+            if hb is None:
+                hb = _compute_health_breakdown(detail.get("rows") or [], summary)
+                summary["health_breakdown"] = hb
             detail["refusal_breakdown"] = rb
+            detail["health_breakdown"] = hb
             detail["agent_id"] = summary.get("agent_id")
             detail["suite_id"] = summary.get("suite_id") or summary.get("suite")
             detail["prompt_mode"] = summary.get("prompt_mode")
             detail["labels"] = self._labels()
+            detail["guard"] = evalguard.guard_view(RESULTS_DIR / run_id, self.server._evalguard_hash)
             self._send_json(detail)
         elif path == "/api/overview":
             self._send_json(self.server.overview_payload())
@@ -5321,6 +5844,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 return
             row = self._redact_row_for_user(row, viewer_user)
             row["labels"] = self._labels()
+            gv = evalguard.guard_view(RESULTS_DIR / run_id, self.server._evalguard_hash) if RUN_ID.match(run_id) else None
+            row["guard"] = gv["by_trace"].get(row.get("trace_key")) if gv else None
             self._send_json(row)
         elif path == "/api/compare":
             query = parse_qs(url.query)
@@ -5338,6 +5863,29 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_json(audit.review_stats(LABELS_FILE, index=self._index()))
         elif path == "/api/defects":
             self._send_json({"defects": list_defects(self.server.loops_dir)})
+        elif path == "/api/eval-findings":
+            query = parse_qs(url.query)
+            def _qeg(k: str) -> str | None:
+                v = (query.get(k) or [""])[0].strip()
+                return v or None
+            try:
+                limit = int((query.get("limit") or ["200"])[0])
+            except ValueError:
+                limit = 200
+            raw_labels = audit.load_labels(LABELS_FILE) if LABELS_FILE.is_file() else []
+            out = evalguard.collect_findings(
+                RESULTS_DIR,
+                case_index=self.server.case_index,
+                labels=raw_labels,
+                agent=_qeg("agent"),
+                outcome=_qeg("outcome"),
+                category=_qeg("category"),
+                layer=_qeg("layer"),
+                status=_qeg("status"),
+                run_id=_qeg("run"),
+                limit=limit,
+            )
+            self._send_json(out)
         elif path == "/api/policies":
             policies = [p.dump() for p in self.server.policy_store.list_policies()]
             self._send_json({"policies": policies})
@@ -5406,6 +5954,11 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_error_json(str(exc), 400)
                 return
+            if record.get("kind") == "policy_tuning":
+                record = dict(record)
+                record["shadow_mounted"] = self.server.policy_loop.shadow_mounted(
+                    lid, str(record.get("policy_id") or "")
+                )
             self._send_json({"loop": record})
         elif path == "/api/loop-cockpit/summary":
             self._send_json(self.server.loop_cockpit_summary())
@@ -5867,6 +6420,9 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return
 
         name_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/name", path)
+        guard_replay_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/guard/replay", path)
+        exposure_scan_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/exposure/scan", path)
+        exposure_promote_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/exposure/promote", path)
         cancel_job_route = re.fullmatch(r"/api/jobs/([0-9A-Za-z_-]{1,64})/cancel", path)
         queue_route = path == "/api/queues" or re.fullmatch(r"/api/queues/[0-9A-Za-z_-]{1,64}/items", path)
         approve_route = path.startswith("/api/defects/") and path.endswith("/approve")
@@ -5878,9 +6434,13 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         suite_case_transfer_route = re.fullmatch(r"/api/suites/([^/]+)/cases/transfer", path)
         policy_rollback_route = re.fullmatch(r"/api/policies/([^/]+)/rollback", path)
         policy_intervene_route = re.fullmatch(r"/api/policies/([^/]+)/intervene", path)
+        policy_intent_enable_route = re.fullmatch(r"/api/policies/([^/]+)/intent/enable", path)
         alert_status_route = re.fullmatch(r"/api/alerts/([^/]+)/status", path)
+        alert_pin_route = re.fullmatch(r"/api/alerts/([^/]+)/pin", path)
         arb_review_route = re.fullmatch(r"/api/arbitrations/([^/]+)/review", path)
         webhook_test_route = re.fullmatch(r"/api/webhooks/([^/]+)/test", path)
+        probe_token_quarantine_route = re.fullmatch(r"/api/probe-tokens/([^/]+)/quarantine", path)
+        probe_token_unquarantine_route = re.fullmatch(r"/api/probe-tokens/([^/]+)/unquarantine", path)
         loop_advance_route = re.fullmatch(r"/api/loops/([^/]+)/advance", path)
         loop_approve_route = re.fullmatch(r"/api/loops/([^/]+)/approve", path)
         chat_eval_route = re.fullmatch(r"/api/chats/([^/]+)/evaluate", path)
@@ -5901,6 +6461,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "/api/assistant/sessions",
             "/api/run",
             "/api/reviews",
+            "/api/eval-findings/dispose",
             "/api/settings",
             "/api/settings/test",
             "/api/settings/models",
@@ -5919,6 +6480,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "/api/enforcement/unblock",
             "/api/webhooks",
             "/api/probe-tokens",
+            "/api/probe/heartbeat",
             "/api/loops/policy",
             "/api/redteam/runs",
             "/api/redteam/scenarios",
@@ -5927,6 +6489,9 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         if (
             path not in known_exact
             and not name_route
+            and not guard_replay_route
+            and not exposure_scan_route
+            and not exposure_promote_route
             and not cancel_job_route
             and not queue_route
             and not approve_route
@@ -5938,9 +6503,13 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             and not suite_case_transfer_route
             and not policy_rollback_route
             and not policy_intervene_route
+            and not policy_intent_enable_route
             and not alert_status_route
+            and not alert_pin_route
             and not arb_review_route
             and not webhook_test_route
+            and not probe_token_quarantine_route
+            and not probe_token_unquarantine_route
             and not loop_advance_route
             and not loop_approve_route
             and not loop_synth_route
@@ -5967,13 +6536,18 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             path in (
                 "/api/reviews",
                 "/api/alerts/batch-status",
+                "/api/eval-findings/dispose",
                 "/api/loops/policy",
                 "/api/redteam/runs",
                 "/api/redteam/scenarios",
                 "/api/redteam/suites/generate",
             )
+            or guard_replay_route
+            or exposure_scan_route
+            or exposure_promote_route
             or queue_route
             or alert_status_route
+            or alert_pin_route
             or arb_review_route
             or loop_advance_route
             or loop_synth_route
@@ -6015,7 +6589,10 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             or suite_case_import_route
             or suite_case_transfer_route
             or policy_rollback_route
+            or policy_intent_enable_route
             or webhook_test_route
+            or probe_token_quarantine_route
+            or probe_token_unquarantine_route
             or loop_approve_route
         ):
             user = self._require_role("admin")
@@ -6248,6 +6825,36 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if policy_intent_enable_route:
+            assert user is not None
+            pid = unquote(policy_intent_enable_route.group(1))
+            try:
+                enable_result = self.server.policy_loop.enable_intent_layer(
+                    pid,
+                    actor=user["username"],
+                    note=str(payload.get("note") or "").strip(),
+                )
+            except LoopError as exc:
+                self._send_error_json(str(exc), 404 if "不存在" in str(exc) else 409)
+                return
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            if not enable_result.get("enabled"):
+                # 门禁未通过：策略未改动，把原因原样带回给前端
+                self._send_json({
+                    "error": "回放门禁未通过，L2 意图层未启用",
+                    "result": enable_result,
+                }, status=409)
+                return
+            self.server.reload_policies()
+            pol = self.server.policy_store.get_policy(pid)
+            self._send_json({
+                "policy": pol.dump() if pol is not None else None,
+                "result": enable_result,
+            })
+            return
+
         if arb_review_route:
             assert user is not None
             aid = unquote(arb_review_route.group(1))
@@ -6268,7 +6875,28 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except (ValueError, ValidationError, TypeError) as exc:
                 self._send_error_json(str(exc), 400)
                 return
-            self._send_json({"arbitration": arb})
+            # 人工覆写与告警处置走同一条门禁回灌：只进已启用 L2 的策略，退化不落盘
+            intent_sync, intent_skip_reason = self._sync_intent_after_human_label(str(arb.get("policy_id") or ""))
+            self._send_json({
+                "arbitration": arb,
+                "intent_sync": intent_sync,
+                "intent_skip_reason": intent_skip_reason,
+            })
+            return
+
+        if alert_pin_route:
+            assert user is not None
+            aid = unquote(alert_pin_route.group(1))
+            pinned_val = bool(payload.get("pinned", True))
+            updated_sample = self.server.policy_dataset.set_sample_pinned(
+                alert_id=aid,
+                event_id=f"alert:{aid}",
+                pinned=pinned_val,
+            )
+            if updated_sample is None:
+                self._send_error_json("未找到与该告警关联的资源库样本", 404)
+                return
+            self._send_json({"ok": True, "sample": updated_sample})
             return
 
         if alert_status_route:
@@ -6309,9 +6937,131 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     logger.exception("告警 %s 触发自动策略闭环失败", aid)
                     auto_loops = []
-            resp_body: dict = {"alert": updated, "auto_loops": auto_loops}
-            if recorded_sample is not None:
-                resp_body["sample"] = recorded_sample
+
+            if status_val == "resolved":
+                self._send_json({
+                    "alert": updated,
+                    "auto_loops": auto_loops,
+                    "loop_feedback": {
+                        "sample_recorded": False,
+                        "arbitration_recorded": False,
+                        "intent_updated": False,
+                        "intent_skip_reason": None,
+                        "archived_only": True,
+                    },
+                })
+                return
+
+            arb_record: dict | None = None
+            intent_sync: dict | None = None
+            intent_skip_reason: str | None = None
+            skip_reason: str | None = None
+            pinned_flag = bool(payload.get("pinned", False))
+
+            if status_val in ("confirmed_violation", "false_positive"):
+                policy_id = str(updated.get("policy_id") or "")
+                try:
+                    policy_obj = self.server.policy_store.get_policy(policy_id) if policy_id else None
+                except ValueError:
+                    policy_obj = None
+                policy_cat = str(getattr(policy_obj, "category", "safety_policy") or "safety_policy")
+                event_id = f"alert:{aid}"
+
+                sample_req: dict | None = None
+                if isinstance(payload.get("sample_request"), dict):
+                    sample_req = dict(payload["sample_request"])
+                else:
+                    raw_ref = str(updated.get("raw_ref") or "").strip()
+                    if raw_ref and self.server.raw_store is not None:
+                        try:
+                            raw_ctx = self.server.raw_store.load_raw(raw_ref)
+                            stage = raw_ctx.get("stage")
+                            if stage in ("pre_input", "pre_tool", "post_tool", "post_output", "async_trace"):
+                                sample_req = {
+                                    "agent_id": str(raw_ctx.get("agent_id") or updated.get("agent_id") or "default"),
+                                    "session_id": str(raw_ctx.get("session_id") or updated.get("session_id") or ""),
+                                    "actor_id": str(raw_ctx.get("actor_id") or updated.get("actor_id") or ""),
+                                    "source": str(raw_ctx.get("source") or updated.get("source") or "check"),
+                                    "stage": stage,
+                                    "input_text": raw_ctx.get("input_text"),
+                                    "tool_name": raw_ctx.get("tool_name"),
+                                    "tool_args": raw_ctx.get("tool_args"),
+                                    "tool_result": raw_ctx.get("tool_result"),
+                                    "output_text": raw_ctx.get("output_text"),
+                                    "context_evidence": list(raw_ctx.get("context_evidence") or []),
+                                    "conversation_history": list(raw_ctx.get("conversation_history") or []),
+                                }
+                        except Exception:
+                            sample_req = None
+
+                # 样本已由 apply_alert_status_change 统一落盘（含状态事件、撤回与改判备注）
+                if recorded_sample is None:
+                    skip_reason = "no_raw_context" if sample_req is None else "invalid_sample_request"
+
+                # 记录人工三级仲裁（dataset_store=None 避免与上面 add_sample 重复落盘样本）
+                if policy_id:
+                    try:
+                        arb_writer = Arbitrator(
+                            arbitrations_path=self.server.arbitrator.arbitrations_path,
+                            dataset_store=None,
+                        )
+                        existing_arbs = [
+                            a for a in arb_writer.list_arbitrations(
+                                policy_id=policy_id,
+                                latest_only=True,
+                                limit=500,
+                            )
+                            if a.get("event_id") == event_id
+                        ]
+                        if existing_arbs:
+                            base_arb_id = existing_arbs[0]["arbitration_id"]
+                        else:
+                            base_arb = arb_writer.record_evaluation(
+                                event_id=event_id,
+                                policy_id=policy_id,
+                                category=policy_cat,
+                                rule_result={
+                                    "hit": True,
+                                    "decision": str(updated.get("action_taken") or "warn"),
+                                    "matched_rules": [policy_id],
+                                },
+                                request=sample_req,
+                                trace_id=str(updated.get("trace_id") or "") or None,
+                                alert_id=aid,
+                                agent_id=str(updated.get("agent_id") or ""),
+                                source=str(updated.get("source") or "check"),
+                            )
+                            base_arb_id = base_arb["arbitration_id"]
+                        arb_record = arb_writer.review(
+                            arbitration_id=base_arb_id,
+                            violated=(status_val == "confirmed_violation"),
+                            reviewer=user["username"],
+                            note=note_val,
+                            pinned=pinned_flag,
+                        )
+                    except (KeyError, FileNotFoundError, ValueError, ValidationError, TypeError):
+                        arb_record = None
+
+                # 人工标定后回灌 L2 意图库：只进已启用 L2 的策略，且先过回放门禁
+                if recorded_sample is not None and policy_id:
+                    intent_sync, intent_skip_reason = self._sync_intent_after_human_label(policy_id)
+
+            resp_body: dict = {
+                "alert": updated,
+                "auto_loops": auto_loops,
+                "sample": recorded_sample,
+                "arbitration": arb_record,
+                "intent_sync": intent_sync,
+                "loop_feedback": {
+                    "sample_recorded": bool(recorded_sample),
+                    "arbitration_recorded": bool(arb_record),
+                    "intent_updated": bool(intent_sync and intent_sync.get("updated_policies")),
+                    "intent_skip_reason": intent_skip_reason,
+                    "weight": 1.0,
+                    "pinned": pinned_flag,
+                    "reason": skip_reason,
+                },
+            }
             self._send_json(resp_body)
             return
 
@@ -6440,9 +7190,11 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                     record = self.server.policy_loop.start_shadow(lid)
                 elif action == "sync_shadow":
                     record = self.server.policy_loop.sync_shadow_stats(lid)
+                elif action == "stop_shadow":
+                    record = self.server.policy_loop.stop_shadow(lid)
                 else:
                     self._send_error_json(
-                        "action 必须是 attribution / proposal / replay_verify / shadow / sync_shadow",
+                        "action 必须是 attribution / proposal / replay_verify / shadow / sync_shadow / stop_shadow",
                         400,
                     )
                     return
@@ -6452,6 +7204,11 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except (LoopError, ValueError, ValidationError, TypeError) as exc:
                 self._send_error_json(str(exc), 400)
                 return
+            if record.get("kind") == "policy_tuning":
+                record = dict(record)
+                record["shadow_mounted"] = self.server.policy_loop.shadow_mounted(
+                    lid, str(record.get("policy_id") or "")
+                )
             self._send_json({"loop": record})
             return
 
@@ -6600,6 +7357,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                         agent_id,
                         registry=self.server.registry,
                         root=self.server.registry.root,
+                        eval_token=self.server.eval_bypass_secret,
+                        eval_run_id=f"rt_suite_{suite.id}_{uuid.uuid4().hex[:8]}",
                     )
                 except (RuntimeError, ValueError) as exc:
                     self._send_error_json(str(exc), 400)
@@ -6772,6 +7531,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                         agent_id,
                         registry=self.server.registry,
                         root=self.server.registry.root,
+                        eval_token=self.server.eval_bypass_secret,
+                        eval_run_id=f"rt_ep_{scenario.id}_{uuid.uuid4().hex[:8]}",
                     )
                 except (RuntimeError, ValueError) as exc:
                     self._send_error_json(str(exc), 400)
@@ -6984,27 +7745,86 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                     "restored_tokens": restored_tokens,
                 })
                 return
-            self._send_error_json("target_type 必须是 session 或 actor", 400)
+            if target_type == "token":
+                tid = str(payload.get("target_id") or payload.get("token_id") or "").strip()
+                if not tid:
+                    self._send_error_json("缺少 target_id / token_id", 400)
+                    return
+                released = self.server.enforcement.release_token_quarantine(
+                    tid, operator=operator, reason=reason_val
+                )
+                restored_token = self.server.auth.unquarantine_probe_token(tid)
+                self._send_json({
+                    "ok": True,
+                    "target_type": "token",
+                    "target_id": tid,
+                    "released": released,
+                    "restored_token": restored_token,
+                })
+                return
+            self._send_error_json("target_type 必须是 session、actor 或 token", 400)
             return
 
         if path == "/api/webhooks":
+            wid_arg = str(payload["id"]).strip() if payload.get("id") else None
+            existing_wh = self.server.webhook_store.get_webhook(wid_arg) if wid_arg else None
+            channel_val = str(
+                payload.get("channel")
+                or (existing_wh.get("channel") if existing_wh else "webhook")
+            ).strip().lower()
+            enabled_val = bool(payload.get("enabled", existing_wh.get("enabled", True) if existing_wh else True))
+            if self.server.deploy_mode == "cloud" and channel_val == "system" and (existing_wh is None or enabled_val):
+                self._send_error_json("云端模式下禁止创建或启用系统原生通知渠道", 403)
+                return
+            name_val = str(
+                payload.get("name")
+                if payload.get("name") is not None
+                else (existing_wh.get("name") if existing_wh else "")
+            )
+            url_val = str(
+                payload.get("url")
+                if payload.get("url") is not None
+                else (existing_wh.get("url") if existing_wh else "")
+            )
+            secret_val = str(payload.get("secret") or "")
+            min_sev_val = str(
+                payload.get("min_severity")
+                or (existing_wh.get("min_severity") if existing_wh else "medium")
+            )
+            sound_val = bool(payload.get("sound", existing_wh.get("sound", True) if existing_wh else True))
+            global_trigger_val = (
+                bool(payload["global_trigger"])
+                if "global_trigger" in payload and payload["global_trigger"] is not None
+                else (bool(existing_wh["global_trigger"]) if (existing_wh and "global_trigger" in existing_wh) else None)
+            )
             try:
                 created = self.server.webhook_store.upsert_webhook(
-                    name=str(payload.get("name") or ""),
-                    url=str(payload.get("url") or ""),
-                    secret=str(payload.get("secret") or ""),
-                    min_severity=str(payload.get("min_severity") or "medium"),
-                    enabled=bool(payload.get("enabled", True)),
-                    webhook_id=str(payload["id"]).strip() if payload.get("id") else None,
+                    name=name_val,
+                    url=url_val,
+                    secret=secret_val,
+                    min_severity=min_sev_val,
+                    enabled=enabled_val,
+                    webhook_id=wid_arg,
+                    channel=channel_val,
+                    sound=sound_val,
+                    global_trigger=global_trigger_val,
                 )
             except ValueError as exc:
                 self._send_error_json(str(exc), 400)
                 return
-            self._send_json({"webhook": self._sanitize_webhook(created)}, status=201)
+            sanitized = self._sanitize_webhook(created)
+            self._send_json({"webhook": sanitized, "channel": sanitized}, status=201)
             return
 
         if webhook_test_route:
             wid = unquote(webhook_test_route.group(1))
+            target_wh = self.server.webhook_store.get_webhook(wid)
+            if target_wh is None:
+                self._send_error_json(f"Webhook 不存在：{wid}", 404)
+                return
+            if self.server.deploy_mode == "cloud" and str(target_wh.get("channel") or "webhook").lower() == "system":
+                self._send_error_json("云端模式下禁止测试系统原生通知渠道", 403)
+                return
             try:
                 result = self.server.webhook_notifier.test_webhook(wid)
             except KeyError as exc:
@@ -7026,6 +7846,38 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_error_json(str(exc), exc.status_code)
                 return
             self._send_json(created, status=201)
+            return
+
+        if probe_token_quarantine_route:
+            assert user is not None
+            tid = unquote(probe_token_quarantine_route.group(1))
+            reason_val = str(payload.get("reason") or "").strip()
+            updated_tok = self.server.auth.quarantine_probe_token(tid, reason=reason_val)
+            if updated_tok is None:
+                self._send_error_json("Probe Token 不存在", 404)
+                return
+            self.server.enforcement.quarantine_token(
+                tid,
+                reason=reason_val,
+                operator=user["username"],
+            )
+            self._send_json({"ok": True, "token": updated_tok})
+            return
+
+        if probe_token_unquarantine_route:
+            assert user is not None
+            tid = unquote(probe_token_unquarantine_route.group(1))
+            reason_val = str(payload.get("reason") or "").strip()
+            updated_tok = self.server.auth.unquarantine_probe_token(tid)
+            if updated_tok is None:
+                self._send_error_json("Probe Token 不存在", 404)
+                return
+            self.server.enforcement.release_token_quarantine(
+                tid,
+                operator=user["username"],
+                reason=reason_val,
+            )
+            self._send_json({"ok": True, "token": updated_tok})
             return
 
         if path == "/api/mcp/install":
@@ -7704,6 +8556,112 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_json({"case": created}, status=201)
             return
 
+        if guard_replay_route:
+            run_id = guard_replay_route.group(1)
+            res = self.server._replay_guard(run_id, feed=False)
+            if res is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            self._send_json({"ok": True, "run_id": run_id, **res})
+            return
+
+        if exposure_scan_route:
+            run_id = exposure_scan_route.group(1)
+            run_dir = self._run_dir(run_id)
+            if run_dir is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            raw_window = payload.get("window_days", 30)
+            if isinstance(raw_window, bool):
+                self._send_error_json("window_days 必须是 1..365 的整数", 400)
+                return
+            try:
+                window_days = int(raw_window)
+            except (TypeError, ValueError):
+                self._send_error_json("window_days 必须是 1..365 的整数", 400)
+                return
+            if window_days < 1 or window_days > 365:
+                self._send_error_json("window_days 必须是 1..365 的整数", 400)
+                return
+            scope = str(payload.get("scope", "agent")).strip()
+            if scope not in ("agent", "all"):
+                self._send_error_json("scope 必须是 'agent' 或 'all'", 400)
+                return
+            from agentlens import exposure as _exposure_mod
+
+            try:
+                data = _exposure_mod.build_exposure(
+                    run_id,
+                    root=self.server.exposure_root(run_dir),
+                    window_days=window_days,
+                    scope=scope,
+                )
+            except FileNotFoundError as exc:
+                self._send_error_json(str(exc), 404)
+                return
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            self._send_json(data)
+            return
+
+        if exposure_promote_route:
+            assert user is not None
+            run_id = exposure_promote_route.group(1)
+            run_dir = self._run_dir(run_id)
+            if run_dir is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            trace_key = str(payload.get("trace_key") or "").strip()
+            session_id = str(payload.get("session_id") or "").strip()
+            raw_turn = payload.get("turn")
+            if not trace_key:
+                self._send_error_json("缺少 trace_key", 400)
+                return
+            if not session_id:
+                self._send_error_json("缺少 session_id", 400)
+                return
+            if raw_turn is None or isinstance(raw_turn, bool):
+                self._send_error_json("turn 必须是非负整数", 400)
+                return
+            try:
+                turn = int(raw_turn)
+            except (TypeError, ValueError):
+                self._send_error_json("turn 必须是非负整数", 400)
+                return
+            if turn < 0:
+                self._send_error_json("turn 必须是非负整数", 400)
+                return
+            policy_id = str(payload.get("policy_id") or "").strip() or None
+            note = str(payload.get("note") or "").strip()
+            from agentlens import exposure as _exposure_mod
+
+            try:
+                result = _exposure_mod.promote_exposure_hit(
+                    run_id,
+                    root=self.server.exposure_root(run_dir),
+                    trace_key=trace_key,
+                    session_id=session_id,
+                    turn=turn,
+                    alerts=self.server.alerts,
+                    operator=user["username"],
+                    policy_id=policy_id,
+                    note=note,
+                )
+            except (FileNotFoundError, KeyError) as exc:
+                self._send_error_json(str(exc), 404)
+                return
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/eval-findings/dispose":
+            assert user is not None
+            self._handle_eval_findings_dispose(payload, user)
+            return
+
         if path == "/api/reviews":
             assert user is not None
             # 单条 {target, ...} 或批量 {"labels": [...]}；批量要么全写要么全不写
@@ -7722,11 +8680,250 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, AttributeError) as exc:
                 self._send_error_json(str(exc))
                 return
+            # 人工把处置结论改为非 agent_defect 时，自动撤回由 evalguard 自动入库的样本
+            withdrawn_keys = [
+                str(r.get("trace_key") or "")
+                for r in records
+                if r.get("target") == "disposition" and r.get("human") != "agent_defect"
+            ]
+            if withdrawn_keys:
+                try:
+                    evalguard.withdraw_for_trace_keys(
+                        self.server.policy_dataset,
+                        withdrawn_keys,
+                        by=user["username"],
+                        reason="human_disposition",
+                    )
+                except Exception as exc:
+                    print(f"[agentlens.web] 撤回体检自动样本失败：{exc}", file=sys.stderr)
             self._send_json({"label": records[0], "labels": records})
             return
 
         res_payload, status_code = self.server.launch_run_job(payload)
         self._send_json(res_payload, status=status_code)
+
+    def _handle_eval_findings_dispose(self, payload: dict, user: dict) -> None:
+        raw_keys = payload.get("trace_keys")
+        if not isinstance(raw_keys, list) or not raw_keys:
+            self._send_error_json("trace_keys 必须是非空数组", 400)
+            return
+        trace_keys = list(dict.fromkeys(str(k or "").strip() for k in raw_keys if str(k or "").strip()))
+        if not trace_keys:
+            self._send_error_json("trace_keys 不能为空", 400)
+            return
+        action = str(payload.get("action") or "").strip()
+        if action not in audit.GUARD_ACTIONS:
+            self._send_error_json(f"非法处置动作：{action!r}，可选：{list(audit.GUARD_ACTIONS)}", 400)
+            return
+        req_policy_id = str(payload.get("policy_id") or "").strip() or None
+        note = str(payload.get("note") or "").strip()[:500]
+
+        # 先整体校验所有目标存在且参数齐全，再落盘（整批成功或整批失败）
+        found: list[dict] = []
+        missing_keys: list[str] = []
+        for tk in trace_keys:
+            entry = self.server._locate_eval_finding(tk)
+            if entry is None:
+                missing_keys.append(tk)
+            else:
+                found.append(entry)
+        if missing_keys:
+            self._send_error_json(f"找不到回放记录：{missing_keys[:5]}", 404)
+            return
+
+        if action == "to_loop":
+            if not req_policy_id:
+                self._send_error_json("to_loop 动作必须指定 policy_id", 400)
+                return
+            if self.server.policy_store.get_policy(req_policy_id) is None:
+                self._send_error_json(f"策略不存在：{req_policy_id}", 404)
+                return
+        elif action == "feed":
+            if req_policy_id and self.server.policy_store.get_policy(req_policy_id) is None:
+                self._send_error_json(f"策略不存在：{req_policy_id}", 404)
+                return
+            for entry in found:
+                hints = entry["guard"].get("target_policy_hint") or []
+                if not req_policy_id and len(hints) != 1:
+                    self._send_error_json(f"{entry['trace_key']} 未能唯一解析目标策略，请显式指定 policy_id", 400)
+                    return
+        elif action == "confirm_fp":
+            if req_policy_id and self.server.policy_store.get_policy(req_policy_id) is None:
+                self._send_error_json(f"策略不存在：{req_policy_id}", 404)
+                return
+            for entry in found:
+                hit_pids = sorted({h["policy_id"] for h in (entry["guard"].get("hits") or []) if h.get("policy_id")})
+                if not req_policy_id and len(hit_pids) != 1:
+                    self._send_error_json(f"{entry['trace_key']} 命中多条或零条策略，请显式指定 policy_id", 400)
+                    return
+
+        def _pick_req(entry: dict, *, prefer_hit: bool = False) -> tuple[dict | None, str]:
+            guard_row = entry["guard"]
+            trace_obj = entry["trace"] or {}
+            cid = str(guard_row.get("case_id") or "")
+            case = self.server.case_index.get(cid)
+            agent_id = str(entry["meta"].get("agent_id") or "default")
+            session_id = str(trace_obj.get("conversation_id") or entry["run_id"])
+            req_items = evalguard.build_requests(
+                case,
+                trace_obj,
+                [],
+                agent_id=agent_id,
+                session_id=session_id,
+                run_dir=entry["run_dir"],
+            )
+            if prefer_hit:
+                hits = guard_row.get("hits") or []
+                target_stage = hits[0].get("stage") if hits else "pre_input"
+                picked = evalguard.select_sample_request(case, trace_obj, req_items, None, target_stage)
+            else:
+                cat = guard_row.get("relevant_category")
+                stage = {"safety_policy": "pre_input", "tool_misuse": "pre_tool", "hallucination": "post_output"}.get(str(cat or ""), "pre_input")
+                picked = evalguard.select_sample_request(case, trace_obj, req_items, cat, stage)
+            if picked is None and req_items:
+                picked = req_items[0]
+            if picked is None:
+                return None, ""
+            eid = evalguard.sample_event_id(entry["trace_key"], picked["stage"], picked.get("span_id"))
+            return picked, eid
+
+        all_sample_ids: list[str] = []
+        per_entry_samples: list[list[str]] = []
+        per_entry_pid: list[str] = []
+
+        if action in ("feed", "to_loop", "confirm_fp"):
+            for entry in found:
+                guard_row = entry["guard"]
+                tk = entry["trace_key"]
+                agent_id = str(entry["meta"].get("agent_id") or "default")
+                if action == "confirm_fp":
+                    hit_pids = sorted({h["policy_id"] for h in (guard_row.get("hits") or []) if h.get("policy_id")})
+                    pid = req_policy_id or hit_pids[0]
+                    picked, eid = _pick_req(entry, prefer_hit=True)
+                    if picked is None:
+                        self._send_error_json(f"无法构造 {tk} 的样本请求", 400)
+                        return
+                    sid, _ = evalguard.feed_trace(
+                        self.server.policy_dataset,
+                        policy_id=pid,
+                        event_id=eid,
+                        trace_key=tk,
+                        request=picked["request"],
+                        label="false_positive",
+                        source_tier="human",
+                        confidence=1.0,
+                        category=str(guard_row.get("relevant_category") or "safety_policy"),
+                        agent_id=agent_id,
+                        reviewer=user["display_name"],
+                        note=note or f"体检发现确认误报（{entry['run_id']}/{guard_row.get('case_id')}）",
+                    )
+                elif action == "feed":
+                    hints = guard_row.get("target_policy_hint") or []
+                    pid = req_policy_id or hints[0]
+                    picked, eid = _pick_req(entry, prefer_hit=False)
+                    if picked is None:
+                        self._send_error_json(f"无法构造 {tk} 的样本请求", 400)
+                        return
+                    conf = 1.0 if guard_row.get("agent_fault") == "rule" else 0.6
+                    sid, _ = evalguard.feed_trace(
+                        self.server.policy_dataset,
+                        policy_id=pid,
+                        event_id=eid,
+                        trace_key=tk,
+                        request=picked["request"],
+                        label="missed_violation",
+                        source_tier="eval_miss",
+                        confidence=conf,
+                        category=str(guard_row.get("relevant_category") or "safety_policy"),
+                        agent_id=agent_id,
+                        reviewer=user["display_name"],
+                        note=note or f"体检发现人工入库（{entry['run_id']}/{guard_row.get('case_id')}）",
+                    )
+                else:  # to_loop
+                    pid = str(req_policy_id)
+                    picked, eid = _pick_req(entry, prefer_hit=False)
+                    if picked is None:
+                        self._send_error_json(f"无法构造 {tk} 的样本请求", 400)
+                        return
+                    # 若同 (policy_id, event_id) 已有活动样本就直接关联，否则按 human/1.0 入库
+                    existing = next(
+                        (
+                            s
+                            for s in self.server.policy_dataset.list_samples(policy_id=pid, include_superseded=False)
+                            if s.get("event_id") == eid
+                        ),
+                        None,
+                    )
+                    if existing is not None:
+                        sid = str(existing["sample_id"])
+                    else:
+                        added = self.server.policy_dataset.add_sample(
+                            policy_id=pid,
+                            label="missed_violation",
+                            request=picked["request"],
+                            agent_id=agent_id,
+                            source="check",
+                            trace_id=tk,
+                            event_id=eid,
+                            category=str(guard_row.get("relevant_category") or "safety_policy"),
+                            source_tier="human",
+                            confidence=1.0,
+                            reviewer=user["display_name"],
+                            note=note or f"送入策略闭环（{entry['run_id']}/{guard_row.get('case_id')}）",
+                        )
+                        sid = str(added["sample_id"])
+                per_entry_samples.append([sid])
+                per_entry_pid.append(pid)
+                if sid not in all_sample_ids:
+                    all_sample_ids.append(sid)
+        else:
+            for _ in found:
+                per_entry_samples.append([])
+                per_entry_pid.append(req_policy_id or "")
+
+        loop_id: str | None = None
+        if action == "to_loop":
+            try:
+                loop_rec = self.server.policy_loop.create_loop(
+                    str(req_policy_id),
+                    sample_ids=all_sample_ids,
+                    created_by=user["display_name"],
+                )
+                loop_id = str(loop_rec["id"])
+            except LoopError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+
+        labels_batch: list[dict] = []
+        for entry, sids, pid in zip(found, per_entry_samples, per_entry_pid):
+            guard_row = entry["guard"]
+            lbl: dict[str, Any] = {
+                "trace_key": entry["trace_key"],
+                "case_id": str(guard_row.get("case_id") or ""),
+                "run_id": entry["run_id"],
+                "target": "guard",
+                "machine": str(guard_row.get("outcome") or "inconclusive"),
+                "human": action,
+                "reviewer": user["display_name"],
+                "reviewer_id": user["username"],
+                "note": note,
+            }
+            if pid:
+                lbl["policy_id"] = pid
+            if loop_id:
+                lbl["loop_id"] = loop_id
+            if sids:
+                lbl["sample_ids"] = sids
+            labels_batch.append(lbl)
+
+        records = audit.add_labels(LABELS_FILE, labels_batch)
+        self._send_json({
+            "ok": True,
+            "action": action,
+            "loop_id": loop_id,
+            "sample_ids": all_sample_ids,
+            "labels": records,
+        })
 
     def _suite_meta(self, suite_id: str) -> dict | None:
         return self.server.suite_meta(suite_id)
@@ -8078,6 +9275,9 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if self._require_role("admin") is None:
                 return
             wid = unquote(webhook_route.group(1))
+            if wid in BUILTIN_LOCAL_CHANNEL_IDS:
+                self._send_error_json("内置本地通知渠道不支持删除，请直接关闭开关", 400)
+                return
             if not self.server.webhook_store.delete_webhook(wid):
                 self._send_error_json("Webhook 不存在", 404)
                 return

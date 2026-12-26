@@ -112,6 +112,7 @@ class AsyncJobsAndReportApiTest(unittest.TestCase):
             ("127.0.0.1", 0),
             {"seed": self.seed_cases},
             auth_db=self.auth_db,
+            judge_env=Path(self._tmp.name) / ".env.judge",
         )
         self.port = self.httpd.server_address[1]
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)

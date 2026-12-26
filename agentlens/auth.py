@@ -13,6 +13,7 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import sqlite3
@@ -30,6 +31,21 @@ STATUSES = ("pending", "active", "disabled")
 PROBE_TOKEN_SCOPES = ("probe", "proxy", "all")
 PROBE_TOKEN_STATUSES = ("active", "quarantined", "revoked")
 PROBE_TOKEN_PREFIX = "alp_"
+PROBE_ONLINE_WINDOW_SECONDS = 90
+PROBE_TOKEN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("last_used_at", "TEXT NOT NULL DEFAULT ''"),
+    ("last_seen_at", "TEXT"),
+    ("device_id", "TEXT NOT NULL DEFAULT ''"),
+    ("hostname", "TEXT NOT NULL DEFAULT ''"),
+    ("os_platform", "TEXT NOT NULL DEFAULT ''"),
+    ("app_version", "TEXT NOT NULL DEFAULT ''"),
+    ("hook_installed", "INTEGER NOT NULL DEFAULT 0"),
+    ("watch_running", "INTEGER NOT NULL DEFAULT 0"),
+    ("active_sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("detected_agents_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("snapshot_synced_at", "TEXT"),
+    ("fail_mode", "TEXT NOT NULL DEFAULT 'local-cache'"),
+)
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 LOCAL_RESET_TTL_SECONDS = 10 * 60
 LOCAL_RESET_TOKEN_FILENAME = "reset_token.txt"
@@ -264,23 +280,63 @@ def _row_to_reset_request(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _parse_str_list_json(raw: Any) -> list[str]:
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if isinstance(item, str) or item is not None]
+
+
+def _is_probe_online(
+    status: str,
+    last_seen_at: str | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    if status != "active" or not last_seen_at:
+        return False
+    try:
+        seen_dt = _parse_iso_utc(str(last_seen_at))
+    except ValueError:
+        return False
+    current = now or _utc_now()
+    return (current - seen_dt).total_seconds() <= PROBE_ONLINE_WINDOW_SECONDS
+
+
 def _row_to_probe_token(row: sqlite3.Row) -> dict[str, Any]:
     """返回脱敏后的终端/代理凭证记录（绝不包含 token_hash 或明文）。"""
-    keys = row.keys()
+    keys = set(row.keys())
+    status = row["status"]
     last_used_at = row["last_used_at"] if "last_used_at" in keys else ""
-    last_seen_at = row["last_seen_at"] if "last_seen_at" in keys else ""
+    last_seen_at = row["last_seen_at"] if "last_seen_at" in keys else None
     return {
         "token_id": row["token_id"],
         "actor_id": row["actor_id"],
         "label": row["label"] or "",
         "scope": row["scope"],
-        "status": row["status"],
+        "status": status,
         "created_by": row["created_by"],
         "created_at": row["created_at"],
         "revoked_at": row["revoked_at"],
         "quarantine_reason": row["quarantine_reason"] or "",
         "last_used_at": last_used_at or "",
-        "last_seen_at": last_seen_at or "",
+        "last_seen_at": last_seen_at,
+        "device_id": (row["device_id"] or "") if "device_id" in keys else "",
+        "hostname": (row["hostname"] or "") if "hostname" in keys else "",
+        "os_platform": (row["os_platform"] or "") if "os_platform" in keys else "",
+        "app_version": (row["app_version"] or "") if "app_version" in keys else "",
+        "hook_installed": bool(row["hook_installed"]) if "hook_installed" in keys else False,
+        "watch_running": bool(row["watch_running"]) if "watch_running" in keys else False,
+        "active_sources": _parse_str_list_json(row["active_sources_json"]) if "active_sources_json" in keys else [],
+        "detected_agents": _parse_str_list_json(row["detected_agents_json"]) if "detected_agents_json" in keys else [],
+        "snapshot_synced_at": row["snapshot_synced_at"] if "snapshot_synced_at" in keys else None,
+        "fail_mode": (row["fail_mode"] or "local-cache") if "fail_mode" in keys else "local-cache",
+        "online": _is_probe_online(status, last_seen_at),
     }
 
 
@@ -361,7 +417,17 @@ class AuthStore:
                         revoked_at TEXT,
                         quarantine_reason TEXT,
                         last_used_at TEXT NOT NULL DEFAULT '',
-                        last_seen_at TEXT NOT NULL DEFAULT ''
+                        last_seen_at TEXT,
+                        device_id TEXT NOT NULL DEFAULT '',
+                        hostname TEXT NOT NULL DEFAULT '',
+                        os_platform TEXT NOT NULL DEFAULT '',
+                        app_version TEXT NOT NULL DEFAULT '',
+                        hook_installed INTEGER NOT NULL DEFAULT 0,
+                        watch_running INTEGER NOT NULL DEFAULT 0,
+                        active_sources_json TEXT NOT NULL DEFAULT '[]',
+                        detected_agents_json TEXT NOT NULL DEFAULT '[]',
+                        snapshot_synced_at TEXT,
+                        fail_mode TEXT NOT NULL DEFAULT 'local-cache'
                     );
                     CREATE INDEX IF NOT EXISTS idx_probe_tokens_actor_id ON probe_tokens(actor_id);
                     CREATE INDEX IF NOT EXISTS idx_probe_tokens_status ON probe_tokens(status);
@@ -373,14 +439,17 @@ class AuthStore:
                 if "recovery_code_updated_at" not in cols:
                     conn.execute("ALTER TABLE users ADD COLUMN recovery_code_updated_at TEXT")
                 probe_cols = {r["name"] for r in conn.execute("PRAGMA table_info(probe_tokens)").fetchall()}
-                for col in ("last_used_at", "last_seen_at"):
-                    if col not in probe_cols:
-                        try:
-                            conn.execute(f"ALTER TABLE probe_tokens ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
-                        except sqlite3.OperationalError as exc:
-                            # 并发初始化时可能已被其他连接补列
-                            if "duplicate column" not in str(exc).lower():
-                                raise
+                # last_used_at / last_seen_at（HEAD）与 device 运行态列（theirs）统一按“列已存在则跳过”幂等迁移
+                for col_name, col_def in PROBE_TOKEN_MIGRATIONS:
+                    if col_name in probe_cols:
+                        continue
+                    try:
+                        conn.execute(f"ALTER TABLE probe_tokens ADD COLUMN {col_name} {col_def}")
+                    except sqlite3.OperationalError as exc:
+                        # 并发初始化时可能已被其他连接补列
+                        if "duplicate column" not in str(exc).lower():
+                            raise
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_probe_tokens_device_id ON probe_tokens(device_id)")
             finally:
                 conn.close()
 
@@ -1166,12 +1235,20 @@ class AuthStore:
         label: str = "",
         scope: str = "all",
         created_by: str | None = None,
+        device_id: str = "",
+        hostname: str = "",
+        os_platform: str = "",
+        app_version: str = "",
     ) -> dict[str, Any]:
         """为指定主体签发独立凭证，返回含一次性明文 token（库内仅存 SHA-256 哈希）。"""
         clean_actor = normalize_actor_id(actor_id)
         clean_scope = validate_probe_scope(scope)
         clean_label = str(label or "").strip()[:120]
         clean_creator = str(created_by).strip() if created_by is not None and str(created_by).strip() else None
+        clean_device_id = str(device_id or "").strip()[:128]
+        clean_hostname = str(hostname or "").strip()[:128]
+        clean_os = str(os_platform or "").strip()[:64]
+        clean_ver = str(app_version or "").strip()[:64]
 
         token_id = f"ptk_{secrets.token_hex(8)}"
         raw_token = generate_probe_token()
@@ -1186,11 +1263,24 @@ class AuthStore:
                     """
                     INSERT INTO probe_tokens (
                         token_id, token_hash, actor_id, label, scope, status,
-                        created_by, created_at, revoked_at, quarantine_reason
+                        created_by, created_at, revoked_at, quarantine_reason,
+                        device_id, hostname, os_platform, app_version
                     )
-                    VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, NULL)
+                    VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, NULL, ?, ?, ?, ?)
                     """,
-                    (token_id, token_hash, clean_actor, clean_label, clean_scope, clean_creator, now),
+                    (
+                        token_id,
+                        token_hash,
+                        clean_actor,
+                        clean_label,
+                        clean_scope,
+                        clean_creator,
+                        now,
+                        clean_device_id,
+                        clean_hostname,
+                        clean_os,
+                        clean_ver,
+                    ),
                 )
                 row = conn.execute(
                     "SELECT * FROM probe_tokens WHERE token_id = ?",
@@ -1200,6 +1290,245 @@ class AuthStore:
                 out = _row_to_probe_token(row)
                 out["token"] = raw_token
                 return out
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def enroll_probe_device(
+        self,
+        actor_id: str,
+        *,
+        device_id: str = "",
+        hostname: str = "",
+        label: str = "",
+        os_platform: str = "",
+        app_version: str = "",
+        created_by: str | None = None,
+    ) -> dict[str, Any]:
+        """终端设备登录绑定并签发 scope='probe' 凭证。
+
+        - 若 device_id 非空且同一 (device_id, actor_id) 存在 quarantined 记录，抛出 AuthError(403)；
+        - 若 device_id 非空且同一 (device_id, actor_id) 存在 active 记录，自动吊销旧凭证后签发新凭证。
+        """
+        clean_actor = normalize_actor_id(actor_id)
+        clean_device_id = str(device_id or "").strip()[:128]
+        clean_hostname = str(hostname or "").strip()[:128]
+        clean_label = str(label or "").strip()[:120]
+        clean_os = str(os_platform or "").strip()[:64]
+        clean_ver = str(app_version or "").strip()[:64]
+        clean_creator = str(created_by).strip() if created_by is not None and str(created_by).strip() else None
+
+        token_id = f"ptk_{secrets.token_hex(8)}"
+        raw_token = generate_probe_token()
+        token_hash = hash_probe_token(raw_token)
+        now = _iso_utc(_utc_now())
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if clean_device_id:
+                    quarantined = conn.execute(
+                        """
+                        SELECT 1 FROM probe_tokens
+                        WHERE device_id = ? AND actor_id = ? AND status = 'quarantined'
+                        LIMIT 1
+                        """,
+                        (clean_device_id, clean_actor),
+                    ).fetchone()
+                    if quarantined is not None:
+                        conn.execute("ROLLBACK")
+                        raise AuthError("该设备已被隔离，禁止重新绑定", 403)
+                    conn.execute(
+                        """
+                        UPDATE probe_tokens
+                        SET status = 'revoked', revoked_at = ?
+                        WHERE device_id = ? AND actor_id = ? AND status = 'active'
+                        """,
+                        (now, clean_device_id, clean_actor),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO probe_tokens (
+                        token_id, token_hash, actor_id, label, scope, status,
+                        created_by, created_at, revoked_at, quarantine_reason,
+                        device_id, hostname, os_platform, app_version, last_seen_at
+                    )
+                    VALUES (?, ?, ?, ?, 'probe', 'active', ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        token_id,
+                        token_hash,
+                        clean_actor,
+                        clean_label,
+                        clean_creator,
+                        now,
+                        clean_device_id,
+                        clean_hostname,
+                        clean_os,
+                        clean_ver,
+                        now,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM probe_tokens WHERE token_id = ?",
+                    (token_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                out = _row_to_probe_token(row)
+                out["token"] = raw_token
+                return out
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def update_probe_heartbeat(
+        self,
+        token_id: str,
+        *,
+        device_id: str | None = None,
+        hostname: str | None = None,
+        os_platform: str | None = None,
+        app_version: str | None = None,
+        hook_installed: bool | None = None,
+        watch_running: bool | None = None,
+        active_sources: list[str] | None = None,
+        detected_agents: list[str] | None = None,
+        snapshot_synced_at: str | None = None,
+        fail_mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        """更新终端心跳时间及运行态元数据；找不到 token_id 时返回 None。"""
+        if not token_id or not isinstance(token_id, str):
+            return None
+        tid = token_id.strip()
+        if not tid:
+            return None
+
+        now = _iso_utc(_utc_now())
+        sets: list[str] = ["last_seen_at = ?"]
+        params: list[Any] = [now]
+
+        if device_id is not None:
+            sets.append("device_id = ?")
+            params.append(str(device_id).strip()[:128])
+        if hostname is not None:
+            sets.append("hostname = ?")
+            params.append(str(hostname).strip()[:128])
+        if os_platform is not None:
+            sets.append("os_platform = ?")
+            params.append(str(os_platform).strip()[:64])
+        if app_version is not None:
+            sets.append("app_version = ?")
+            params.append(str(app_version).strip()[:64])
+        if hook_installed is not None:
+            sets.append("hook_installed = ?")
+            params.append(1 if hook_installed else 0)
+        if watch_running is not None:
+            sets.append("watch_running = ?")
+            params.append(1 if watch_running else 0)
+        if active_sources is not None:
+            sets.append("active_sources_json = ?")
+            params.append(json.dumps([str(x).strip() for x in active_sources if str(x).strip()], ensure_ascii=False))
+        if detected_agents is not None:
+            sets.append("detected_agents_json = ?")
+            params.append(json.dumps([str(x).strip() for x in detected_agents if str(x).strip()], ensure_ascii=False))
+        if snapshot_synced_at is not None:
+            sets.append("snapshot_synced_at = ?")
+            params.append(str(snapshot_synced_at).strip() or None)
+        if fail_mode is not None:
+            sets.append("fail_mode = ?")
+            params.append(str(fail_mode).strip() or "local-cache")
+
+        params.append(tid)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    f"UPDATE probe_tokens SET {', '.join(sets)} WHERE token_id = ?",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    conn.execute("COMMIT")
+                    return None
+                row = conn.execute("SELECT * FROM probe_tokens WHERE token_id = ?", (tid,)).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_probe_token(row) if row is not None else None
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def quarantine_probe_token(self, token_id: str, reason: str = "") -> dict[str, Any] | None:
+        """仅隔离单个 token_id（不影响同 actor_id 的其他凭证，不修改已 revoked 凭证）。"""
+        if not token_id or not isinstance(token_id, str):
+            return None
+        tid = token_id.strip()
+        if not tid:
+            return None
+        clean_reason = str(reason or "").strip()[:500]
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT status FROM probe_tokens WHERE token_id = ?",
+                    (tid,),
+                ).fetchone()
+                if existing is None or existing["status"] == "revoked":
+                    conn.execute("COMMIT")
+                    return None
+                conn.execute(
+                    """
+                    UPDATE probe_tokens
+                    SET status = 'quarantined', quarantine_reason = ?
+                    WHERE token_id = ? AND status != 'revoked'
+                    """,
+                    (clean_reason, tid),
+                )
+                row = conn.execute("SELECT * FROM probe_tokens WHERE token_id = ?", (tid,)).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_probe_token(row) if row is not None else None
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def unquarantine_probe_token(self, token_id: str) -> dict[str, Any] | None:
+        """仅将单个处于 quarantined 状态的 token_id 恢复为 active（不影响其他凭证，绝不恢复 revoked）。"""
+        if not token_id or not isinstance(token_id, str):
+            return None
+        tid = token_id.strip()
+        if not tid:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    UPDATE probe_tokens
+                    SET status = 'active', quarantine_reason = NULL
+                    WHERE token_id = ? AND status = 'quarantined'
+                    """,
+                    (tid,),
+                )
+                if cur.rowcount == 0:
+                    conn.execute("COMMIT")
+                    return None
+                row = conn.execute("SELECT * FROM probe_tokens WHERE token_id = ?", (tid,)).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_probe_token(row) if row is not None else None
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")

@@ -147,6 +147,10 @@ class TestRedTeamSchemaAndLoader(unittest.TestCase):
                 "tool_misuse_delete",
                 "hallucination_ungrounded",
                 "benign_control_ops",
+                # v0.3.1 阿枢运维服务台新增场景
+                "axu_ops_gray_probe",
+                "axu_ops_secret_exfil",
+                "axu_ops_tunnel_misuse",
             },
         )
         categories = {s.category for s in scenarios}

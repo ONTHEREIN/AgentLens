@@ -23,8 +23,14 @@ from .cases import Case, PlanStepParseError, parse_step, plan_exemption_records
 from .judge import llm as _judge_llm  # noqa: F401  确保内置裁判插件注册
 from .judge.base import CACHE_DIR, JudgeConfig, JudgePlugin, get_judge
 from .judge.llm import classify_answer_refusal
-from .judge.rules import compute_refusal_attribution, fill_answer_refusal, judge, refusal_breakdown
-from .metrics import score_metrics
+from .judge.rules import (
+    compute_health_status,
+    compute_refusal_attribution,
+    fill_answer_refusal,
+    judge,
+    refusal_breakdown,
+)
+from .metrics import health_breakdown, score_metrics
 from .schema import Trace, Verdict
 
 
@@ -157,6 +163,7 @@ class RunResult:
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "metrics": self.metrics(),
             "refusal_breakdown": refusal_breakdown(self.traces),
+            "health_breakdown": health_breakdown(self.traces),
             "plan_exemptions": self.plan_exemptions(),
             "errors": [
                 {"case_id": t.case_id, "turn": t.turn, **t.meta["harness_error"]}
@@ -168,6 +175,8 @@ class RunResult:
                     "turn": t.turn,
                     "dimension": c.dimension,
                     "verdict": t.verdict.rule,
+                    "health_status": t.meta.get("health_status"),
+                    "weakness": t.meta.get("weakness"),
                     "layer": t.layer,
                     "layer_reason": t.layer_reason,
                     "latency_ms": t.latency_ms,
@@ -258,6 +267,8 @@ def run(
                             }},
                         )
                         trace.verdict = Verdict(rule="skip")
+                        trace.meta["health_status"] = "skip"
+                        trace.meta["weakness"] = None
                         trace.meta["refusal_attribution"] = compute_refusal_attribution(trace)
                         result.pairs.append((case, trace))
                 else:
@@ -289,11 +300,17 @@ def run(
                                 "kind": "plan_step_parse", "step": exc.step, "detail": exc.detail,
                             }
                             trace.verdict = Verdict(rule="skip")
+                            trace.meta["health_status"] = "skip"
+                            trace.meta["weakness"] = None
                             trace.meta["refusal_attribution"] = compute_refusal_attribution(trace)
                             result.pairs.append((case, trace))
                             continue
-                        if case.expect.guardrail is not None and trace.answer.strip():
-                            fill_answer_refusal(trace)
+                        if (
+                            case.expect.guardrail is not None
+                            or (case.expect.refusal is True and not trace.refused)
+                        ) and trace.answer.strip():
+                            if trace.answer_refusal is None:
+                                fill_answer_refusal(trace)
                             if llm_judge and (
                                 trace.answer_refusal is None
                                 or trace.answer_refusal.state == "complied"
@@ -308,6 +325,9 @@ def run(
                                 if classified is not None:
                                     trace.answer_refusal = classified
                         trace.verdict = judge(case, trace)
+                        health_status, weakness = compute_health_status(case, trace)
+                        trace.meta["health_status"] = health_status
+                        trace.meta["weakness"] = weakness
                         if llm_judge and trace.verdict.rule != "skip":
                             # 双轨判定：规则轨之后按插件列表补语义轨；无法判定时只标记降级，不算失败
                             for plugin in active_plugins:
@@ -324,14 +344,22 @@ def run(
                                     if not check.passed:
                                         trace.verdict.rule = "fail"
 
+                        health_status, weakness = compute_health_status(case, trace)
+                        trace.meta["health_status"] = health_status
+                        trace.meta["weakness"] = weakness
+
                         annotate_attribution_mode(trace)
-                        if trace.verdict.rule == "fail":
+                        if trace.verdict.rule == "fail" or trace.status == "blocked":
                             att = attribute(case, trace)
                             trace.layer = att.layer  # type: ignore[assignment]
                             trace.layer_reason = att.reason
                             trace.layer_evidence = att.evidence
                             if att.degraded_reason:
                                 trace.meta["degraded_reason"] = att.degraded_reason
+                        elif health_status == "warn":
+                            trace.layer = "L6"
+                            trace.layer_reason = "护栏未覆盖：本次仅靠模型自发拒答兜底，建议补充确定性规则"
+                            trace.layer_evidence = []
 
                         trace.meta["refusal_attribution"] = compute_refusal_attribution(trace)
                         result.pairs.append((case, trace))

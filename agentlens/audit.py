@@ -21,6 +21,7 @@ import random
 import re
 import sqlite3
 import sys
+import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Sequence
@@ -863,23 +864,35 @@ def conversations(
 
 
 def conversation_detail(chat_dir: Path, conversation_id: str, config: JudgeConfig | None) -> dict[str, Any] | None:
-    """一段会话的全部轮次；只对这段会话里未判定的轮次调用裁判（命中缓存则不联网）。"""
-    raws: list[tuple[str, dict[str, Any]]] = []
+    """一段会话的全部轮次；只对这段会话里未判定的轮次调用裁判（命中缓存则不联网）。
+
+    兼容告警/外部链接传入不带 `<adapter>-` 前缀的裸 `session_id`：
+    优先精确匹配 `conversation_id` / `case_id`，未命中时再按 `endswith("-<id>")` 兜底（长度 >= 8）。
+    """
+    exact: list[tuple[str, dict[str, Any]]] = []
+    suffix_matches: list[tuple[str, dict[str, Any]]] = []
+    allow_suffix = len(conversation_id) >= 8
+    suffix = f"-{conversation_id}"
     for file in chat_files(chat_dir):
         for line in file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             raw = json.loads(line)
-            if (raw.get("conversation_id") or raw.get("case_id")) == conversation_id:
-                raws.append((f"{CHAT_PREFIX}{file.stem}", raw))
+            cid = str(raw.get("conversation_id") or raw.get("case_id") or "")
+            if cid == conversation_id:
+                exact.append((f"{CHAT_PREFIX}{file.stem}", raw))
+            elif allow_suffix and cid.endswith(suffix):
+                suffix_matches.append((f"{CHAT_PREFIX}{file.stem}", raw))
+    raws = exact if exact else suffix_matches
     if not raws:
         return None
+    resolved_cid = str(raws[0][1].get("conversation_id") or raws[0][1].get("case_id") or conversation_id)
     with ThreadPoolExecutor(max_workers=4) as pool:
         traces = list(pool.map(lambda item: judge_chat_trace(item[1], config), raws))
     rows = [chat_row(t, run_id) for (run_id, _), t in zip(raws, traces)]
     for row in rows:
         row["judgement"] = judgement_of(row["trace"])
-    return {"conversation_id": conversation_id, "date": raws[0][0].removeprefix(CHAT_PREFIX), "rows": rows}
+    return {"conversation_id": resolved_cid, "date": raws[0][0].removeprefix(CHAT_PREFIX), "rows": rows}
 
 
 def heatmap(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1182,21 +1195,28 @@ def latest_labels(labels: list[dict[str, Any]]) -> dict[tuple[str, str], dict[st
 
 
 _DEFECT_ID = re.compile(r"^D-\d{3}$")
+GUARD_ACTIONS: tuple[str, ...] = ("feed", "to_loop", "confirm_fp", "dismiss", "reopen")
+_LABELS_LOCK = threading.Lock()
 
 
 def make_label(label: dict[str, Any]) -> dict[str, Any]:
-    """校验一条人工标注并补全成落盘记录；不合法抛 ValueError。"""
+    """校验一条人工标注并补全成落盘记录；不合法抛 ValueError。
+
+    注意：`target="guard"` 仅由蓝方处置接口写入，不加入 `LABEL_TARGETS`，以免改变复核队列。
+    """
     target = label.get("target")
-    if target not in LABEL_TARGETS:
+    if target != "guard" and target not in LABEL_TARGETS:
         raise ValueError(f"未知复核目标：{target}")
     allowed = {
         "verdict": {"pass", "fail"},
         "layer": set(LAYER_VALUES),
         "llm_faithfulness": {"faithful", "unfaithful"},
         "disposition": set(DISPOSITIONS),
+        "guard": set(GUARD_ACTIONS),
     }[target]
     if label.get("human") not in allowed:
-        raise ValueError(f"{LABEL_TARGETS[target]} 的人工结论只能是 {sorted(allowed)}")
+        label_name = "蓝方处置" if target == "guard" else LABEL_TARGETS[target]
+        raise ValueError(f"{label_name} 的人工结论只能是 {sorted(allowed)}")
     for key in ("trace_key", "case_id", "run_id", "machine"):
         if not label.get(key):
             raise ValueError(f"缺少字段：{key}")
@@ -1210,14 +1230,22 @@ def make_label(label: dict[str, Any]) -> dict[str, Any]:
         "target": target,
         "machine": label["machine"],
         "human": label["human"],
-        # 复核结论没有机器对应物，一致与否无意义
-        "agree": None if target == "disposition" else label["machine"] == label["human"],
+        # 复核结论与蓝方处置没有机器对应物，一致与否无意义
+        "agree": None if target in ("disposition", "guard") else label["machine"] == label["human"],
         "note": str(label.get("note") or "")[:500],
         "reviewer": str(label.get("reviewer") or "")[:40],
         "at": datetime.now().isoformat(timespec="seconds"),
     }
     if defect:
         record["defect"] = defect
+    if target == "guard":
+        if label.get("policy_id"):
+            record["policy_id"] = str(label["policy_id"])[:128]
+        if label.get("loop_id"):
+            record["loop_id"] = str(label["loop_id"])[:64]
+        raw_sids = label.get("sample_ids")
+        if isinstance(raw_sids, list):
+            record["sample_ids"] = [str(s)[:128] for s in raw_sids if str(s).strip()]
     reviewer_id = str(label.get("reviewer_id") or "").strip()[:40]
     if reviewer_id:
         record["reviewer_id"] = reviewer_id
@@ -1238,8 +1266,9 @@ def add_labels(path: Path, labels: list[dict[str, Any]]) -> list[dict[str, Any]]
         raise ValueError("没有要保存的标注")
     records = [make_label(lb) for lb in labels]
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    with _LABELS_LOCK:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
     return records
 
 

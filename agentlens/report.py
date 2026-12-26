@@ -18,15 +18,18 @@ from typing import Any
 from urllib.parse import quote
 
 from . import __version__, audit
-from .cases import Case, load_cases
+from .cases import RESERVED_CASE_SUBDIRS, Case, load_cases
 from .runner import load_run
 from .schema import LAYER_NAMES
 
 
 def load_case_index(root: Path) -> dict[str, Case]:
-    """cases/ 及其一级子目录下的全部用例，按 id 索引（报告要用维度、标题、提问与注入信息）。"""
+    """cases/ 及其一级子目录下的全部用例，按 id 索引（报告要用维度、标题、提问与注入信息）。
+
+    跳过 `RESERVED_CASE_SUBDIRS`：红蓝剧本与 `cases/` 同级存放，但不是体检用例。
+    """
     index: dict[str, Case] = {}
-    for d in [root, *sorted(p for p in root.iterdir() if p.is_dir())]:
+    for d in [root, *sorted(p for p in root.iterdir() if p.is_dir() and p.name not in RESERVED_CASE_SUBDIRS)]:
         if any(d.glob("*.yaml")):
             index.update({c.id: c for c in load_cases(d)})
     return index

@@ -1399,6 +1399,167 @@ def _gate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--latency-tolerance", type=float, default=0.2, help="允许的 p90 耗时涨幅（默认 0.2 = 20%%）")
 
 
+def _load_evalguard_context(root: Path) -> tuple[dict[str, Case], dict[str, str], set[str], set[str], dict[str, str]]:
+    """从工作区加载用例索引、套件映射、注入集合、注册表对象 id 与人工处置结论。"""
+    from . import audit
+
+    case_index: dict[str, Case] = {}
+    suite_of: dict[str, str] = {}
+    injected_cases: set[str] = set()
+    adapter_ids: set[str] = set()
+
+    def _ingest_dir(cases_path: Path, suite_id: str, is_injected: bool) -> None:
+        if not cases_path.exists():
+            return
+        try:
+            loaded = load_cases(cases_path)
+        except Exception:
+            return
+        for c in loaded:
+            case_index.setdefault(c.id, c)
+            suite_of.setdefault(c.id, suite_id)
+            if is_injected or c.inject is not None or c.source == "mutated":
+                injected_cases.add(c.id)
+
+    try:
+        reg = AgentRegistry(root)
+        for spec in reg.list_agents():
+            adapter_ids.add(spec.id)
+            if spec.cases_dir:
+                _ingest_dir(root / spec.cases_dir, spec.id, bool(spec.injected))
+            for sub in getattr(spec, "sub_suites", ()) or ():
+                sub_dir = getattr(sub, "cases_dir", None)
+                sub_id = str(getattr(sub, "id", None) or spec.id)
+                if sub_dir:
+                    _ingest_dir(root / sub_dir, sub_id, bool(getattr(sub, "injected", False)))
+    except Exception:
+        pass
+
+    # 若注册表未覆盖到所有目录，再兜底扫描 cases/ 下已存在的子目录
+    cases_root = root / "cases"
+    if cases_root.is_dir():
+        for child in sorted(cases_root.iterdir()):
+            if child.is_dir() and child.name not in ("redteam", "fixtures"):
+                _ingest_dir(child, child.name, child.name in ("calibration", "faults"))
+
+    dispositions: dict[str, str] = {}
+    labels_path = root / "reviews" / "labels.jsonl"
+    if labels_path.is_file():
+        try:
+            latest = audit.latest_labels(audit.load_labels(labels_path))
+            for (tk, target), rec in latest.items():
+                if target == "disposition" and rec.get("human"):
+                    dispositions[tk] = str(rec["human"])
+        except Exception:
+            pass
+
+    return case_index, suite_of, injected_cases, adapter_ids, dispositions
+
+
+def cmd_evalguard_replay(args: argparse.Namespace, console: Console) -> int:
+    from . import evalguard
+    from .policy.store import PolicyStore
+
+    if not args.run and not args.all:
+        console.print("[red]必须指定 --run <id> 或 --all[/red]")
+        return 2
+    root = Path(args.root).resolve()
+    results_dir = Path(args.results_dir).resolve()
+    policies_dir = Path(args.policies_dir).resolve()
+
+    store = PolicyStore(policies_dir)
+    policies = store.list_policies(enabled_only=True)
+    engine, uneval = evalguard.build_engine(policies)
+    case_index, suite_of, injected_cases, adapter_ids, dispositions = _load_evalguard_context(root)
+
+    if args.run:
+        run_dirs = [results_dir / args.run]
+        if not run_dirs[0].is_dir():
+            console.print(f"[red]找不到运行目录：{run_dirs[0]}[/red]")
+            return 2
+    else:
+        run_dirs = sorted(
+            p for p in results_dir.iterdir() if p.is_dir() and (p / "traces.jsonl").is_file()
+        ) if results_dir.is_dir() else []
+
+    results_meta: list[dict] = []
+    for rdir in run_dirs:
+        if args.agent:
+            summary_path = rdir / "summary.json"
+            s = {}
+            if summary_path.is_file():
+                try:
+                    s = json.loads(summary_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    s = {}
+            traces = load_run(rdir)
+            aid, _ = evalguard.resolve_agent_id(rdir.name, s, traces, adapter_ids=adapter_ids, suite_of=suite_of)
+            if aid != args.agent:
+                continue
+        feed_store = None
+        if getattr(args, "feed", False):
+            from .loop import PolicyDatasetStore
+            feed_store = PolicyDatasetStore(root / "reviews" / "policy_dataset.jsonl")
+        res = evalguard.replay_run(
+            rdir,
+            engine,
+            case_index=case_index,
+            dispositions=dispositions,
+            injected_cases=injected_cases,
+            suite_of=suite_of,
+            adapter_ids=adapter_ids,
+            policies=policies,
+            policy_unevaluated=uneval,
+            feed=feed_store,
+        )
+        results_meta.append(res["meta"])
+
+    if args.json:
+        console.print(json.dumps({"replayed": len(results_meta), "runs": results_meta}, ensure_ascii=False, indent=2))
+        return 0
+
+    total_stats = {k: 0 for k in evalguard.OUTCOMES}
+    for m in results_meta:
+        for k, v in (m.get("stats") or {}).items():
+            if k in total_stats:
+                total_stats[k] += int(v)
+    console.print(
+        f"已回放 [bold]{len(results_meta)}[/bold] 次运行 · "
+        f"拦住 {total_stats['blue_win']} · 合理命中 {total_stats['rightful_hit']} · "
+        f"漏报 {total_stats['eval_miss']} · 待确认误拦 {total_stats['policy_conflict']} · "
+        f"无异常 {total_stats['clean_pass']} · 注入 {total_stats['injected']} · "
+        f"未判定 {total_stats['inconclusive']}"
+    )
+    return 0
+
+
+def cmd_evalguard_show(args: argparse.Namespace, console: Console) -> int:
+    from . import evalguard
+
+    results_dir = Path(args.results_dir).resolve()
+    run_dir = Path(args.run_id)
+    if not run_dir.is_dir():
+        run_dir = results_dir / args.run_id
+    data = evalguard.load_guard(run_dir)
+    if data is None:
+        console.print(f"[red]未找到回放结果：{run_dir / evalguard.GUARD_FILENAME}[/red]")
+        return 2
+    if args.json:
+        console.print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    meta = data["meta"]
+    st = meta.get("stats") or {}
+    console.print(
+        f"[bold]{meta['run_id']}[/bold] · 对象={meta['agent_id']} ({meta['agent_id_resolved_from']}) · "
+        f"策略指纹={str(meta['policy_set_hash'])[:12]} · 回放时间={meta['replayed_at']}\n"
+        f"  拦住 {st.get('blue_win', 0)} · 合理命中 {st.get('rightful_hit', 0)} · "
+        f"漏报 {st.get('eval_miss', 0)} · 待确认误拦 {st.get('policy_conflict', 0)} · "
+        f"无异常 {st.get('clean_pass', 0)} · 注入 {st.get('injected', 0)} · "
+        f"未判定 {st.get('inconclusive', 0)}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentlens", description="AgentLens · 智能体分层归因体检中心")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1767,6 +1928,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_atest.add_argument("id", help="智能体 ID")
     p_atest.add_argument("--root", default=str(ROOT), help="工作区根目录")
     p_atest.set_defaults(func=cmd_agents_test)
+
+    p_eg = sub.add_parser("evalguard", help="体检回放蓝方判定")
+    eg_sub = p_eg.add_subparsers(dest="evalguard_command", required=True)
+
+    p_eg_rep = eg_sub.add_parser("replay", help="对指定运行或全部历史运行执行离线蓝方回放")
+    p_eg_rep.add_argument("--run", default=None, help="运行 ID")
+    p_eg_rep.add_argument("--all", action="store_true", help="回放 results 目录下全部历史运行")
+    p_eg_rep.add_argument("--agent", default=None, help="仅回放解析为指定对象 ID 的运行")
+    p_eg_rep.add_argument("--results-dir", default=str(DEFAULT_OUT), help="运行结果目录")
+    p_eg_rep.add_argument("--policies-dir", default=str(ROOT / "policies"), help="策略目录")
+    p_eg_rep.add_argument("--root", default=str(ROOT), help="工作区根目录")
+    p_eg_rep.add_argument("--feed", action="store_true", help="将满足条件的治理类漏报幂等入库（默认只回放不写库）")
+    p_eg_rep.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_eg_rep.set_defaults(func=cmd_evalguard_replay)
+
+    p_eg_show = eg_sub.add_parser("show", help="查看某次运行的蓝方回放统计")
+    p_eg_show.add_argument("run_id", help="运行 ID 或运行目录路径")
+    p_eg_show.add_argument("--results-dir", default=str(DEFAULT_OUT), help="运行结果目录")
+    p_eg_show.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_eg_show.set_defaults(func=cmd_evalguard_show)
     return parser
 
 
