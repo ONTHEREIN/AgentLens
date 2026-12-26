@@ -1,0 +1,23 @@
+[package]
+name = "agentlens-probe-app"
+version = "0.2.0"
+description = "AgentLens Probe - Lightweight Endpoint Agent Monitor & Hook Guard"
+authors = ["AgentLens"]
+edition = "2021"
+
+[lib]
+name = "agentlens_probe_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

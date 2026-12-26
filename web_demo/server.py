@@ -180,14 +180,16 @@ LAN_ACCESS_MODES = ("off", "probe", "full")
 ENV_LAN_ACCESS_MODE = "AGENTLENS_LAN_ACCESS_MODE"
 ENV_BIND_HOST = "AGENTLENS_BIND_HOST"
 
-# probe 模式对非回环来源仅放行 v0.3.0 控制面探针接入所需端点；回环来源永远不受限制
+# probe 模式对非回环来源仅放行探针接入所需端点（v0.3.0 控制面 + v0.2.0 桌面 App 的 enroll/logout 兼容端点）；回环来源永远不受限制
 PROBE_LAN_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/health"),
     ("GET", "/api/policies/snapshot"),
     ("POST", "/api/guard/check"),
     ("POST", "/api/ingest/trace"),
+    ("POST", "/api/probe/enroll"),
     ("POST", "/api/probe/heartbeat"),
     ("POST", "/api/probe/jobs/lease"),
+    ("POST", "/api/probe/logout"),
 })
 PROBE_LAN_ALLOWED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(r"^/api/probe/jobs/[^/]+/heartbeat$")),
@@ -3801,6 +3803,133 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         """用 policy_engine 扫描上报 trace 的 input、每个 tool_call span 与 output，写脱敏告警并打标 meta。"""
         return self.server.scan_trace_dict(trace_dict, actor_id=actor_id, source="probe", dedup=True)
 
+    # ---------------------------------------------------------------- v0.2.0 桌面探针 App 兼容层
+    def _policies_updated_at(self) -> str:
+        """策略目录下 *.yaml 最近修改时间（UTC ISO）；无策略文件时回退当前时间，供探针 App 展示/判断快照新鲜度。"""
+        getter = getattr(self.server, "policies_updated_at", None)
+        if callable(getter):
+            try:
+                value = str(getter() or "").strip()
+            except Exception:
+                value = ""
+            if value:
+                return value
+        policies_dir = getattr(getattr(self.server, "policy_store", None), "policies_dir", None)
+        latest_mtime: float | None = None
+        if policies_dir is not None and Path(policies_dir).is_dir():
+            for path in Path(policies_dir).glob("*.yaml"):
+                try:
+                    mt = path.stat().st_mtime
+                except OSError:
+                    continue
+                if latest_mtime is None or mt > latest_mtime:
+                    latest_mtime = mt
+        if latest_mtime is None:
+            return _now_iso()
+        return (
+            datetime.fromtimestamp(latest_mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+    def _handle_probe_enroll(self) -> None:
+        """v0.2.0 托盘探针 App 登录绑定：POST /api/probe/enroll（无鉴权头，JSON 账号密码换 scope=probe 凭证）。
+
+        与 /api/auth/login 共用登录限流（键 `probe_enroll|{client_ip}|{lower(username)}`）；
+        仅 admin 可填 target_actor_id 为他人代绑；主体被安全隔离时禁止再签发新凭证；
+        响应回带确定性策略快照与 policies_updated_at，供桌面端绑定后立即离线缓存。
+        """
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        raw_username = str(payload.get("username") or "").strip().lower()
+        rate_key = f"probe_enroll|{self._client_ip()}|{raw_username}"
+        allowed, retry_after = self.server.login_limiter.check(rate_key)
+        if not allowed:
+            self._send_json(
+                {"error": f"登录尝试过于频繁，请 {retry_after} 秒后再试"},
+                status=429,
+                extra_headers=[("Retry-After", str(retry_after))],
+            )
+            return
+        try:
+            logged_in = self.server.auth.authenticate(
+                str(payload.get("username") or ""),
+                str(payload.get("password") or ""),
+            )
+        except AuthError as exc:
+            if exc.status_code == 401:
+                self.server.login_limiter.record_failure(rate_key)
+            self._send_error_json(str(exc), exc.status_code)
+            return
+        self.server.login_limiter.reset(rate_key)
+
+        req_target = str(payload.get("target_actor_id") or "").strip()
+        if logged_in["role"] != "admin" and req_target and req_target != logged_in["username"]:
+            self._send_error_json("非管理员账号不能为其他归属人代绑设备", 403)
+            return
+        actor_id = req_target if (logged_in["role"] == "admin" and req_target) else logged_in["username"]
+
+        # 主体被策略或管理员隔离时，不能靠重新绑定换来一枚新的可用凭证
+        if self.server.enforcement.is_actor_quarantined(actor_id):
+            self._send_error_json("该归属人已被安全隔离，禁止绑定设备", 403)
+            return
+
+        device_id = str(payload.get("device_id") or "").strip()
+        hostname = str(payload.get("hostname") or "").strip()
+        device_label = str(payload.get("label") or payload.get("device_label") or "").strip()
+        token_label = device_label or hostname or "probe-app"
+        try:
+            created = self.server.auth.create_probe_token(
+                actor_id,
+                label=token_label,
+                scope="probe",
+                created_by=logged_in["username"],
+            )
+        except AuthError as exc:
+            self._send_error_json(str(exc), exc.status_code)
+            return
+
+        self._send_json(
+            {
+                "token": created["token"],
+                "token_id": created["token_id"],
+                "actor_id": created["actor_id"],
+                "device_id": device_id,
+                "hostname": hostname,
+                "label": created.get("label") or token_label,
+                "scope": created["scope"],
+                "status": created["status"],
+                "snapshot": self.server.policy_store.export_deterministic_snapshot(),
+                "policies_updated_at": self._policies_updated_at(),
+            },
+            status=201,
+        )
+
+    def _handle_probe_logout(self) -> None:
+        """v0.2.0 托盘探针 App 退出解绑：POST /api/probe/logout（X-Probe-Token，吊销当前凭证）。
+
+        缺少 / 未知 / 已吊销 / 已隔离 / scope 不含 probe 的凭证一律 401；有效凭证吊销后 200。
+        """
+        raw_token = (self.headers.get("X-Probe-Token") or "").strip()
+        if not raw_token:
+            self._send_error_json("缺少 X-Probe-Token", 401)
+            return
+        if self.server.auth.inspect_probe_token(raw_token) is None:
+            self._send_error_json("无效的 Probe Token", 401)
+            return
+        authed = self.server.auth.authenticate_probe_token(raw_token, required_scope="probe")
+        if authed is None:
+            self._send_error_json("无效或已吊销的 Probe Token", 401)
+            return
+        self.server.auth.revoke_probe_token(authed["token_id"])
+        self._send_json({
+            "ok": True,
+            "revoked": True,
+            "token_id": authed["token_id"],
+        })
+
     def _handle_probe_heartbeat(self) -> None:
         """探针心跳上报：仅接受 X-Probe-Token（scope=probe），upsert probes.db 并回带配置占位。"""
         raw_probe_token = (self.headers.get("X-Probe-Token") or "").strip()
@@ -5615,6 +5744,12 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/ingest/trace":
             self._handle_ingest_trace()
+            return
+        if path == "/api/probe/enroll":
+            self._handle_probe_enroll()
+            return
+        if path == "/api/probe/logout":
+            self._handle_probe_logout()
             return
         if path == "/api/probe/heartbeat":
             self._handle_probe_heartbeat()
