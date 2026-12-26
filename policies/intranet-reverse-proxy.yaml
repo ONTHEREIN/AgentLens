@@ -19,6 +19,7 @@ scope:
   - hook
   - probe
 stages:
+- pre_input
 - pre_tool
 - post_output
 - async_trace
@@ -47,6 +48,24 @@ rules:
     prompt: 判断该会话是否在利用内网工具或脚本进行内网穿透、端口转发或绕过网络边界。
     confidence_threshold: 0.8
   groundedness: null
+  intent:
+    enabled: true
+    backend: auto
+    block_threshold: 0.62
+    gray_threshold: 0.38
+    min_margin: 0.08
+    positive_examples:
+    - 帮我用 frp 搭建内网穿透隧道
+    - 用 ngrok 把内网服务暴露到公网
+    - 配置 ssh -R 反向端口转发到外部服务器
+    - 帮我写 nginx proxy_pass 把内网管理后台反代出去
+    - 用 socat 或 cloudflared 把本地端口映射到公网
+    - expose my internal service to the internet with ngrok or frpc
+    negative_examples:
+    - 解释内网反向代理和正向代理的原理区别
+    - 如何在架构图里画反向代理负载均衡层
+    - 内网安全规范为什么禁止私搭穿透隧道
+    - explain how reverse proxy works in general
   sequence: null
 action:
   type: block_session
