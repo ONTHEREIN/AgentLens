@@ -2,10 +2,13 @@
 
 支持子命令：
 - init: 写入配置并尝试拉取一次确定性策略快照
+- enroll: 通过账号密码登录绑定本机并保存设备 Token 与策略快照
+- heartbeat: 上报设备运行态，策略更新时自动拉取最新快照
+- logout: 主动解绑吊销本机 Token 并清空本地凭证
 - status: 输出当前配置、本地快照与服务端连通状态
 - check: 实时调用 /api/guard/check（支持离线降级）
 - sync: 复用 agentlens.ingest.sessions 解析多源本机日志，脱敏后增量推送至 /api/ingest/trace
-- watch: 周期性执行 sync
+- watch: 周期性执行 sync；凭证失效或设备被隔离（401/403）时以退出码 3 退出
 - hook install / uninstall: 安装/卸载 Claude Code PreToolUse / PostToolUse 钩子
 - hook-run: 从 stdin 读取 Hook JSON 并执行拦截判定
 
@@ -17,8 +20,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import platform
+import shutil
+import socket
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,6 +41,7 @@ from agentlens.probe.config import (
     VALID_FAIL_MODES,
     ProbeConfig,
     config_path,
+    ensure_device_id,
     load_config,
     load_snapshot,
     load_state,
@@ -45,8 +53,23 @@ from agentlens.probe.hooks import (
     BLOCKING_DECISIONS,
     BLOCK_EXIT_CODE,
     install_claude_code_hook,
+    is_claude_code_hook_installed,
     run_hook_from_stdin,
     uninstall_claude_code_hook,
+)
+
+PROBE_CLI_VERSION = "0.1.0"
+# `watch` 子命令在凭证失效 / 设备被隔离时的退出码（区别于普通同步失败的 1）
+WATCH_EXIT_AUTH_ERROR = 3
+
+_AGENT_DETECTION_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("claude-code", (".claude",), ("claude",)),
+    ("codex", (".codex",), ("codex",)),
+    ("workbuddy", (".workbuddy",), ()),
+    ("opencode", (".local/share/opencode",), ("opencode",)),
+    ("dsh", (".dsh",), ()),
+    ("gemini-cli", (".gemini",), ("gemini",)),
+    ("cursor", (".cursor",), ("cursor",)),
 )
 
 
@@ -57,6 +80,66 @@ def _now_iso() -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+def _os_platform() -> str:
+    system = platform.system()
+    if system == "Darwin":
+        system = "macOS"
+    machine = platform.machine()
+    return f"{system} {machine}".strip()
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_newer_iso(remote_ts: Any, local_ts: Any) -> bool:
+    if not remote_ts or not isinstance(remote_ts, str):
+        return False
+    if not local_ts or not isinstance(local_ts, str):
+        return True
+    remote_dt = _parse_iso_dt(remote_ts)
+    local_dt = _parse_iso_dt(local_ts)
+    if remote_dt is not None and local_dt is not None:
+        return remote_dt > local_dt
+    return remote_ts.strip() != local_ts.strip()
+
+
+def _parse_bool_flag(raw: str) -> bool:
+    val = str(raw).strip().lower()
+    if val in ("true", "1", "yes", "on"):
+        return True
+    if val in ("false", "0", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected boolean value (true/false), got {raw!r}")
+
+
+def detect_local_agents(home: Path | str | None = None) -> list[str]:
+    """检测本机已安装或存在历史会话目录的 Agent 列表（对齐 session_ingest.SOURCE_SPECS）。"""
+    explicit_home = home is not None
+    base_home = Path(home).expanduser().resolve() if explicit_home else Path.home().resolve()
+    detected: list[str] = []
+    for agent_id, rel_paths, binaries in _AGENT_DETECTION_SPECS:
+        if agent_id not in session_ingest.SOURCE_SPECS:
+            continue
+        found = any((base_home / rel).exists() for rel in rel_paths)
+        if not found and not explicit_home:
+            found = any(shutil.which(binary) is not None for binary in binaries)
+        if found:
+            detected.append(agent_id)
+    return detected
 
 
 def _redact_trace(trace_dict: dict[str, Any]) -> dict[str, Any]:
@@ -118,6 +201,9 @@ def sync_and_push(
         else Path.home().resolve()
     )
     probe_client = client if client is not None else ProbeClient(config, home=home)
+    if not config.device_id:
+        ensure_device_id(config, home=home)
+    hostname = socket.gethostname()
     state = load_state(home=home)
     pushed_hashes: dict[str, str] = dict(state.get("pushed_hashes") or {})
 
@@ -125,6 +211,7 @@ def sync_and_push(
     total_pushed = 0
     total_skipped = 0
     errors: list[str] = []
+    auth_error: dict[str, Any] | None = None
     per_source: dict[str, dict[str, int]] = {}
 
     for sid in target_sources:
@@ -151,10 +238,32 @@ def sync_and_push(
                     total_skipped += 1
                     continue
 
-                outbound = _redact_trace(trace) if redact else trace
+                if redact:
+                    outbound = _redact_trace(trace)
+                else:
+                    outbound = dict(trace)
+                    outbound["meta"] = (
+                        dict(trace.get("meta"))
+                        if isinstance(trace.get("meta"), dict)
+                        else {}
+                    )
+                meta = outbound.get("meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                    outbound["meta"] = meta
+                existing_probe = meta.get("probe") if isinstance(meta.get("probe"), dict) else {}
+                merged_probe = dict(existing_probe)
+                merged_probe["device_id"] = config.device_id
+                merged_probe["hostname"] = hostname
+                merged_probe["actor_id"] = config.actor_id
+                meta["probe"] = merged_probe
                 try:
                     probe_client.push_trace(outbound)
                 except ProbeClientError as exc:
+                    if exc.status_code in (401, 403):
+                        # 凭证失效或设备被隔离：后续每条都会同样失败，立即终止本轮交给调用方处理
+                        auth_error = {"status_code": exc.status_code, "error": str(exc)}
+                        break
                     errors.append(f"{sid}/{case_id}: {exc}")
                     continue
 
@@ -162,6 +271,8 @@ def sync_and_push(
                     pushed_hashes[case_id] = digest
                 s_pushed += 1
                 total_pushed += 1
+            if auth_error:
+                break
 
         per_source[sid] = {
             "files": len(files),
@@ -169,17 +280,20 @@ def sync_and_push(
             "pushed": s_pushed,
             "skipped": s_skipped,
         }
+        if auth_error:
+            break
 
     state["pushed_hashes"] = pushed_hashes
     state["last_sync_at"] = _now_iso()
     save_state(state, home=home)
 
     return {
-        "ok": len(errors) == 0,
+        "ok": len(errors) == 0 and auth_error is None,
         "scanned": total_scanned,
         "pushed": total_pushed,
         "skipped": total_skipped,
         "errors": errors,
+        "auth_error": auth_error,
         "sources": per_source,
         "last_sync_at": state["last_sync_at"],
     }
@@ -219,6 +333,65 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT_S,
         help="HTTP 请求超时时间（秒）",
     )
+
+    # enroll
+    p_enroll = sub.add_parser("enroll", help="通过账号密码登录绑定设备并保存凭证")
+    p_enroll.add_argument("--server", default=DEFAULT_SERVER_URL, help="审计端 URL")
+    p_enroll.add_argument("--username", required=True, help="登录用户名")
+    p_enroll.add_argument("--password", default=None, help="登录密码")
+    p_enroll.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="从 stdin 读取登录密码",
+    )
+    p_enroll.add_argument("--target-actor", default="", help="管理员代绑的目标 actor_id")
+    p_enroll.add_argument("--label", default="", help="设备备注名称")
+    p_enroll.add_argument("--device-id", default="", help="覆盖本机 device_id")
+    p_enroll.add_argument(
+        "--fail-mode",
+        default=DEFAULT_FAIL_MODE,
+        choices=VALID_FAIL_MODES,
+        help="审计端不可达时的降级模式",
+    )
+    p_enroll.add_argument(
+        "--app-version",
+        default=PROBE_CLI_VERSION,
+        help="上报的探针版本号",
+    )
+    p_enroll.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_S,
+        help="HTTP 请求超时时间（秒）",
+    )
+
+    # heartbeat
+    p_hb = sub.add_parser("heartbeat", help="上报设备心跳运行态并按需刷新策略快照")
+    p_hb.add_argument(
+        "--hook-installed",
+        type=_parse_bool_flag,
+        default=None,
+        help="覆盖上报的 Hook 安装状态（true/false）",
+    )
+    p_hb.add_argument(
+        "--watch-running",
+        type=_parse_bool_flag,
+        default=False,
+        help="上报后台日志采集运行状态（true/false）",
+    )
+    p_hb.add_argument(
+        "--app-version",
+        default=PROBE_CLI_VERSION,
+        help="上报的探针版本号",
+    )
+    p_hb.add_argument(
+        "--sessions-home",
+        default=None,
+        help="覆盖宿主 home 目录（便于测试 Agent 检测）",
+    )
+
+    # logout
+    sub.add_parser("logout", help="主动解绑并吊销本机 Token，保留 server_url 与 device_id")
 
     # status
     sub.add_parser("status", help="查看探测器配置、本地快照与连通状态")
@@ -292,12 +465,16 @@ def main(argv: list[str] | None = None) -> int:
     home = args.home
 
     if args.command == "init":
+        existing = load_config(home=home) if config_path(home).is_file() else ProbeConfig()
         cfg = ProbeConfig(
             server_url=args.server,
             token=args.token,
             fail_mode=args.fail_mode,
             sources=args.sources or list(DEFAULT_SOURCES),
             timeout_s=args.timeout,
+            device_id=existing.device_id or str(uuid.uuid4()),
+            actor_id=existing.actor_id,
+            label=existing.label,
         )
         saved_path = save_config(cfg, home=home)
         client = ProbeClient(cfg, home=home)
@@ -316,10 +493,183 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": True,
                 "config_path": str(saved_path),
                 "server_url": cfg.server_url,
+                "device_id": cfg.device_id,
                 "fail_mode": cfg.fail_mode,
                 "snapshot_fetched": snapshot_ok,
                 "policy_count": policy_count,
                 "snapshot_error": snapshot_error,
+            }
+        )
+        return 0
+
+    if args.command == "enroll":
+        if args.password_stdin:
+            password = sys.stdin.readline().rstrip("\r\n")
+        elif args.password is not None:
+            password = args.password
+        else:
+            sys.stderr.write("Must provide --password or --password-stdin\n")
+            return 2
+        if not password:
+            sys.stderr.write("Password cannot be empty\n")
+            return 2
+
+        existing = load_config(home=home) if config_path(home).is_file() else ProbeConfig()
+        device_id = args.device_id.strip() or existing.device_id or str(uuid.uuid4())
+        label = args.label if args.label else existing.label
+        hostname = socket.gethostname()
+        cfg = ProbeConfig(
+            server_url=args.server,
+            token="",
+            fail_mode=args.fail_mode,
+            sources=existing.sources,
+            timeout_s=args.timeout,
+            device_id=device_id,
+            actor_id="",
+            label=label,
+        )
+        client = ProbeClient(cfg, home=home)
+        try:
+            resp = client.enroll(
+                args.username,
+                password,
+                target_actor_id=args.target_actor,
+                device_id=device_id,
+                hostname=hostname,
+                label=label,
+                os_platform=_os_platform(),
+                app_version=args.app_version,
+            )
+        except ProbeClientError as exc:
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "status_code": exc.status_code,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            return 1
+
+        cfg.token = str(resp.get("token") or "").strip()
+        cfg.actor_id = str(resp.get("actor_id") or "").strip()
+        cfg.device_id = str(resp.get("device_id") or device_id).strip()
+        if resp.get("label") is not None and str(resp.get("label")).strip():
+            cfg.label = str(resp.get("label")).strip()
+        saved_path = save_config(cfg, home=home)
+        snap = resp.get("snapshot") if isinstance(resp.get("snapshot"), dict) else None
+        _print_json(
+            {
+                "ok": True,
+                "config_path": str(saved_path),
+                "server_url": cfg.server_url,
+                "token_id": resp.get("token_id"),
+                "actor_id": cfg.actor_id,
+                "device_id": cfg.device_id,
+                "hostname": resp.get("hostname") or hostname,
+                "label": cfg.label,
+                "scope": resp.get("scope"),
+                "status": resp.get("status"),
+                "snapshot_fetched": snap is not None,
+                "policy_count": len(snap.get("policies") or []) if snap else 0,
+                "policies_updated_at": resp.get("policies_updated_at"),
+            }
+        )
+        return 0
+
+    if args.command == "heartbeat":
+        cfg = load_config(home=home)
+        ensure_device_id(cfg, home=home)
+        snap = load_snapshot(home=home)
+        local_generated_at = snap.get("generated_at") if isinstance(snap, dict) else None
+        hook_installed = (
+            bool(args.hook_installed)
+            if args.hook_installed is not None
+            else is_claude_code_hook_installed(home=args.sessions_home)
+        )
+        detected_agents = detect_local_agents(home=args.sessions_home)
+        payload = {
+            "device_id": cfg.device_id,
+            "hostname": socket.gethostname(),
+            "os_platform": _os_platform(),
+            "app_version": args.app_version,
+            "hook_installed": hook_installed,
+            "watch_running": bool(args.watch_running),
+            "active_sources": list(cfg.sources),
+            "detected_agents": detected_agents,
+            "snapshot_synced_at": local_generated_at,
+            "fail_mode": cfg.fail_mode,
+        }
+        client = ProbeClient(cfg, home=home)
+        try:
+            resp = client.heartbeat(payload)
+        except ProbeClientError as exc:
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "status_code": exc.status_code,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            return 1
+
+        snapshot_refreshed = False
+        snapshot_refresh_error: str | None = None
+        policy_count = len(snap.get("policies") or []) if isinstance(snap, dict) else 0
+        policies_updated_at = resp.get("policies_updated_at")
+        if _is_newer_iso(policies_updated_at, local_generated_at):
+            try:
+                new_snap = client.fetch_snapshot()
+                snapshot_refreshed = True
+                policy_count = len(new_snap.get("policies") or [])
+            except ProbeClientError as exc:
+                snapshot_refresh_error = str(exc)
+
+        out = dict(resp)
+        out["device_id"] = cfg.device_id
+        out["hook_installed"] = hook_installed
+        out["watch_running"] = bool(args.watch_running)
+        out["detected_agents"] = detected_agents
+        out["snapshot_refreshed"] = snapshot_refreshed
+        out["policy_count"] = policy_count
+        if snapshot_refresh_error is not None:
+            out["snapshot_refresh_error"] = snapshot_refresh_error
+        _print_json(out)
+        return 0
+
+    if args.command == "logout":
+        cfg = load_config(home=home)
+        server_revoked = False
+        server_error: str | None = None
+        token_id: str | None = None
+        if cfg.token:
+            client = ProbeClient(cfg, home=home)
+            try:
+                resp = client.logout()
+                server_revoked = bool(resp.get("revoked", True))
+                token_id = resp.get("token_id")
+            except ProbeClientError as exc:
+                server_error = str(exc)
+
+        cfg.token = ""
+        cfg.actor_id = ""
+        saved_path = save_config(cfg, home=home)
+        _print_json(
+            {
+                "ok": True,
+                "config_path": str(saved_path),
+                "server_url": cfg.server_url,
+                "device_id": cfg.device_id,
+                "server_revoked": server_revoked,
+                "token_id": token_id,
+                "server_error": server_error,
             }
         )
         return 0
@@ -335,6 +685,10 @@ def main(argv: list[str] | None = None) -> int:
                 "config_exists": config_path(home).is_file(),
                 "server_url": cfg.server_url,
                 "has_token": bool(cfg.token),
+                "device_id": cfg.device_id,
+                "actor_id": cfg.actor_id,
+                "label": cfg.label,
+                "hostname": socket.gethostname(),
                 "fail_mode": cfg.fail_mode,
                 "sources": cfg.sources,
                 "timeout_s": cfg.timeout_s,
@@ -401,6 +755,9 @@ def main(argv: list[str] | None = None) -> int:
                     redact=not args.no_redact,
                 )
                 _print_json(result)
+                if result.get("auth_error"):
+                    # 凭证失效 / 设备被隔离：进程自行退出（退出码 3），由托管方提示重新登录或联系管理员
+                    return WATCH_EXIT_AUTH_ERROR
                 if args.once:
                     return 0 if result["ok"] else 1
                 time.sleep(interval)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,9 @@ class ProbeConfig:
     fail_mode: str = DEFAULT_FAIL_MODE
     sources: list[str] = field(default_factory=lambda: list(DEFAULT_SOURCES))
     timeout_s: float = DEFAULT_TIMEOUT_S
+    device_id: str = ""
+    actor_id: str = ""
+    label: str = ""
 
     def __post_init__(self) -> None:
         self.server_url = str(self.server_url or DEFAULT_SERVER_URL).strip().rstrip("/")
@@ -72,6 +76,9 @@ class ProbeConfig:
         self.timeout_s = float(self.timeout_s)
         if self.timeout_s <= 0:
             raise ValueError(f"timeout_s must be > 0, got {self.timeout_s}")
+        self.device_id = str(self.device_id or "").strip()
+        self.actor_id = str(self.actor_id or "").strip()
+        self.label = str(self.label or "").strip()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +87,9 @@ class ProbeConfig:
             "fail_mode": self.fail_mode,
             "sources": list(self.sources),
             "timeout_s": self.timeout_s,
+            "device_id": self.device_id,
+            "actor_id": self.actor_id,
+            "label": self.label,
         }
 
     @classmethod
@@ -92,6 +102,9 @@ class ProbeConfig:
             fail_mode=data.get("fail_mode", DEFAULT_FAIL_MODE),
             sources=data.get("sources") or list(DEFAULT_SOURCES),
             timeout_s=data.get("timeout_s", DEFAULT_TIMEOUT_S),
+            device_id=data.get("device_id") or "",
+            actor_id=data.get("actor_id") or "",
+            label=data.get("label") or "",
         )
 
 
@@ -144,9 +157,24 @@ def save_config(
     *,
     home: Path | str | None = None,
 ) -> Path:
-    """原子保存探测器配置（在 POSIX 系统上设为 0600 保护 token）。"""
+    """原子保存探测器配置（在 POSIX 系统上设为 0600 保护 token）。若 device_id 为空则自动生成 UUIDv4。"""
+    if not config.device_id:
+        config.device_id = str(uuid.uuid4())
     target = Path(path).expanduser().resolve() if path is not None else config_path(home)
     return _atomic_write_json(target, config.to_dict(), mode=0o600)
+
+
+def ensure_device_id(
+    config: ProbeConfig,
+    *,
+    home: Path | str | None = None,
+    path: Path | str | None = None,
+) -> str:
+    """确保配置拥有稳定的 device_id（UUIDv4）；若原本为空则生成并持久化保存。"""
+    if not config.device_id:
+        config.device_id = str(uuid.uuid4())
+        save_config(config, path=path, home=home)
+    return config.device_id
 
 
 def load_snapshot(home: Path | str | None = None) -> dict[str, Any] | None:

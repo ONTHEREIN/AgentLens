@@ -251,3 +251,45 @@ class ProbeClient:
     def push_trace(self, trace_dict: dict[str, Any]) -> dict[str, Any]:
         """推送单条 Trace 到 POST /api/ingest/trace（携带 X-Probe-Token）。"""
         return self._request_json("POST", "/api/ingest/trace", trace_dict)
+
+    def enroll(
+        self,
+        username: str,
+        password: str,
+        *,
+        target_actor_id: str = "",
+        device_id: str = "",
+        hostname: str = "",
+        label: str = "",
+        os_platform: str = "",
+        app_version: str = "",
+    ) -> dict[str, Any]:
+        """调用 POST /api/probe/enroll 完成设备登录绑定；若返回 snapshot 则落盘缓存。"""
+        payload = {
+            "username": username,
+            "password": password,
+            "target_actor_id": target_actor_id,
+            "device_id": device_id or self.config.device_id,
+            "hostname": hostname,
+            "label": label or self.config.label,
+            "os_platform": os_platform,
+            "app_version": app_version,
+        }
+        data = self._request_json(
+            "POST",
+            "/api/probe/enroll",
+            payload,
+            include_token=False,
+        )
+        snapshot = data.get("snapshot")
+        if isinstance(snapshot, dict):
+            save_snapshot(snapshot, home=self.home)
+        return data
+
+    def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """调用 POST /api/probe/heartbeat 上报设备运行态（携带 X-Probe-Token）。"""
+        return self._request_json("POST", "/api/probe/heartbeat", payload)
+
+    def logout(self) -> dict[str, Any]:
+        """调用 POST /api/probe/logout 主动解绑并吊销当前设备 Token。"""
+        return self._request_json("POST", "/api/probe/logout", {})
