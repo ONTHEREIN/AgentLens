@@ -113,6 +113,7 @@ from agentlens.policy.semantic import (  # noqa: E402
 )
 from agentlens.policy.session_review import SessionReviewEngine, SessionReviewWorker  # noqa: E402
 from agentlens.policy.synthesizer import RuleSynthesizer  # noqa: E402
+from agentlens.probe.dashboard import VALID_RANGES as PROBE_DASHBOARD_RANGES, build_fleet_dashboard  # noqa: E402
 from agentlens.redteam import (  # noqa: E402
     DEFAULT_SCENARIOS_DIR,
     RedTeamAttacker,
@@ -295,6 +296,46 @@ ACTIVE_JOB_STATUSES = ("queued", "running")
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _as_bool(value: object) -> bool:
+    """把请求里的布尔 / 数字 / 字符串统一成 bool（`bool("false")` 会被误判为 True）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+# 终端看板要全量重读线上对话，输入未变时在这段时间内直接复用上一次的结果
+FLEET_DASHBOARD_TTL_S = 5.0
+
+
+def _fleet_inputs_fingerprint(live_chats_dir: Path, alerts_path: Path, probe_tokens: list[dict]) -> tuple:
+    """看板输入的指纹：线上对话与告警文件的 (名称, 大小, 修改时间)，加上设备凭证的当前状态。"""
+    files: list[tuple[str, int, int]] = []
+    for path in (live_chats_dir.glob("*.jsonl") if live_chats_dir.is_dir() else ()):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        files.append((path.name, stat.st_size, stat.st_mtime_ns))
+    try:
+        alerts_stat = alerts_path.stat()
+        files.append((alerts_path.name, alerts_stat.st_size, alerts_stat.st_mtime_ns))
+    except OSError:
+        pass
+    token_state = tuple(
+        (
+            str(tok.get("token_id") or ""),
+            str(tok.get("status") or ""),
+            str(tok.get("last_seen_at") or ""),
+            bool(tok.get("hook_installed")),
+            bool(tok.get("watch_running")),
+        )
+        for tok in probe_tokens
+    )
+    return (tuple(sorted(files)), token_state)
 
 
 def defect_catalog() -> list[dict]:
@@ -1916,6 +1957,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self._evalguard_hash = evalguard.policy_set_hash(
             self.policy_store.list_policies(enabled_only=True)
         )
+        self._fleet_dashboard_cache: dict[str, tuple[tuple, float, dict]] = {}
         effective_loops_dir = self.loops_dir if self.loops_dir is not None else (policy_root / "reviews" / "loops")
         self.policy_loop = PolicyLoopEngine(
             policy_store=self.policy_store,
@@ -2257,6 +2299,52 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         )
         worker.start()
         return job, 202
+
+    def policies_updated_at(self) -> str:
+        """返回 policies/*.yaml 最近修改时间的 UTC ISO 字符串；无策略文件时返回空串。"""
+        policies_dir = self.policy_store.policies_dir
+        if not policies_dir.is_dir():
+            return ""
+        latest_mtime: float | None = None
+        for path in policies_dir.glob("*.yaml"):
+            if not path.is_file():
+                continue
+            try:
+                mt = path.stat().st_mtime
+            except OSError:
+                continue
+            if latest_mtime is None or mt > latest_mtime:
+                latest_mtime = mt
+        if latest_mtime is None:
+            return ""
+        return (
+            datetime.fromtimestamp(latest_mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+    def fleet_dashboard(self, range_key: str) -> dict:
+        """构建终端看板数据；输入指纹未变时 `FLEET_DASHBOARD_TTL_S` 内复用上一次结果。"""
+        live_dir = session_ingest.live_chats_dir(self.registry.root)
+        tokens = self.auth.list_probe_tokens()
+        fingerprint = _fleet_inputs_fingerprint(live_dir, self.alerts.alerts_path, tokens)
+        cached = self._fleet_dashboard_cache.get(range_key)
+        now_monotonic = time.monotonic()
+        if (
+            cached is not None
+            and cached[0] == fingerprint
+            and now_monotonic - cached[1] < FLEET_DASHBOARD_TTL_S
+        ):
+            return cached[2]
+        dashboard = build_fleet_dashboard(
+            tokens,
+            live_chats_dir=live_dir,
+            alerts=self.alerts.list_alerts(limit=None),
+            range_key=range_key,
+        )
+        self._fleet_dashboard_cache[range_key] = (fingerprint, now_monotonic, dashboard)
+        return dashboard
 
     def reload_policies(self) -> None:
         """热重载策略引擎并同步代理网关引用。"""
@@ -2818,6 +2906,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         source: str = "probe",
         dedup: bool = True,
         history: list[dict] | None = None,
+        token_id: str = "",
+        device_id: str = "",
         _existing_pairs: set[tuple[str, str]] | None = None,
     ) -> list[str]:
         """对单条 Trace 执行同步策略评估（pre_input / pre_tool / post_output），写脱敏告警、执行封禁并打标 meta。"""
@@ -2825,6 +2915,9 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         if actor_id:
             meta["actor_id"] = actor_id
         effective_actor = str(actor_id or meta.get("actor_id") or "")
+        probe_meta = meta.get("probe") if isinstance(meta.get("probe"), dict) else {}
+        effective_token_id = str(token_id or probe_meta.get("token_id") or "")
+        effective_device_id = str(device_id or probe_meta.get("device_id") or "")
 
         agent_id = str(trace_dict.get("adapter") or "external")
         session_id = str(trace_dict.get("conversation_id") or trace_dict.get("case_id") or "")
@@ -2934,6 +3027,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                     redacted_summary=summary,
                     raw_payload=raw_payload,
                     extra_keywords=match.matched_keywords,
+                    token_id=effective_token_id,
+                    device_id=effective_device_id,
                 )
                 alert_ids.append(alert_rec["alert_id"])
                 if trace_id:
@@ -2988,6 +3083,8 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                     redacted_summary=summary,
                     raw_payload=raw_payload,
                     extra_keywords=match.matched_keywords,
+                    token_id=effective_token_id,
+                    device_id=effective_device_id,
                 )
                 alert_ids.append(alert_rec["alert_id"])
                 if trace_id:
@@ -3625,6 +3722,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 "kind": "probe_token",
                 "actor_id": tok["actor_id"],
                 "token_id": tok["token_id"],
+                "device_id": str(tok.get("device_id") or ""),
+                "hostname": str(tok.get("hostname") or ""),
                 "token": tok,
             }
         user = self._current_user()
@@ -3635,6 +3734,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "kind": "user",
             "actor_id": user["username"],
             "token_id": "",
+            "device_id": "",
+            "hostname": "",
             "user": user,
         }
 
@@ -4034,18 +4135,40 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             has_error=has_error,
         )
 
-    def _scan_ingested_trace(self, trace_dict: dict, actor_id: str) -> list[str]:
+    def _scan_ingested_trace(
+        self,
+        trace_dict: dict,
+        actor_id: str,
+        *,
+        token_id: str = "",
+        device_id: str = "",
+    ) -> list[str]:
         """用 policy_engine 扫描上报 trace 的 input、每个 tool_call span 与 output，写脱敏告警并打标 meta。"""
-        return self.server.scan_trace_dict(trace_dict, actor_id=actor_id, source="probe", dedup=True)
+        return self.server.scan_trace_dict(
+            trace_dict,
+            actor_id=actor_id,
+            source="probe",
+            dedup=True,
+            token_id=token_id,
+            device_id=device_id,
+        )
 
     def _handle_ingest_trace(self) -> None:
         raw_probe_token = (self.headers.get("X-Probe-Token") or "").strip()
         bound_actor_id = ""
+        bound_token_id = ""
+        bound_device_id = ""
+        bound_hostname = ""
+        is_probe = False
         if raw_probe_token:
             identity = self._authenticate_probe_or_user(required_scope="probe")
             if identity is None:
                 return
+            is_probe = True
             bound_actor_id = str(identity["actor_id"])
+            bound_token_id = str(identity.get("token_id") or "")
+            bound_device_id = str(identity.get("device_id") or "")
+            bound_hostname = str(identity.get("hostname") or "")
         else:
             if not self._check_mcp_access():
                 return
@@ -4055,7 +4178,24 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             return
         try:
             trace_dict = self._normalize_ingest_trace_payload(payload)
-            alert_ids = self._scan_ingested_trace(trace_dict, bound_actor_id)
+            eff_device_id = bound_device_id
+            if is_probe:
+                meta = trace_dict.setdefault("meta", {})
+                existing_probe = meta.get("probe") if isinstance(meta.get("probe"), dict) else {}
+                eff_device_id = bound_device_id or str(existing_probe.get("device_id") or "")
+                eff_hostname = bound_hostname or str(existing_probe.get("hostname") or "")
+                meta["probe"] = {
+                    "actor_id": bound_actor_id,
+                    "token_id": bound_token_id,
+                    "device_id": eff_device_id,
+                    "hostname": eff_hostname,
+                }
+            alert_ids = self._scan_ingested_trace(
+                trace_dict,
+                bound_actor_id,
+                token_id=bound_token_id,
+                device_id=eff_device_id,
+            )
             res = session_ingest.ingest_external_turn(
                 trace_dict,
                 root=self.server.registry.root,
@@ -4555,6 +4695,16 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             query = parse_qs(url.query)
             actor_filter = ((query.get("actor_id") or [""])[0] or "").strip() or None
             self._send_json({"tokens": self.server.auth.list_probe_tokens(actor_id=actor_filter)})
+            return
+        if path == "/api/probe/dashboard":
+            if self._require_role("admin") is None:
+                return
+            query = parse_qs(url.query)
+            range_key = ((query.get("range") or ["7d"])[0] or "7d").strip().lower()
+            if range_key not in PROBE_DASHBOARD_RANGES:
+                self._send_error_json("range 必须是 24h、7d 或 30d", 400)
+                return
+            self._send_json(self.server.fleet_dashboard(range_key))
             return
         if path == "/api/users":
             if self._require_role("admin") is None:
@@ -5397,6 +5547,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         alert_pin_route = re.fullmatch(r"/api/alerts/([^/]+)/pin", path)
         arb_review_route = re.fullmatch(r"/api/arbitrations/([^/]+)/review", path)
         webhook_test_route = re.fullmatch(r"/api/webhooks/([^/]+)/test", path)
+        probe_token_quarantine_route = re.fullmatch(r"/api/probe-tokens/([^/]+)/quarantine", path)
+        probe_token_unquarantine_route = re.fullmatch(r"/api/probe-tokens/([^/]+)/unquarantine", path)
         loop_advance_route = re.fullmatch(r"/api/loops/([^/]+)/advance", path)
         loop_approve_route = re.fullmatch(r"/api/loops/([^/]+)/approve", path)
         chat_eval_route = re.fullmatch(r"/api/chats/([^/]+)/evaluate", path)
@@ -5434,6 +5586,9 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "/api/enforcement/unblock",
             "/api/webhooks",
             "/api/probe-tokens",
+            "/api/probe/enroll",
+            "/api/probe/heartbeat",
+            "/api/probe/logout",
             "/api/loops/policy",
             "/api/redteam/runs",
             "/api/redteam/scenarios",
@@ -5461,6 +5616,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             and not alert_pin_route
             and not arb_review_route
             and not webhook_test_route
+            and not probe_token_quarantine_route
+            and not probe_token_unquarantine_route
             and not loop_advance_route
             and not loop_approve_route
             and not loop_synth_route
@@ -5540,6 +5697,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             or policy_rollback_route
             or policy_intent_enable_route
             or webhook_test_route
+            or probe_token_quarantine_route
+            or probe_token_unquarantine_route
             or loop_approve_route
         ):
             user = self._require_role("admin")
@@ -6563,7 +6722,24 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                     "restored_tokens": restored_tokens,
                 })
                 return
-            self._send_error_json("target_type 必须是 session 或 actor", 400)
+            if target_type == "token":
+                tid = str(payload.get("target_id") or payload.get("token_id") or "").strip()
+                if not tid:
+                    self._send_error_json("缺少 target_id / token_id", 400)
+                    return
+                released = self.server.enforcement.release_token_quarantine(
+                    tid, operator=operator, reason=reason_val
+                )
+                restored_token = self.server.auth.unquarantine_probe_token(tid)
+                self._send_json({
+                    "ok": True,
+                    "target_type": "token",
+                    "target_id": tid,
+                    "released": released,
+                    "restored_token": restored_token,
+                })
+                return
+            self._send_error_json("target_type 必须是 session、actor 或 token", 400)
             return
 
         if path == "/api/webhooks":
@@ -6647,6 +6823,192 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_error_json(str(exc), exc.status_code)
                 return
             self._send_json(created, status=201)
+            return
+
+        if probe_token_quarantine_route:
+            assert user is not None
+            tid = unquote(probe_token_quarantine_route.group(1))
+            reason_val = str(payload.get("reason") or "").strip()
+            updated_tok = self.server.auth.quarantine_probe_token(tid, reason=reason_val)
+            if updated_tok is None:
+                self._send_error_json("Probe Token 不存在", 404)
+                return
+            self.server.enforcement.quarantine_token(
+                tid,
+                reason=reason_val,
+                operator=user["username"],
+            )
+            self._send_json({"ok": True, "token": updated_tok})
+            return
+
+        if probe_token_unquarantine_route:
+            assert user is not None
+            tid = unquote(probe_token_unquarantine_route.group(1))
+            reason_val = str(payload.get("reason") or "").strip()
+            updated_tok = self.server.auth.unquarantine_probe_token(tid)
+            if updated_tok is None:
+                self._send_error_json("Probe Token 不存在", 404)
+                return
+            self.server.enforcement.release_token_quarantine(
+                tid,
+                operator=user["username"],
+                reason=reason_val,
+            )
+            self._send_json({"ok": True, "token": updated_tok})
+            return
+
+        if path == "/api/probe/enroll":
+            raw_username = str(payload.get("username") or "").strip().lower()
+            rate_key = f"probe_enroll|{self._client_ip()}|{raw_username}"
+            allowed, retry_after = self.server.login_limiter.check(rate_key)
+            if not allowed:
+                self._send_json(
+                    {"error": f"登录尝试过于频繁，请 {retry_after} 秒后再试"},
+                    status=429,
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
+                return
+            try:
+                logged_in = self.server.auth.authenticate(
+                    str(payload.get("username") or ""),
+                    str(payload.get("password") or ""),
+                )
+            except AuthError as exc:
+                if exc.status_code == 401:
+                    self.server.login_limiter.record_failure(rate_key)
+                self._send_error_json(str(exc), exc.status_code)
+                return
+            self.server.login_limiter.reset(rate_key)
+
+            req_target = str(payload.get("target_actor_id") or "").strip()
+            if logged_in["role"] != "admin" and req_target and req_target != logged_in["username"]:
+                self._send_error_json("非管理员账号不能为其他归属人代绑设备", 403)
+                return
+            actor_id = req_target if (logged_in["role"] == "admin" and req_target) else logged_in["username"]
+
+            # 主体被策略或管理员隔离时，不能靠重新绑定换来一枚新的可用凭证
+            if self.server.enforcement.is_actor_quarantined(actor_id):
+                self._send_error_json("该归属人已被安全隔离，禁止绑定设备", 403)
+                return
+
+            try:
+                enrolled = self.server.auth.enroll_probe_device(
+                    actor_id,
+                    device_id=str(payload.get("device_id") or "").strip(),
+                    hostname=str(payload.get("hostname") or "").strip(),
+                    label=str(payload.get("label") or "").strip(),
+                    os_platform=str(payload.get("os_platform") or "").strip(),
+                    app_version=str(payload.get("app_version") or "").strip(),
+                    created_by=logged_in["username"],
+                )
+            except AuthError as exc:
+                self._send_error_json(str(exc), exc.status_code)
+                return
+
+            self._send_json(
+                {
+                    "token": enrolled["token"],
+                    "token_id": enrolled["token_id"],
+                    "actor_id": enrolled["actor_id"],
+                    "device_id": enrolled.get("device_id") or "",
+                    "hostname": enrolled.get("hostname") or "",
+                    "label": enrolled.get("label") or "",
+                    "scope": enrolled["scope"],
+                    "status": enrolled["status"],
+                    "snapshot": self.server.policy_store.export_deterministic_snapshot(),
+                    "policies_updated_at": self.server.policies_updated_at(),
+                },
+                status=201,
+            )
+            return
+
+        if path == "/api/probe/heartbeat":
+            raw_token = (self.headers.get("X-Probe-Token") or "").strip()
+            if not raw_token:
+                self._send_error_json("缺少 X-Probe-Token", 401)
+                return
+            tok = self.server.auth.inspect_probe_token(raw_token)
+            if tok is None or tok["status"] == "revoked":
+                self._send_error_json("无效或已吊销的 Probe Token", 401)
+                return
+            if tok["status"] == "quarantined":
+                self._send_json(
+                    {
+                        "error": "该 Probe Token 已被安全隔离",
+                        "status": "quarantined",
+                        "reason": tok.get("quarantine_reason") or "",
+                    },
+                    status=403,
+                )
+                return
+            authed = self.server.auth.authenticate_probe_token(raw_token, required_scope="probe")
+            if authed is None:
+                self._send_error_json("Probe Token 权限范围不足", 403)
+                return
+            q_rec = self.server.enforcement.get_active_actor_quarantine(
+                authed["actor_id"], token_id=authed["token_id"]
+            )
+            if q_rec is not None:
+                self._send_json(
+                    {
+                        "error": "该设备或主体已被安全隔离",
+                        "status": "quarantined",
+                        "reason": q_rec.get("reason") or "",
+                    },
+                    status=403,
+                )
+                return
+
+            hb_kwargs: dict[str, object] = {}
+            # device_id 以绑定时的记录为准：只有当初没登记时才允许心跳补全，之后不再被客户端改写
+            if not authed.get("device_id") and str(payload.get("device_id") or "").strip():
+                hb_kwargs["device_id"] = str(payload["device_id"]).strip()
+            for str_key in ("hostname", "os_platform", "app_version", "snapshot_synced_at"):
+                if str_key in payload and payload[str_key] is not None:
+                    hb_kwargs[str_key] = str(payload[str_key]).strip()
+            for bool_key in ("hook_installed", "watch_running"):
+                if bool_key in payload and payload[bool_key] is not None:
+                    hb_kwargs[bool_key] = _as_bool(payload[bool_key])
+            for list_key in ("active_sources", "detected_agents"):
+                if list_key in payload and isinstance(payload[list_key], list):
+                    hb_kwargs[list_key] = [str(x).strip() for x in payload[list_key] if str(x).strip()]
+            if "fail_mode" in payload and payload["fail_mode"] is not None:
+                fm = str(payload["fail_mode"]).strip()
+                if fm and fm not in ("local-cache", "fail-open", "fail-closed"):
+                    self._send_error_json("fail_mode 必须是 local-cache、fail-open 或 fail-closed", 400)
+                    return
+                if fm:
+                    hb_kwargs["fail_mode"] = fm
+
+            updated = self.server.auth.update_probe_heartbeat(authed["token_id"], **hb_kwargs)
+            if updated is None:
+                self._send_error_json("Probe Token 不存在或已失效", 401)
+                return
+            self._send_json({
+                "ok": True,
+                "status": updated["status"],
+                "server_time": _now_iso(),
+                "policies_updated_at": self.server.policies_updated_at(),
+                "token_id": updated["token_id"],
+                "actor_id": updated["actor_id"],
+            })
+            return
+
+        if path == "/api/probe/logout":
+            raw_token = (self.headers.get("X-Probe-Token") or "").strip()
+            if not raw_token:
+                self._send_error_json("缺少 X-Probe-Token", 401)
+                return
+            tok = self.server.auth.inspect_probe_token(raw_token)
+            if tok is None:
+                self._send_error_json("无效的 Probe Token", 401)
+                return
+            self.server.auth.revoke_probe_token(tok["token_id"])
+            self._send_json({
+                "ok": True,
+                "revoked": True,
+                "token_id": tok["token_id"],
+            })
             return
 
         if path == "/api/mcp/install":
