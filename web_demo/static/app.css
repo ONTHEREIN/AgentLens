@@ -3737,3 +3737,39 @@ a.al-session-title:hover { text-decoration: underline; }
   .al-queue-time { margin-left: 0; }
   .al-queue-ops { width: 100%; }
 }
+
+/* 桌面端局域网探针接入卡片 */
+.set-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  padding: 16px 18px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  box-shadow: var(--shadow-sm);
+}
+.set-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.set-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--fg);
+}
+.set-card-sub {
+  font-size: var(--fs-sm);
+  color: var(--fg-muted);
+  margin-top: 3px;
+  line-height: 1.5;
+}
