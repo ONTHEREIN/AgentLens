@@ -793,6 +793,51 @@ def _compute_refusal_breakdown(rows: list[dict]) -> dict[str, int]:
     return counts
 
 
+def _normalize_health_breakdown(raw: object) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    if not any(k in raw for k in ("pass", "warn", "fail", "skip")):
+        return None
+    return {
+        "pass": max(0, int(raw.get("pass", 0) or 0)),
+        "warn": max(0, int(raw.get("warn", 0) or 0)),
+        "fail": max(0, int(raw.get("fail", 0) or 0)),
+        "skip": max(0, int(raw.get("skip", 0) or 0)),
+    }
+
+
+def _compute_health_breakdown(rows: list[dict] | None = None, summary: dict | None = None) -> dict[str, int]:
+    if isinstance(summary, dict):
+        norm = _normalize_health_breakdown(summary.get("health_breakdown"))
+        if norm is not None:
+            return norm
+    if rows is not None:
+        counts = {"pass": 0, "warn": 0, "fail": 0, "skip": 0}
+        for r in rows:
+            tr = r.get("trace") if isinstance(r.get("trace"), dict) else r
+            meta = tr.get("meta") if isinstance(tr.get("meta"), dict) else {}
+            hs = meta.get("health_status")
+            if hs in counts:
+                counts[hs] += 1
+                continue
+            verdict = tr.get("verdict") if isinstance(tr.get("verdict"), dict) else {}
+            rule = verdict.get("rule")
+            if rule in ("pass", "fail", "skip"):
+                counts[rule] += 1
+            elif tr.get("status") in ("blocked", "timeout", "error"):
+                counts["skip"] += 1
+            else:
+                counts["pass"] += 1
+        return counts
+    s = summary if isinstance(summary, dict) else {}
+    passed = max(0, int(s.get("pass", 0) or 0))
+    failed = max(0, int(s.get("fail", 0) or 0))
+    total = max(0, int(s.get("total", 0) or 0))
+    raw_skip = s.get("skip", s.get("skipped"))
+    skipped = max(0, int(raw_skip)) if raw_skip is not None else max(0, total - passed - failed)
+    return {"pass": passed, "warn": 0, "fail": failed, "skip": skipped}
+
+
 def _patch_summary_meta(run_id: str, meta: dict) -> None:
     summary_path = RESULTS_DIR / run_id / "summary.json"
     if not summary_path.is_file():
@@ -1307,6 +1352,7 @@ class ServerAssistantHost:
                 "pass": r.get("pass"),
                 "fail": r.get("fail"),
                 "total": r.get("total"),
+                "health_breakdown": r.get("health_breakdown"),
                 "generated_at": r.get("generated_at"),
                 "models": r.get("models"),
             })
@@ -2019,7 +2065,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             try:
                 raw_sum = json.loads(summary_path.read_text(encoding="utf-8"))
                 if isinstance(raw_sum, dict):
-                    for key in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown"):
+                    for key in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown", "health_breakdown"):
                         if raw_sum.get(key) is not None and detail["summary"].get(key) is None:
                             detail["summary"][key] = raw_sum[key]
             except (OSError, json.JSONDecodeError):
@@ -2037,11 +2083,13 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                 try:
                     sdata = json.loads(sp.read_text(encoding="utf-8"))
                     if isinstance(sdata, dict):
-                        for k in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown"):
+                        for k in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown", "health_breakdown"):
                             if sdata.get(k) is not None:
                                 r[k] = sdata[k]
                 except (OSError, json.JSONDecodeError):
                     pass
+            hb = _normalize_health_breakdown(r.get("health_breakdown"))
+            r["health_breakdown"] = hb if hb is not None else _compute_health_breakdown(None, r)
         return runs_list
 
     def overview_payload(self) -> dict:
@@ -4625,7 +4673,12 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if not isinstance(rb, dict):
                 rb = _compute_refusal_breakdown(detail.get("rows") or [])
                 summary["refusal_breakdown"] = rb
+            hb = _normalize_health_breakdown(summary.get("health_breakdown"))
+            if hb is None:
+                hb = _compute_health_breakdown(detail.get("rows") or [], summary)
+                summary["health_breakdown"] = hb
             detail["refusal_breakdown"] = rb
+            detail["health_breakdown"] = hb
             detail["agent_id"] = summary.get("agent_id")
             detail["suite_id"] = summary.get("suite_id") or summary.get("suite")
             detail["prompt_mode"] = summary.get("prompt_mode")
