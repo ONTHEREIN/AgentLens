@@ -409,6 +409,9 @@ def _heartbeat_summary(hb: dict[str, Any]) -> dict[str, Any]:
     }
     if hb.get("status_code") is not None:
         summary["status_code"] = hb.get("status_code")
+    response = hb.get("response")
+    if isinstance(response, dict) and response.get("server_time"):
+        summary["server_time"] = response.get("server_time")
     return summary
 
 
