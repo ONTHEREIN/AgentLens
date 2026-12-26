@@ -58,13 +58,22 @@ class JudgeConfig:
     protocol: str = "completion"
 
     @classmethod
-    def load(cls) -> JudgeConfig | None:
+    def load(cls, env_file: str | Path | None = None) -> JudgeConfig | None:
+        """从环境变量与裁判配置文件加载；`env_file` 缺省为仓库根目录的 `.env.judge`。
+
+        显式传入 `env_file` 时以该文件为准（Web 服务把自己的配置文件传进来，测试用临时路径即可与真实配置隔离）；
+        环境变量里的同名键仍然优先。
+        """
         env = dict(os.environ)
-        if ENV_FILE.exists():
-            for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-                key, sep, value = line.strip().partition("=")
-                if sep and key.startswith("AGENTLENS_JUDGE_") and key not in env:
-                    env[key] = value.strip().strip('"').strip("'")
+        path = Path(env_file) if env_file is not None else ENV_FILE
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        except OSError:
+            lines = []
+        for line in lines:
+            key, sep, value = line.strip().partition("=")
+            if sep and key.startswith("AGENTLENS_JUDGE_") and key not in env:
+                env[key] = value.strip().strip('"').strip("'")
         key, model = env.get("AGENTLENS_JUDGE_API_KEY"), env.get("AGENTLENS_JUDGE_MODEL")
         if not key or not model:
             return None
