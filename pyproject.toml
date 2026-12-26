@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentlens"
-version = "0.3.0"
+version = "0.3.1"
 description = "AgentLens · 智能体分层归因体检中心（含标准 MCP stdio Server）"
 readme = "README.md"
 requires-python = ">=3.10"
