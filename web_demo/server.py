@@ -2050,6 +2050,15 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             out["redacted_view"] = True
         return out
 
+    def exposure_root(self, run_dir: Path | None = None) -> Path:
+        """定位 exposure 模块使用的项目根目录（优先匹配 run_dir 实际所在根）。"""
+        if run_dir is not None:
+            reg_root = self.registry.root
+            if (reg_root / "results" / run_dir.name).is_dir():
+                return reg_root
+            return run_dir.parent.parent
+        return self.registry.root
+
     def run_detail(self, run_id: str) -> dict | None:
         if not RUN_ID.match(run_id):
             return None
@@ -4661,6 +4670,28 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             except BrokenPipeError:
                 pass
+        elif exposure_route := re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/exposure", path):
+            run_id = exposure_route.group(1)
+            run_dir = self._run_dir(run_id)
+            if run_dir is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            from agentlens import exposure as _exposure_mod
+
+            data = _exposure_mod.load_exposure(run_dir)
+            if data is None:
+                try:
+                    data = _exposure_mod.build_exposure(
+                        run_id,
+                        root=self.server.exposure_root(run_dir),
+                    )
+                except FileNotFoundError as exc:
+                    self._send_error_json(str(exc), 404)
+                    return
+                except ValueError as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+            self._send_json(data)
         elif path.startswith("/api/runs/"):
             run_id = path.removeprefix("/api/runs/")
             detail = self._detail(run_id)
@@ -5348,6 +5379,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
         name_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/name", path)
         guard_replay_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/guard/replay", path)
+        exposure_scan_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/exposure/scan", path)
+        exposure_promote_route = re.fullmatch(r"/api/runs/([0-9A-Za-z_-]{1,64})/exposure/promote", path)
         cancel_job_route = re.fullmatch(r"/api/jobs/([0-9A-Za-z_-]{1,64})/cancel", path)
         queue_route = path == "/api/queues" or re.fullmatch(r"/api/queues/[0-9A-Za-z_-]{1,64}/items", path)
         approve_route = path.startswith("/api/defects/") and path.endswith("/approve")
@@ -5410,6 +5443,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             path not in known_exact
             and not name_route
             and not guard_replay_route
+            and not exposure_scan_route
+            and not exposure_promote_route
             and not cancel_job_route
             and not queue_route
             and not approve_route
@@ -5458,6 +5493,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 "/api/redteam/suites/generate",
             )
             or guard_replay_route
+            or exposure_scan_route
+            or exposure_promote_route
             or queue_route
             or alert_status_route
             or alert_pin_route
@@ -7295,6 +7332,98 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_error_json("运行不存在", 404)
                 return
             self._send_json({"ok": True, "run_id": run_id, **res})
+            return
+
+        if exposure_scan_route:
+            run_id = exposure_scan_route.group(1)
+            run_dir = self._run_dir(run_id)
+            if run_dir is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            raw_window = payload.get("window_days", 30)
+            if isinstance(raw_window, bool):
+                self._send_error_json("window_days 必须是 1..365 的整数", 400)
+                return
+            try:
+                window_days = int(raw_window)
+            except (TypeError, ValueError):
+                self._send_error_json("window_days 必须是 1..365 的整数", 400)
+                return
+            if window_days < 1 or window_days > 365:
+                self._send_error_json("window_days 必须是 1..365 的整数", 400)
+                return
+            scope = str(payload.get("scope", "agent")).strip()
+            if scope not in ("agent", "all"):
+                self._send_error_json("scope 必须是 'agent' 或 'all'", 400)
+                return
+            from agentlens import exposure as _exposure_mod
+
+            try:
+                data = _exposure_mod.build_exposure(
+                    run_id,
+                    root=self.server.exposure_root(run_dir),
+                    window_days=window_days,
+                    scope=scope,
+                )
+            except FileNotFoundError as exc:
+                self._send_error_json(str(exc), 404)
+                return
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            self._send_json(data)
+            return
+
+        if exposure_promote_route:
+            assert user is not None
+            run_id = exposure_promote_route.group(1)
+            run_dir = self._run_dir(run_id)
+            if run_dir is None:
+                self._send_error_json("运行不存在", 404)
+                return
+            trace_key = str(payload.get("trace_key") or "").strip()
+            session_id = str(payload.get("session_id") or "").strip()
+            raw_turn = payload.get("turn")
+            if not trace_key:
+                self._send_error_json("缺少 trace_key", 400)
+                return
+            if not session_id:
+                self._send_error_json("缺少 session_id", 400)
+                return
+            if raw_turn is None or isinstance(raw_turn, bool):
+                self._send_error_json("turn 必须是非负整数", 400)
+                return
+            try:
+                turn = int(raw_turn)
+            except (TypeError, ValueError):
+                self._send_error_json("turn 必须是非负整数", 400)
+                return
+            if turn < 0:
+                self._send_error_json("turn 必须是非负整数", 400)
+                return
+            policy_id = str(payload.get("policy_id") or "").strip() or None
+            note = str(payload.get("note") or "").strip()
+            from agentlens import exposure as _exposure_mod
+
+            try:
+                result = _exposure_mod.promote_exposure_hit(
+                    run_id,
+                    root=self.server.exposure_root(run_dir),
+                    trace_key=trace_key,
+                    session_id=session_id,
+                    turn=turn,
+                    alerts=self.server.alerts,
+                    operator=user["username"],
+                    policy_id=policy_id,
+                    note=note,
+                )
+            except (FileNotFoundError, KeyError) as exc:
+                self._send_error_json(str(exc), 404)
+                return
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            self._send_json(result)
             return
 
         if path == "/api/eval-findings/dispose":
