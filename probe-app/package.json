@@ -1,6 +1,6 @@
 {
   "name": "agentlens-probe-app",
-  "version": "0.2.0",
+  "version": "0.3.2",
   "private": true,
   "description": "AgentLens Probe 独立轻量终端托盘应用（Tauri v2）",
   "scripts": {
