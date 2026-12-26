@@ -1,6 +1,6 @@
 [package]
 name = "agentlens-desktop"
-version = "0.3.3"
+version = "0.3.4"
 description = "AgentLens Desktop - Layered Root-Cause Diagnostics for AI Agents"
 authors = ["AgentLens"]
 edition = "2021"

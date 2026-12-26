@@ -5,6 +5,6 @@
 
 from .schema import SCHEMA_VERSION, Trace
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 __all__ = ["SCHEMA_VERSION", "Trace", "__version__"]
