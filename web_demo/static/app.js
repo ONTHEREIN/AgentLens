@@ -3052,7 +3052,61 @@
     return pairs.join(", ");
   };
 
+  // 告警中心自动 Loop 轮询：同一时间只保留一个 timer，进入 pAlerts 会重置，最多连续刷新 30 次
+  let alertsPollTimer = null;
+  let alertsPollCount = 0;
+  const ALERT_LOOP_DONE_STATUSES = ["awaiting_approval", "auto_applied", "approved", "rejected", "synthesis_failed", "shadow"];
+  const autoLoopNoteOf = (res) => {
+    const loops = Array.isArray(res?.auto_loops) ? res.auto_loops : [];
+    const ids = loops.map((l) => l?.loop_id).filter(Boolean);
+    return ids.length ? `；已触发自动策略闭环 ${ids.join("、")}（后台合成中）` : "";
+  };
+  // 手动封禁会话：confirmModal 的 body 只接受纯文本，带时长下拉的弹窗改用 openModal 自建 DOM
+  function openBlockSessionModal(sid) {
+    openModal(`<div class="modal-head">封禁会话</div>
+      <div class="modal-body">
+        <div>确认封禁会话 <span class="mono">${esc(sid)}</span>？操作将写入审计日志。</div>
+        <label class="ce-field"><span>封禁时长</span>
+          <select class="select" id="modalBlockTtl">
+            <option value="">永久</option>
+            <option value="3600">1 小时</option>
+            <option value="86400">24 小时</option>
+            <option value="604800">7 天</option>
+          </select>
+        </label>
+        <div class="subtle" style="font-size:var(--fs-xs)">封禁后该会话的后续请求将被拦截；如需提前放行，可在「当前封禁与隔离」面板解封。</div>
+        <div id="blockSessErr" class="ce-err" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close>取消</button>
+        <button type="button" class="btn primary" id="blockSessGo">确认封禁</button>
+      </div>`);
+    $("#blockSessGo").onclick = async (e) => {
+      const goBtn = e.currentTarget;
+      const errEl = $("#blockSessErr");
+      const ttlRaw = $("#modalBlockTtl")?.value || "";
+      const body = { session_id: sid };
+      if (ttlRaw) body.ttl_seconds = Number(ttlRaw);
+      if (errEl) errEl.hidden = true;
+      goBtn.disabled = true;
+      try {
+        await post("/api/enforcement/block", body);
+        closeModal({ confirmed: true });
+        toast(`已封禁会话 ${sid}`);
+        cache.clear();
+        rerender();
+      } catch (err) {
+        const msg = err.message || "封禁失败";
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+        toast(msg);
+        goBtn.disabled = false;
+      }
+    };
+  }
+
   async function pAlerts(view, _parts, q, isStale = () => false) {
+    clearTimeout(alertsPollTimer);
+    alertsPollTimer = null;
     const fSev = q.get("severity") || "";
     const fPol = q.get("policy_id") || "";
     const fStatus = q.get("status") || "";
@@ -3064,15 +3118,21 @@
     if (fStatus) qs.set("status", fStatus);
     if (fAction) qs.set("action", fAction);
 
-    const [alertsRes, allAlertsRes, policiesRes, blocksRes] = await Promise.all([
+    const [alertsRes, allAlertsRes, policiesRes, blocksRes, loopsRes] = await Promise.all([
       api(`/api/alerts${qs.toString() ? `?${qs}` : ""}`),
       qs.toString() ? api("/api/alerts").catch(() => null) : Promise.resolve(null),
       api("/api/policies").catch(() => ({ policies: [] })),
       api("/api/enforcement/blocks").catch(() => ({ sessions: [], actors: [] })),
+      api("/api/loops?kind=policy_tuning").catch(() => ({ loops: [] })),
     ]);
     if (isStale()) return;
 
     const alerts = Array.isArray(alertsRes?.alerts) ? alertsRes.alerts : [];
+    const allLoops = Array.isArray(loopsRes?.loops) ? loopsRes.loops : [];
+    const autoInProgress = allLoops.filter((l) => l && l.auto_trigger && typeof l.auto_trigger === "object" && !Array.isArray(l.auto_trigger) && !ALERT_LOOP_DONE_STATUSES.includes(l.status));
+    const awaitingLoops = allLoops.filter((l) => l && l.status === "awaiting_approval");
+    const autoAppliedLoops = allLoops.filter((l) => l && l.status === "auto_applied");
+    const failedLoops = allLoops.filter((l) => l && l.status === "synthesis_failed" && l.auto_trigger);
     const allForBadge = Array.isArray(allAlertsRes?.alerts) ? allAlertsRes.alerts : alerts;
     syncAlertsBadge(allForBadge);
     const policies = Array.isArray(policiesRes?.policies) ? policiesRes.policies : [];
@@ -3166,6 +3226,26 @@
         const turnsHtml = g.session_id && turns.length
           ? `<div class="al-session-turns"><span class="subtle" style="font-size:var(--fs-xs)">涉及轮次</span>${turns.map((t) => `<a class="al-turn-link" href="${sessionHref(g.session_id, t)}">第 ${t} 轮</a>`).join("")}</div>`
           : "";
+        const sidAttr = esc(g.session_id);
+        const hasDisposed = g.alerts.some((a) => a.status !== "open");
+        const batchBtn = (st, label, cls = "btn sm", extra = "") => `<button type="button" class="${cls}" data-al-session-batch="${sidAttr}" data-st="${st}"${extra}>${label}</button>`;
+        const undoBtn = hasDisposed ? batchBtn("open", "撤销", "btn ghost sm") : "";
+        const sessionActions = !g.session_id || !canReview() ? "" : `<div class="al-session-actions">
+          ${isAdmin()
+            ? `${batchBtn("confirmed_violation", "确认违规并封禁", "btn sm primary", ` data-block="1"`)}
+              <button type="button" class="btn sm" data-al-session-block="${sidAttr}">仅封禁</button>
+              ${batchBtn("false_positive", "整段标记误报")}
+              ${batchBtn("resolved", "整段已解决")}
+              ${undoBtn}`
+            : `${batchBtn("confirmed_violation", "整段确认违规", "btn sm primary")}
+              ${batchBtn("false_positive", "整段标记误报")}
+              ${batchBtn("resolved", "整段已解决")}
+              ${undoBtn}`}
+        </div>`;
+        // 已全部改判为非违规状态（误报 / 已解决 / 撤销）但会话仍在封禁中：手动提示去封禁面板解封
+        const unblockHint = g.blocked && g.alerts.length > 0 && g.alerts.every((a) => a.status !== "open" && a.status !== "confirmed_violation")
+          ? `<div class="al-unblock-hint">会话仍处于封禁状态，如需放行请到当前封禁与隔离面板解封</div>`
+          : "";
         return `<article class="al-session-card sev-border-${esc(g.max_sev)}${g.blocked ? " is-blocked" : ""}">
           <div class="al-session-head">
             <div class="al-session-head-left">
@@ -3182,6 +3262,8 @@
               <button type="button" class="btn ghost sm" data-al-view-flat="${esc(g.alerts[0]?.policy_id || "")}">逐条操作</button>
             </div>
           </div>
+          ${sessionActions}
+          ${unblockHint}
           <div class="al-session-policies">
             ${polList.map((p) => `<span class="al-pol-chip sev-${esc(p.severity)}${p.is_seq ? " is-seq" : ""}">
               <span class="mono">${esc(p.policy_id)}</span>
@@ -3244,6 +3326,7 @@
                 <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="confirmed_violation" ${a.status === "confirmed_violation" ? "disabled" : ""}>确认违规</button>
                 <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="false_positive" ${a.status === "false_positive" ? "disabled" : ""}>标记误报</button>
                 <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="resolved" ${a.status === "resolved" ? "disabled" : ""}>已解决</button>
+                ${a.status !== "open" ? `<button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="open">撤销</button>` : ""}
                 <button type="button" class="btn sm accent-outline" data-al-loop="${esc(a.alert_id)}" data-pol="${esc(a.policy_id)}">发起 Loop</button>
               ` : ""}
               ${isAdmin() ? `<button type="button" class="btn ghost sm" data-al-raw="${esc(a.alert_id)}" title="查看敏感原文（写入审计日志）">查看原文</button>` : ""}
@@ -3253,6 +3336,80 @@
         </tr>`;
         }).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">${qs.toString() ? "当前筛选条件下无告警记录" : "暂无运行时告警记录"}</div>${qs.toString() ? `<a class="btn sm" href="#/alerts">清除筛选</a>` : `<a class="btn sm" href="#/policies">管理检测策略 →</a>`}</div></td></tr>`}
       </tbody></table><div class="t-foot">共 ${alerts.length} 条告警 · 非管理员视图默认脱敏</div></div>`;
+
+    // 待审批 / 待复审策略闭环队列：自动 Loop 进行中 → 待人工审批 → 已自动生效待复审 → 自动合成失败
+    const queueRows = [
+      ...autoInProgress.map((l) => ({ l, kind: "progress" })),
+      ...awaitingLoops.map((l) => ({ l, kind: "awaiting" })),
+      ...autoAppliedLoops.map((l) => ({ l, kind: "auto_applied" })),
+      ...failedLoops.map((l) => ({ l, kind: "failed" })),
+    ];
+    const queuePanelHtml = () => {
+      if (!queueRows.length) return "";
+      const rowsHtml = queueRows.map(({ l, kind }) => {
+        const badge = kind === "progress"
+          ? `<span class="badge solid">自动 Loop 进行中</span>`
+          : kind === "awaiting"
+            ? `<span class="badge warn">待人工审批</span>`
+            : kind === "auto_applied"
+              ? `<span class="badge pass">已自动生效 · 待复审</span>`
+              : `<span class="badge fail">自动合成失败</span>`;
+        const gate = l.replay_verify?.gate;
+        const gateBadge = gate ? `<span class="badge ${gate === "pass" ? "pass" : "fail"}">${gate === "pass" ? "门禁通过" : "门禁未通过"}</span>` : "";
+        const shadowHits = l.shadow ? (l.shadow.shadow_hits ?? l.shadow.candidate_hits ?? null) : null;
+        const aIds = Array.isArray(l.auto_trigger?.alert_ids) && l.auto_trigger.alert_ids.length
+          ? l.auto_trigger.alert_ids
+          : (Array.isArray(l.triage?.alert_ids) ? l.triage.alert_ids : []);
+        const failure = l.synthesis_failure || {};
+        const failureReasons = Array.isArray(failure.gate_reasons) ? failure.gate_reasons.join("；") : (failure.gate_reasons || "");
+        const summary = l.proposal?.summary || l.tier_decision?.reason || failureReasons || failure.error || "自动生成中…";
+        const trig = l.auto_trigger && typeof l.auto_trigger === "object" && !Array.isArray(l.auto_trigger) ? l.auto_trigger : null;
+        const trigMeta = trig
+          ? `自动触发${trig.source ? ` · 来源 ${esc(trig.source)}` : ""}${trig.pending_weight != null ? ` · 待合成权重 ${esc(trig.pending_weight)}` : ""}${trig.threshold != null ? ` · 阈值 ${esc(trig.threshold)}` : ""}${trig.operator ? ` · ${esc(trig.operator)}` : ""}`
+          : "";
+        const loopIdAttr = esc(l.id);
+        const polAttr = esc(l.policy_id || "");
+        let ops = `<a class="btn sm accent-outline" href="#/defects/policy/${encodeURIComponent(l.id)}">查看闭环 →</a>`;
+        if (isAdmin()) {
+          if (kind === "awaiting") {
+            ops += `<button type="button" class="btn sm primary" data-ql-approve="${loopIdAttr}">审批生效</button>
+              <button type="button" class="btn sm danger" data-ql-reject="${loopIdAttr}">驳回</button>
+              ${l.shadow ? `<button type="button" class="btn sm" data-ql-sync="${loopIdAttr}">刷新 Shadow</button>` : ""}`;
+          } else if (kind === "auto_applied") {
+            ops += `<button type="button" class="btn sm primary" data-ql-accept="${loopIdAttr}" data-policy="${polAttr}">确认无误</button>
+              <button type="button" class="btn sm danger" data-ql-rollback="${loopIdAttr}" data-policy="${polAttr}">一键回滚</button>`;
+          }
+        } else if (kind === "awaiting") {
+          ops += `<span class="al-queue-ro">仅管理员可审批</span>`;
+        } else if (kind === "auto_applied") {
+          ops += `<span class="al-queue-ro">仅管理员可复核 / 回滚</span>`;
+        } else {
+          ops += `<span class="al-queue-ro">仅管理员可处理</span>`;
+        }
+        return `<div class="al-queue-row">
+          <div class="al-queue-main">
+            <div class="al-queue-top">
+              <span class="mono al-queue-pol">${esc(l.policy_id || "—")}</span>
+              ${badge}
+              ${gateBadge}
+              ${shadowHits != null ? `<span class="badge solid">Shadow 命中 ${esc(shadowHits)}</span>` : ""}
+              <span class="al-queue-count">关联告警 ${aIds.length} 条</span>
+              <span class="muted num al-queue-time">${time(l.updated_at || l.created_at)}</span>
+            </div>
+            <div class="al-queue-sum">${esc(summary)}</div>
+            ${trigMeta ? `<div class="al-queue-meta">${trigMeta}</div>` : ""}
+          </div>
+          <div class="al-queue-ops">${ops}</div>
+        </div>`;
+      }).join("");
+      return `<details class="diag-details al-queue-panel" open>
+        <summary>
+          <span>待审批 / 待复审策略闭环</span>
+          <span class="badge ${awaitingLoops.length || failedLoops.length ? "warn" : "solid"}" style="margin-left:6px">${queueRows.length}</span>
+        </summary>
+        <div class="al-queue-list">${rowsHtml}</div>
+      </details>`;
+    };
 
     view.innerHTML = `<div class="page">
       <div class="page-head">
@@ -3292,6 +3449,8 @@
         </select>
         ${qs.toString() ? `<a class="btn ghost sm" href="#/alerts">重置筛选</a>` : ""}
       </div>
+
+      ${queuePanelHtml()}
 
       ${viewMode === "session" ? sessionListHtml() : flatTableHtml()}
 
@@ -3352,8 +3511,9 @@
         const st = btn.dataset.st;
         btn.disabled = true;
         try {
-          await post(`/api/alerts/${encodeURIComponent(aid)}/status`, { status: st });
-          toast(`已更新为「${ALERT_STATUS_LABEL[st] || st}」`);
+          const res = await post(`/api/alerts/${encodeURIComponent(aid)}/status`, { status: st });
+          toast(`已更新为「${ALERT_STATUS_LABEL[st] || st}」${autoLoopNoteOf(res)}`);
+          cache.clear();
           rerender();
         } catch (err) {
           toast(err.message || "更新状态失败");
@@ -3417,6 +3577,164 @@
         });
       });
     });
+
+    // 会话级整段处置：确认违规并封禁 / 整段确认违规 / 整段标记误报 / 整段已解决 / 撤销（作用于该会话全部告警，不受筛选影响）
+    const BATCH_META = {
+      confirmed_violation: { title: "整段确认违规", confirm: "确认违规" },
+      false_positive: { title: "整段标记误报", confirm: "标记误报" },
+      resolved: { title: "整段已解决", confirm: "标记已解决" },
+      open: { title: "撤销整段处置", confirm: "确认撤销" },
+    };
+    $$("[data-al-session-batch]", view).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.alSessionBatch;
+        const st = btn.dataset.st;
+        const doBlock = btn.dataset.block === "1";
+        const meta = BATCH_META[st] || { title: "整段处置", confirm: "确认" };
+        const stLabel = ALERT_STATUS_LABEL[st] || st;
+        const group = sessionGroups.find((g) => g.session_id === sid);
+        const total = group ? group.alerts.length : 0;
+        const scope = `将作用于该会话全部告警${total ? ` ${total} 条` : ""}（已是目标状态的会自动跳过）`;
+        const effect = st === "open" ? "，并撤回对应人工样本" : ((st === "confirmed_violation" || st === "false_positive") ? "，并写入样本集" : "");
+        const body = `${scope}，设为「${stLabel}」${effect}。${doBlock ? `同时封禁该会话（${sid}），操作写入审计日志。` : ""}`;
+        confirmModal({
+          title: doBlock ? "整段确认违规并封禁会话" : meta.title,
+          body,
+          confirmText: doBlock ? "确认违规并封禁" : meta.confirm,
+          onConfirm: async () => {
+            btn.disabled = true;
+            try {
+              const res = await post("/api/alerts/batch-status", { session_id: sid, status: st });
+              const updated = Number(res?.updated ?? 0);
+              const loopNote = autoLoopNoteOf(res);
+              if (doBlock) {
+                try {
+                  await post("/api/enforcement/block", { session_id: sid });
+                  toast(`已更新 ${updated} 条告警为「${stLabel}」并封禁会话${loopNote}`);
+                } catch (blockErr) {
+                  toast(`告警状态已更新，但封禁失败：${blockErr.message || blockErr}`);
+                }
+              } else {
+                toast(`已更新 ${updated} 条告警为「${stLabel}」${loopNote}`);
+              }
+            } catch (err) {
+              toast(err.message || "批量处置失败");
+              btn.disabled = false;
+              return;
+            }
+            cache.clear();
+            rerender();
+          },
+        });
+      });
+    });
+
+    $$("[data-al-session-block]", view).forEach((btn) => {
+      btn.addEventListener("click", () => openBlockSessionModal(btn.dataset.alSessionBlock));
+    });
+
+    // 待审批 / 待复审策略闭环队列操作（审批 / 驳回 / 刷新 Shadow / 确认无误 / 一键回滚）
+    const bindQl = (sel, fn) => $$(sel, view).forEach((btn) => btn.addEventListener("click", () => fn(btn)));
+    bindQl("[data-ql-approve]", (btn) => {
+      const id = btn.dataset.qlApprove;
+      const row = queueRows.find((r) => r.l.id === id);
+      const pid = row?.l?.policy_id || "";
+      confirmModal({
+        title: "审批生效",
+        body: `确认审批通过策略闭环 ${id}${pid ? `（策略 ${pid}）` : ""}？审批后将立即写入新版本并重载策略。`,
+        confirmText: "审批生效",
+        onConfirm: async () => {
+          btn.disabled = true;
+          try {
+            await post(`/api/loops/${encodeURIComponent(id)}/approve`, { decision: "approve", note: "" });
+            toast("策略已审批生效并重载");
+            cache.clear();
+            rerender();
+          } catch (err) {
+            toast(err.message || "审批失败");
+            btn.disabled = false;
+          }
+        },
+      });
+    });
+    bindQl("[data-ql-reject]", (btn) => {
+      const id = btn.dataset.qlReject;
+      confirmModal({
+        title: "驳回策略闭环",
+        body: `确认驳回策略闭环 ${id}？驳回后该候选策略不会生效。`,
+        confirmText: "驳回",
+        onConfirm: async () => {
+          btn.disabled = true;
+          try {
+            await post(`/api/loops/${encodeURIComponent(id)}/approve`, { decision: "reject", note: "" });
+            toast("已驳回该策略闭环");
+            cache.clear();
+            rerender();
+          } catch (err) {
+            toast(err.message || "驳回失败");
+            btn.disabled = false;
+          }
+        },
+      });
+    });
+    bindQl("[data-ql-sync]", async (btn) => {
+      const id = btn.dataset.qlSync;
+      btn.disabled = true;
+      try {
+        await post(`/api/loops/${encodeURIComponent(id)}/advance`, { action: "sync_shadow" });
+        toast("已同步 Shadow 命中统计");
+        cache.clear();
+        rerender();
+      } catch (err) {
+        toast(err.message || "同步 Shadow 失败");
+        btn.disabled = false;
+      }
+    });
+    bindQl("[data-ql-accept]", async (btn) => {
+      const pid = btn.dataset.policy;
+      if (!pid) { toast("缺少策略 ID"); return; }
+      btn.disabled = true;
+      try {
+        await post(`/api/policies/${encodeURIComponent(pid)}/intervene`, { action: "approve_auto" });
+        toast("已确认该自动生效策略");
+        cache.clear();
+        rerender();
+      } catch (err) {
+        toast(err.message || "确认失败");
+        btn.disabled = false;
+      }
+    });
+    bindQl("[data-ql-rollback]", (btn) => {
+      const pid = btn.dataset.policy;
+      if (!pid) { toast("缺少策略 ID"); return; }
+      confirmModal({
+        title: "一键回滚策略",
+        body: `确认将策略 ${pid} 回滚至上一版本？回退后会立即生效并重载策略，自动生效的新版本将被撤销。`,
+        confirmText: "确认回滚",
+        onConfirm: async () => {
+          btn.disabled = true;
+          try {
+            await post(`/api/policies/${encodeURIComponent(pid)}/intervene`, { action: "rollback" });
+            toast("已回滚策略至上一版本");
+            cache.clear();
+            rerender();
+          } catch (err) {
+            toast(err.message || "回滚失败");
+            btn.disabled = false;
+          }
+        },
+      });
+    });
+
+    // 有自动 Loop 在后台合成时轮询刷新（最多 30 次），进入本页时 timer 已重置
+    if (autoInProgress.length > 0 && alertsPollCount < 30) {
+      alertsPollCount += 1;
+      alertsPollTimer = setTimeout(() => {
+        if (!isStale()) { cache.clear(); rerender(); }
+      }, 1500);
+    } else if (autoInProgress.length === 0) {
+      alertsPollCount = 0;
+    }
   }
 
   function highlightRawKeywords(text, keywords) {

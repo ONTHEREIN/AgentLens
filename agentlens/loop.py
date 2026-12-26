@@ -1007,6 +1007,48 @@ class PolicyDatasetStore:
                 self._rewrite_all_unlocked(entries)
         return updated
 
+    def _pending_samples(self, policy_id: str) -> list[dict[str, Any]]:
+        """列出指定策略尚未被任何闭环合成消费的有效样本（已排除 superseded）。"""
+        return [
+            sample
+            for sample in self.list_samples(policy_id=policy_id)
+            if not sample.get("synthesized", False)
+        ]
+
+    def pending_weight(self, policy_id: str) -> float:
+        """汇总指定策略尚未被合成消费的有效样本权重和（自动触发自动 Loop 的阈值依据）。"""
+        total = 0.0
+        for sample in self._pending_samples(policy_id):
+            total += float(sample.get("effective_weight", 0.0))
+        return round(total, 4)
+
+    def pending_sample_ids(self, policy_id: str) -> list[str]:
+        """列出指定策略尚未被合成消费的样本 sample_id。"""
+        ids: list[str] = []
+        for sample in self._pending_samples(policy_id):
+            sid = str(sample.get("sample_id") or "").strip()
+            if sid:
+                ids.append(sid)
+        return ids
+
+    def retract_by_alert(self, alert_id: str) -> int:
+        """撤销告警对应的样本：把未 supersede 的匹配条目标记为 superseded_by=retracted:<aid>。"""
+        aid = str(alert_id or "").strip()
+        if not aid:
+            return 0
+        updated = 0
+        with self._lock:
+            entries = self._read_raw_unlocked()
+            if not entries:
+                return 0
+            for entry in entries:
+                if str(entry.get("alert_id") or "") == aid and not entry.get("superseded_by"):
+                    entry["superseded_by"] = f"retracted:{aid}"
+                    updated += 1
+            if updated > 0:
+                self._rewrite_all_unlocked(entries)
+        return updated
+
 
 def _compute_weighted_confusion_metrics(
     tp_weight: float,
@@ -1105,6 +1147,83 @@ class PolicyLoopEngine:
         if policy_id is not None:
             items = [item for item in items if item.get("policy_id") == policy_id]
         return items
+
+    def find_open_loop(self, policy_id: str) -> dict[str, Any] | None:
+        """查找该策略下最近更新且尚未关闭（非 approved/rejected）的闭环记录。"""
+        open_items = [
+            item
+            for item in self.list_loops(policy_id=policy_id)
+            if str(item.get("status") or "") not in ("approved", "rejected")
+        ]
+        if not open_items:
+            return None
+        return max(
+            open_items,
+            key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""),
+        )
+
+    def attach_alerts(
+        self,
+        loop_id: str,
+        *,
+        alert_ids: list[str] | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """向既有闭环的 triage 去重追加关联告警 ID，并刷新关联时间。"""
+        record = self.get_loop(loop_id)
+        triage = record.get("triage")
+        if not isinstance(triage, dict):
+            triage = {}
+        existing_ids = [
+            str(aid).strip()
+            for aid in (triage.get("alert_ids") or [])
+            if str(aid).strip()
+        ]
+        incoming_ids = [
+            str(aid).strip()
+            for aid in (alert_ids or [])
+            if str(aid).strip()
+        ]
+        triage["alert_ids"] = list(dict.fromkeys(existing_ids + incoming_ids))
+        triage["last_attached_at"] = _now()
+        record["triage"] = triage
+        note_text = str(note or "").strip()
+        if note_text:
+            notes = record.get("notes")
+            if not isinstance(notes, list):
+                notes = []
+            notes.append({
+                "kind": "alerts_attached",
+                "text": note_text,
+                "operator": "",
+                "at": _now(),
+            })
+            record["notes"] = notes
+        save_loop(self.loops_dir, record)
+        return record
+
+    def append_note(
+        self,
+        loop_id: str,
+        *,
+        kind: str,
+        text: str,
+        operator: str = "",
+    ) -> dict[str, Any]:
+        """向闭环记录追加一条可审计备注（旧记录无 notes 字段时自动创建）。"""
+        record = self.get_loop(loop_id)
+        notes = record.get("notes")
+        if not isinstance(notes, list):
+            notes = []
+        notes.append({
+            "kind": str(kind or ""),
+            "text": str(text or ""),
+            "operator": str(operator or ""),
+            "at": _now(),
+        })
+        record["notes"] = notes
+        save_loop(self.loops_dir, record)
+        return record
 
     # -------------------------------------------------------- ① triage
     def create_loop(

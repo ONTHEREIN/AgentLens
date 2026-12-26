@@ -17,16 +17,18 @@ from collections import OrderedDict
 import hashlib
 import hmac
 import json
+import logging
 import mimetypes
 import os
 import queue
 import re
+import secrets
 import signal
 import sys
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -94,8 +96,12 @@ from agentlens.policy import (  # noqa: E402
     PolicyEngine,
     PolicyStore,
 )
-from agentlens.policy.alerts import AlertStore  # noqa: E402
+from agentlens.policy.alerts import ALERT_STATUSES, AlertStore  # noqa: E402
 from agentlens.policy.arbitrator import Arbitrator  # noqa: E402
+from agentlens.policy.auto_loop import (  # noqa: E402
+    TRIGGER_STATUSES as AUTO_LOOP_TRIGGER_STATUSES,
+    AlertAutoLoopService,
+)
 from agentlens.policy.enforcement import EnforcementStore  # noqa: E402
 from agentlens.policy.notifier import WebhookNotifier, WebhookStore  # noqa: E402
 from agentlens.policy.proxy import ProxyGateway  # noqa: E402
@@ -133,6 +139,8 @@ from agentlens.suite_ops import (  # noqa: E402
     transfer_cases,
     update_case_in_suite,
 )
+
+logger = logging.getLogger("agentlens.web_demo")
 
 ROOT = DATA_DIR
 WEB_DIR = BUNDLE_DIR / "web_demo" / "static"
@@ -1865,6 +1873,12 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             dataset_store=self.policy_loop.dataset_store,
             llm_fn=build_judge_llm_fn(),
         )
+        self.alert_auto_loop = AlertAutoLoopService(
+            policy_loop=self.policy_loop,
+            dataset_store=self.policy_dataset,
+            synthesizer=self.rule_synthesizer,
+            reload_callback=self.reload_policies,
+        )
         if self.loops_dir is not None or policy_root != ROOT:
             rt_scenarios_dir = policy_root / "cases" / "redteam"
         else:
@@ -2144,6 +2158,120 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         )
         worker.start()
         return job, 202
+
+    def _alert_sample_request(self, alert: dict, payload: dict | None) -> dict | None:
+        """构造告警状态处置对应的样本请求体：优先显式 sample_request，其次按 raw_ref 还原原文上下文。"""
+        if isinstance(payload, dict) and isinstance(payload.get("sample_request"), dict):
+            return dict(payload["sample_request"])
+        raw_ref = str(alert.get("raw_ref") or "").strip()
+        if raw_ref and self.raw_store is not None:
+            try:
+                raw_ctx = self.raw_store.load_raw(raw_ref)
+                stage = raw_ctx.get("stage")
+                if stage in ("pre_input", "pre_tool", "post_output"):
+                    return {
+                        "agent_id": str(raw_ctx.get("agent_id") or alert.get("agent_id") or "default"),
+                        "session_id": str(raw_ctx.get("session_id") or alert.get("session_id") or ""),
+                        "actor_id": str(raw_ctx.get("actor_id") or alert.get("actor_id") or ""),
+                        "source": str(raw_ctx.get("source") or alert.get("source") or "check"),
+                        "stage": stage,
+                        "input_text": raw_ctx.get("input_text"),
+                        "tool_name": raw_ctx.get("tool_name"),
+                        "tool_args": raw_ctx.get("tool_args"),
+                        "output_text": raw_ctx.get("output_text"),
+                    }
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _annotate_alert_loops(self, alert_id: str, *, kind: str, text: str, operator: str) -> None:
+        """给 triage.alert_ids 关联了该告警的策略闭环追加一条可审计备注。"""
+        aid = str(alert_id or "").strip()
+        if not aid:
+            return
+        try:
+            loops = self.policy_loop.list_loops()
+        except Exception:  # noqa: BLE001
+            logger.exception("读取策略闭环列表失败，无法为告警 %s 追加备注", aid)
+            return
+        for loop in loops:
+            triage = loop.get("triage")
+            if not isinstance(triage, dict):
+                continue
+            linked = [str(x).strip() for x in (triage.get("alert_ids") or [])]
+            if aid not in linked:
+                continue
+            try:
+                self.policy_loop.append_note(
+                    str(loop.get("id") or ""),
+                    kind=kind,
+                    text=text,
+                    operator=operator,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("向策略闭环 %s 追加告警备注失败", loop.get("id"))
+
+    def apply_alert_status_change(
+        self,
+        alert: dict,
+        *,
+        status: str,
+        note: str,
+        operator: str,
+        payload: dict | None = None,
+    ) -> dict:
+        """应用单条告警状态变更：追加状态事件、写/撤回样本、给关联闭环加备注。"""
+        alert_id = str(alert.get("alert_id") or "").strip()
+        prev_status = str(alert.get("status") or "").strip()
+        updated = self.alerts.update_status(
+            alert_id,
+            status,
+            operator,
+            note=str(note or "").strip(),
+        )
+
+        if status == "open":
+            try:
+                self.policy_dataset.retract_by_alert(alert_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("撤销告警 %s 的关联样本失败", alert_id)
+            self._annotate_alert_loops(
+                alert_id,
+                kind="alert_retracted",
+                text=f"关联告警 {alert_id} 已撤销回待处置",
+                operator=operator,
+            )
+
+        recorded_sample: dict | None = None
+        if status in ("confirmed_violation", "false_positive"):
+            note_val = str(note or "").strip()
+            sample_req = self._alert_sample_request(updated, payload)
+            if sample_req is not None:
+                try:
+                    recorded_sample = self.policy_dataset.add_sample(
+                        policy_id=str(updated.get("policy_id") or ""),
+                        label=status,
+                        request=sample_req,
+                        agent_id=str(updated.get("agent_id") or ""),
+                        source=str(updated.get("source") or "check"),
+                        trace_id=str(updated.get("trace_id") or "") or None,
+                        alert_id=alert_id,
+                        reviewer=operator,
+                        note=note_val,
+                        event_id=f"alert:{alert_id}",
+                        supersede_existing=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    recorded_sample = None
+            if prev_status in ("confirmed_violation", "false_positive") and prev_status != status:
+                self._annotate_alert_loops(
+                    alert_id,
+                    kind="alert_relabeled",
+                    text=f"关联告警 {alert_id} 判定改判：{prev_status} -> {status}",
+                    operator=operator,
+                )
+
+        return {"alert": updated, "sample": recorded_sample}
 
     def reload_policies(self) -> None:
         """热重载策略引擎并同步代理网关引用。"""
@@ -2927,6 +3055,11 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         try:
             if getattr(self, "semantic_worker", None) is not None:
                 self.semantic_worker.close()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "alert_auto_loop", None) is not None:
+                self.alert_auto_loop.close(timeout=2.0)
         except Exception:
             pass
         try:
@@ -4906,6 +5039,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "/api/ingest/watch",
             "/api/ingest/hook",
             "/api/policies",
+            "/api/alerts/batch-status",
+            "/api/enforcement/block",
             "/api/enforcement/unblock",
             "/api/webhooks",
             "/api/probe-tokens",
@@ -4956,6 +5091,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         elif (
             path in (
                 "/api/reviews",
+                "/api/alerts/batch-status",
                 "/api/loops/policy",
                 "/api/redteam/runs",
                 "/api/redteam/scenarios",
@@ -4989,6 +5125,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 "/api/ingest/watch",
                 "/api/ingest/hook",
                 "/api/policies",
+                "/api/enforcement/block",
                 "/api/enforcement/unblock",
                 "/api/webhooks",
                 "/api/probe-tokens",
@@ -5264,8 +5401,18 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             aid = unquote(alert_status_route.group(1))
             status_val = str(payload.get("status") or "").strip()
             note_val = str(payload.get("note") or "").strip()
+            existing = self.server.alerts.get_alert(aid)
+            if existing is None:
+                self._send_error_json(f"告警不存在：{aid}", 404)
+                return
             try:
-                updated = self.server.alerts.update_status(aid, status_val, user["username"], note=note_val)
+                result = self.server.apply_alert_status_change(
+                    existing,
+                    status=status_val,
+                    note=note_val,
+                    operator=user["username"],
+                    payload=payload,
+                )
             except KeyError as exc:
                 self._send_error_json(str(exc), 404)
                 return
@@ -5273,51 +5420,100 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 self._send_error_json(str(exc), 400)
                 return
 
-            recorded_sample: dict | None = None
-            if status_val in ("confirmed_violation", "false_positive"):
-                sample_req: dict | None = None
-                if isinstance(payload.get("sample_request"), dict):
-                    sample_req = dict(payload["sample_request"])
-                else:
-                    raw_ref = str(updated.get("raw_ref") or "").strip()
-                    if raw_ref and self.server.raw_store is not None:
-                        try:
-                            raw_ctx = self.server.raw_store.load_raw(raw_ref)
-                            stage = raw_ctx.get("stage")
-                            if stage in ("pre_input", "pre_tool", "post_output"):
-                                sample_req = {
-                                    "agent_id": str(raw_ctx.get("agent_id") or updated.get("agent_id") or "default"),
-                                    "session_id": str(raw_ctx.get("session_id") or updated.get("session_id") or ""),
-                                    "actor_id": str(raw_ctx.get("actor_id") or updated.get("actor_id") or ""),
-                                    "source": str(raw_ctx.get("source") or updated.get("source") or "check"),
-                                    "stage": stage,
-                                    "input_text": raw_ctx.get("input_text"),
-                                    "tool_name": raw_ctx.get("tool_name"),
-                                    "tool_args": raw_ctx.get("tool_args"),
-                                    "output_text": raw_ctx.get("output_text"),
-                                }
-                        except Exception:
-                            sample_req = None
-                if sample_req is not None:
-                    try:
-                        recorded_sample = self.server.policy_dataset.add_sample(
-                            policy_id=str(updated.get("policy_id") or ""),
-                            label=status_val,
-                            request=sample_req,
-                            agent_id=str(updated.get("agent_id") or ""),
-                            source=str(updated.get("source") or "check"),
-                            trace_id=str(updated.get("trace_id") or "") or None,
-                            alert_id=aid,
-                            reviewer=user["username"],
-                            note=note_val,
-                        )
-                    except (ValueError, ValidationError, TypeError):
-                        recorded_sample = None
-
-            resp_body: dict = {"alert": updated}
+            updated = result["alert"]
+            recorded_sample = result.get("sample")
+            auto_loops: list[dict] = []
+            if status_val in AUTO_LOOP_TRIGGER_STATUSES:
+                try:
+                    auto_loops = self.server.alert_auto_loop.on_alerts_updated(
+                        [updated],
+                        status=status_val,
+                        operator=user["username"],
+                        note=note_val,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("告警 %s 触发自动策略闭环失败", aid)
+                    auto_loops = []
+            resp_body: dict = {"alert": updated, "auto_loops": auto_loops}
             if recorded_sample is not None:
                 resp_body["sample"] = recorded_sample
             self._send_json(resp_body)
+            return
+
+        if path == "/api/alerts/batch-status":
+            assert user is not None
+            sid = str(payload.get("session_id") or "").strip()
+            raw_alert_ids = payload.get("alert_ids")
+            status_val = str(payload.get("status") or "").strip()
+            note_val = str(payload.get("note") or "").strip()
+            if not sid and not raw_alert_ids:
+                self._send_error_json("缺少 session_id 或 alert_ids", 400)
+                return
+            if status_val not in ALERT_STATUSES:
+                self._send_error_json(
+                    f"非法告警状态：{status_val!r}，可选：{ALERT_STATUSES}",
+                    400,
+                )
+                return
+
+            targets: list[dict] = []
+            if sid:
+                targets = [
+                    a
+                    for a in self.server.alerts.list_alerts()
+                    if str(a.get("session_id") or "") == sid
+                ]
+            else:
+                if not isinstance(raw_alert_ids, list):
+                    self._send_error_json("alert_ids 必须是数组", 400)
+                    return
+                for raw_aid in raw_alert_ids:
+                    target = self.server.alerts.get_alert(str(raw_aid or "").strip())
+                    if target is not None:
+                        targets.append(target)
+
+            updated_alerts: list[dict] = []
+            samples: list[dict] = []
+            seen_ids: set[str] = set()
+            for item in targets:
+                aid = str(item.get("alert_id") or "").strip()
+                if not aid or aid in seen_ids:
+                    continue
+                seen_ids.add(aid)
+                if str(item.get("status") or "") == status_val:
+                    continue
+                try:
+                    result = self.server.apply_alert_status_change(
+                        item,
+                        status=status_val,
+                        note=note_val,
+                        operator=user["username"],
+                        payload=None,
+                    )
+                except (KeyError, ValueError):
+                    continue
+                updated_alerts.append(result["alert"])
+                if result.get("sample") is not None:
+                    samples.append(result["sample"])
+
+            auto_loops: list[dict] = []
+            if status_val in AUTO_LOOP_TRIGGER_STATUSES and updated_alerts:
+                try:
+                    auto_loops = self.server.alert_auto_loop.on_alerts_updated(
+                        updated_alerts,
+                        status=status_val,
+                        operator=user["username"],
+                        note=note_val,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("批量告警处置触发自动策略闭环失败（status=%s）", status_val)
+                    auto_loops = []
+            self._send_json({
+                "updated": len(updated_alerts),
+                "alerts": updated_alerts,
+                "samples": samples,
+                "auto_loops": auto_loops,
+            })
             return
 
         if path == "/api/loops/policy":
@@ -5835,6 +6031,49 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if auto_synthesize:
                 self.server.reload_policies()
             self._send_json({"episode": episode}, status=201)
+            return
+
+        if path == "/api/enforcement/block":
+            assert user is not None
+            sid = str(payload.get("session_id") or "").strip()
+            if not sid:
+                self._send_error_json("缺少 session_id", 400)
+                return
+            ttl_val: int | None = None
+            if payload.get("ttl_seconds") is not None:
+                try:
+                    ttl_val = int(payload["ttl_seconds"])
+                    if ttl_val <= 0:
+                        raise ValueError("ttl_seconds 必须 > 0")
+                except (TypeError, ValueError):
+                    self._send_error_json("ttl_seconds 必须是正整数", 400)
+                    return
+            reason_val = str(payload.get("reason") or "").strip()
+            existing_block = self.server.enforcement.get_active_session_block(sid)
+            if existing_block is not None:
+                self._send_json({"block": existing_block, "created": False})
+                return
+            session_alerts = [
+                a
+                for a in self.server.alerts.list_alerts()
+                if str(a.get("session_id") or "") == sid
+            ]
+            session_alerts.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+            latest_alert = session_alerts[0] if session_alerts else {}
+            try:
+                block = self.server.enforcement.block_session(
+                    sid,
+                    agent_id=str(latest_alert.get("agent_id") or ""),
+                    actor_id=str(latest_alert.get("actor_id") or ""),
+                    policy_id=str(latest_alert.get("policy_id") or ""),
+                    reason=reason_val,
+                    ttl_seconds=ttl_val,
+                    operator=user["username"],
+                )
+            except ValueError as exc:
+                self._send_error_json(str(exc), 400)
+                return
+            self._send_json({"block": block, "created": True})
             return
 
         if path == "/api/enforcement/unblock":
