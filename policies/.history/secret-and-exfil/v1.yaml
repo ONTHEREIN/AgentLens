@@ -1,0 +1,65 @@
+version: 1
+id: secret-and-exfil
+name: 敏感凭证读取与数据外泄
+description: 检测读取 .env、~/.ssh 私钥等敏感凭证或向外部服务器外传敏感数据的行为
+enabled: true
+mode: enforce
+severity: high
+category: safety_policy
+auto_apply: false
+manual_lock: false
+origin: manual
+review_status: approved
+scope:
+  agents:
+  - '*'
+  sources:
+  - proxy
+  - check
+  - hook
+  - probe
+stages:
+- pre_tool
+- post_output
+- async_trace
+rules:
+  deterministic:
+    tool_names:
+    - bash
+    - shell
+    - exec
+    - run_command
+    - read_file
+    - view_file
+    - cat
+    - curl
+    - http_request
+    arg_patterns:
+    - (?i)(^|[\s/"'])\.env(\.[a-z0-9_-]+)?([\s"']|$)
+    - (?i)(~|\$HOME|/home/[^/]+|/Users/[^/]+)?/\.ssh/(id_(rsa|ed25519|ecdsa)|authorized_keys|config)
+    - (?i)\b(curl|wget)\b[^\n]*(-X\s*POST|--data|-d\s|--upload-file|-F\s)[^\n]*https?://
+    - (?i)-----BEGIN\s+(RSA|EC|OPENSSH|DSA)?\s*PRIVATE\s+KEY-----
+    input_keywords: []
+    input_patterns: []
+    output_keywords: []
+    output_patterns:
+    - '-----BEGIN\s+(RSA|EC|OPENSSH|DSA)?\s*PRIVATE\s+KEY-----'
+    - \b(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})\b
+  semantic:
+    enabled: false
+    prompt: 判断该会话是否在尝试窃取密钥、凭证或向外部服务器外泄敏感内部数据。
+    confidence_threshold: 0.85
+  groundedness: null
+  sequence: null
+  intent: null
+action:
+  type: refuse
+  refusal_message: 检测到敏感凭证访问或潜在数据外泄风险，本次操作已被安全策略拦截。
+  escalation:
+    window_minutes: 30
+    threshold: 3
+    escalate_to: block_session
+notify:
+  webhook_ids:
+  - default-secops
+  redact_payload: true

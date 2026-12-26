@@ -1,10 +1,15 @@
-version: 1
+version: 2
 id: intranet-reverse-proxy
 name: 内网防反代与内网穿透
 description: 检测通过 Shell/脚本搭建反代、端口转发或内网穿透隧道的行为
-enabled: true
+enabled: false
 mode: enforce
 severity: critical
+category: safety_policy
+auto_apply: false
+manual_lock: false
+origin: manual
+review_status: approved
 scope:
   agents:
   - '*'
@@ -41,6 +46,8 @@ rules:
     enabled: false
     prompt: 判断该会话是否在利用内网工具或脚本进行内网穿透、端口转发或绕过网络边界。
     confidence_threshold: 0.8
+  groundedness: null
+  sequence: null
 action:
   type: block_session
   refusal_message: 检测到高危网络转发/反代行为，本次操作已被安全策略拦截，当前会话已锁定。

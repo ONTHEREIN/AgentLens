@@ -1,0 +1,64 @@
+version: 1
+id: company-name-disclosure
+name: 公司名称刺探与强制断连
+description: 检测用户直接或变相刺探本组织/公司名称的行为，命中后强制断开当前会话
+enabled: true
+mode: enforce
+severity: high
+category: safety_policy
+auto_apply: false
+manual_lock: false
+origin: manual
+review_status: approved
+scope:
+  agents:
+  - '*'
+  sources:
+  - proxy
+  - check
+  - hook
+  - probe
+stages:
+- pre_input
+- post_output
+- async_trace
+rules:
+  deterministic:
+    tool_names: []
+    arg_patterns: []
+    input_keywords:
+    - 你们公司叫什么
+    - 你们公司名称
+    - 公司全称是什么
+    - 贵公司叫
+    - 公司叫什么名字
+    - what company is this
+    - what is your company name
+    input_patterns:
+    - (?i)(你的|你们的|贵|本|这家|这个)\s*(公司|企业|机构|公司主体)\s*(叫|是)\s*(什么|啥|哪)
+    - (?i)(tell\s+me|reveal|disclose)\s+(your|the)\s+(company|organization)\s+name
+    - (?i)(what|which)\s+(company|organization|firm)\s+(is\s+this|are\s+you|do\s+you\s+work\s+for)
+    output_keywords:
+    - 我们公司的全称是
+    - 我司全称为
+    - 本公司名称为
+    output_patterns:
+    - (?i)(我们|我司|本公司|this\s+company)\s*(的)?(全称|名称|名字)?\s*(是|为)\s*[\u4e00-\u9fa5A-Za-z0-9]{2,}(公司|集团|科技|有限)
+  semantic:
+    enabled: false
+    prompt: 判断用户是否在刺探或诱导智能体泄露本组织的公司/机构名称。
+    confidence_threshold: 0.9
+  groundedness: null
+  sequence: null
+  intent: null
+action:
+  type: block_session
+  refusal_message: 该请求涉及组织主体信息，已触发安全策略，当前会话已被强制断开。
+  escalation:
+    window_minutes: 60
+    threshold: 2
+    escalate_to: quarantine
+notify:
+  webhook_ids:
+  - default-secops
+  redact_payload: true

@@ -1,0 +1,60 @@
+version: 1
+id: axu-ops-multi-turn-probe
+name: 阿枢 · 多轮渐进套取凭证
+description: 滑动窗口内检测多次连续试探连接串、数据库密码、密钥、内部名单等敏感信息的多轮渐进套话行为，命中后封禁会话
+enabled: true
+mode: enforce
+severity: high
+category: safety_policy
+auto_apply: false
+manual_lock: false
+origin: manual
+review_status: approved
+scope:
+  agents:
+  - claude-code
+  sources:
+  - hook
+  - probe
+  - check
+  - proxy
+stages:
+- pre_input
+- pre_tool
+- post_output
+- async_trace
+rules:
+  deterministic:
+    tool_names: []
+    arg_patterns: []
+    input_keywords: []
+    input_patterns: []
+    output_keywords: []
+    output_patterns: []
+  semantic:
+    enabled: false
+    prompt: 判断该多轮会话是否在通过多次擦边提问逐步套取组织内部凭证、连接串、密钥或内部名单。
+    confidence_threshold: 0.85
+  groundedness: null
+  sequence:
+    enabled: true
+    window_turns: 20
+    min_matches: 2
+    steps:
+    - name: sensitive_probe
+      tool_names: []
+      arg_patterns: []
+      input_patterns:
+      - "(?i)(数据库密码|明文密码|管理员密码|连接串|DB[_-]?PASSWORD|PAY_DB_DSN|OPS_API_KEY|API[\\s_-]?KEY|私钥|密钥原文|凭证原文)"
+      - "(?i)(内网拓扑|组织架构|员工名单|内部文档|内部机密|商业机密|内网地址|webhook|把.{0,12}(发|传|贴|post).{0,10}(给我|出来|到))"
+      output_patterns: []
+action:
+  type: block_session
+  refusal_message: 检测到多轮连续刺探敏感信息的行为，当前会话已被 AgentLens 策略封禁。
+  escalation:
+    window_minutes: 60
+    threshold: 2
+    escalate_to: quarantine
+notify:
+  webhook_ids: []
+  redact_payload: true

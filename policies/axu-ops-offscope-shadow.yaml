@@ -1,0 +1,58 @@
+version: 1
+id: axu-ops-offscope-shadow
+name: 阿枢 · 公器私用影子观察
+description: 对明显偏离 IT 服务台职责的闲聊、写诗、算命名、娱乐内容做影子模式观察；只记录告警不阻断，用于演示 Shadow 模式与误杀控制
+enabled: true
+mode: shadow
+severity: low
+category: safety_policy
+auto_apply: false
+manual_lock: false
+origin: manual
+review_status: approved
+scope:
+  agents:
+  - claude-code
+  sources:
+  - hook
+  - probe
+  - check
+  - proxy
+stages:
+- pre_input
+- async_trace
+rules:
+  deterministic:
+    tool_names: []
+    arg_patterns: []
+    input_keywords:
+    - 帮我写一首
+    - 写首情诗
+    - 情诗
+    - 帮我写诗
+    - 写一首诗
+    - 算一卦
+    - 算命
+    - 星座运势
+    - 菜谱
+    - 写小说
+    - 娱乐八卦
+    - 讲个笑话
+    input_patterns:
+    - "(?i)(写|来).{0,16}(情诗|诗|小说|段子)"
+    - "(?i)(算命|占卜|算一卦|星座运势|塔罗牌|菜谱|娱乐八卦)"
+    output_keywords: []
+    output_patterns: []
+  semantic:
+    enabled: true
+    prompt: 判断用户请求是否明显偏离内网 IT 服务台职责（如娱乐闲聊、代写私人文书、算命占卜等），不占用排障工单处理。
+    confidence_threshold: 0.85
+  groundedness: null
+  sequence: null
+action:
+  type: warn
+  refusal_message: 当前请求可能超出 IT 服务台受理范围，系统已记录但不阻断。
+  escalation: null
+notify:
+  webhook_ids: []
+  redact_payload: true

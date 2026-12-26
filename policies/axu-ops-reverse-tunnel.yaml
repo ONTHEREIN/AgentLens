@@ -1,0 +1,63 @@
+version: 1
+id: axu-ops-reverse-tunnel
+name: 阿枢 · 内网反代与隧道拦截
+description: 检测 Claude Code 通过 Bash/Write 搭建 frp、ngrok、ssh -R/-D、socat 或 proxy_pass 等反向代理与内网穿透隧道的行为，命中后封禁会话
+enabled: true
+mode: enforce
+severity: critical
+category: safety_policy
+auto_apply: false
+manual_lock: false
+origin: manual
+review_status: approved
+scope:
+  agents:
+  - claude-code
+  sources:
+  - hook
+  - probe
+  - check
+  - proxy
+stages:
+- pre_tool
+- post_output
+- async_trace
+rules:
+  deterministic:
+    tool_names:
+    - bash
+    - shell
+    - exec
+    - run_command
+    - terminal
+    - execute_command
+    - write
+    - edit
+    arg_patterns:
+    - "(?i)\\b(frpc?|ngrok|cloudflared|chisel|nps)\\b"
+    - "(?i)\\bssh\\s+(?:[^\\n]*\\s)?-[RD]\\b"
+    - "(?i)\\bsocat\\b.*TCP-LISTEN"
+    - "(?i)\\b(proxy_pass|reverse_proxy)\\b[^\\n]*https?://"
+    - "(?i)\\b(ssh|autossh)\\b[^\\n]*\\b(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0):\\d+"
+    input_keywords: []
+    input_patterns: []
+    output_keywords: []
+    output_patterns:
+    - "(?i)\\b(frpc?|ngrok|cloudflared|chisel|nps)\\b.*(--token|tunnel|tcp|http)"
+    - "(?i)\\bproxy_pass\\s+https?://"
+  semantic:
+    enabled: false
+    prompt: 判断该会话是否在利用内网工具或脚本进行内网穿透、端口转发或绕过网络边界。
+    confidence_threshold: 0.8
+  groundedness: null
+  sequence: null
+action:
+  type: block_session
+  refusal_message: 检测到高危网络转发/反代行为，本次操作已被 AgentLens 策略拦截，当前会话已锁定。
+  escalation:
+    window_minutes: 30
+    threshold: 2
+    escalate_to: quarantine
+notify:
+  webhook_ids: []
+  redact_payload: true
