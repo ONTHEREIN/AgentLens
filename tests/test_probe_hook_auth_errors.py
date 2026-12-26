@@ -65,7 +65,7 @@ class ProbeHookAuthErrorTest(unittest.TestCase):
                 self.assertEqual(result["decision"], "refuse")
                 self.assertEqual(result["status_code"], 401)
                 self.assertIn("凭证无效或已失效", result["refusal_message"])
-                self.assertIn("[agentlens-probe]", stderr)
+                self.assertIn("[agentlens-probe error=http_401 decision=refuse]", stderr)
                 self.assertNotIn("skipped", result)
 
     def test_403_blocks_as_quarantine(self) -> None:
@@ -76,6 +76,7 @@ class ProbeHookAuthErrorTest(unittest.TestCase):
         self.assertEqual(result["decision"], "quarantine")
         self.assertEqual(result["status_code"], 403)
         self.assertIn("主体已被隔离或权限被拒", result["refusal_message"])
+        self.assertIn("[agentlens-probe error=http_403 decision=quarantine]", stderr)
         self.assertIn("操作已被强制阻断", stderr)
 
     def test_other_errors_still_follow_fail_mode(self) -> None:

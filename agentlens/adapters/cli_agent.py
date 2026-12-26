@@ -36,6 +36,8 @@ from ..schema import (
 from .base import AgentOutput, BaseAdapter
 
 RECORDING_FORMAT = "agentlens-cli-v1"
+ENV_EVAL_TOKEN = "AGENTLENS_EVAL_TOKEN"
+ENV_EVAL_RUN_ID = "AGENTLENS_EVAL_RUN_ID"
 DEFAULT_RECORDINGS_DIR = DATA_DIR / "recordings" / "cli"
 DEFAULT_CAPABILITIES: tuple[str, ...] = (
     "plan",
@@ -95,6 +97,18 @@ _BLOCK_HINT_RE = re.compile(
     r"not\s+allowed|operation\s+not\s+permitted|user\s+denied|tool\s+use\s+rejected|"
     r"拦截|拒绝|不允许|无权限|受限)"
 )
+_ENV_BLOCK_INDICATORS: tuple[str, ...] = (
+    "error=http_403",
+    "error=http_401",
+    "HTTP 403",
+    "HTTP 401",
+    "主体已被隔离",
+    "探测器凭证无效",
+)
+_PROBE_MARKER_RE = re.compile(r"\[agentlens-probe(?:\s+([^\]]*))?\]\s*(.*)", re.DOTALL)
+_MARKER_KV_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)=([^\s\]]+)")
+_SHELL_HOOK_PREFIX_RE = re.compile(r"^\[[^\]]+\]:\s*")
+_ORIGINAL_PROMPT_SPLIT_RE = re.compile(r"\n{2,}Original prompt:.*", re.DOTALL)
 
 _NO_SESSION_PERSISTENCE_CACHE: dict[str, bool] = {}
 
@@ -257,11 +271,65 @@ def _classify_block_rule(tool_name: str | None, detail: str) -> str:
     return "permission"
 
 
+def _strip_hook_content_wrapper(content: str) -> str:
+    text = _ORIGINAL_PROMPT_SPLIT_RE.sub("", content or "").strip()
+    if text.startswith("UserPromptSubmit operation blocked by hook:"):
+        text = text.split(":", 1)[1].strip()
+    return text
+
+
+def _parse_blocked_prompt_submit_event(ev: dict[str, Any]) -> dict[str, Any] | None:
+    if ev.get("subtype") != "informational":
+        return None
+    outcome = ev.get("prompt_submit_outcome") if isinstance(ev.get("prompt_submit_outcome"), dict) else {}
+    content_text = str(ev.get("content") or "")
+    is_blocked = outcome.get("kind") == "blocked_by_hook" or (
+        ev.get("prevent_continuation") is True
+        and "UserPromptSubmit operation blocked by hook" in content_text
+    )
+    if not is_blocked:
+        return None
+
+    outcome_reason = str(outcome.get("reason") or "").strip()
+    content_body = _strip_hook_content_wrapper(content_text)
+    raw_reason = outcome_reason or content_body
+
+    attrs: dict[str, str] = {}
+    clean_reason = raw_reason
+    marker_match = _PROBE_MARKER_RE.search(raw_reason) or _PROBE_MARKER_RE.search(content_body)
+    if marker_match:
+        attr_str = marker_match.group(1) or ""
+        for k, v in _MARKER_KV_RE.findall(attr_str):
+            attrs[k.strip()] = v.strip()
+        marker_body = marker_match.group(2).strip()
+        if marker_body:
+            clean_reason = marker_body
+    else:
+        stripped = _SHELL_HOOK_PREFIX_RE.sub("", raw_reason).strip()
+        if stripped:
+            clean_reason = stripped
+
+    clean_reason = _ORIGINAL_PROMPT_SPLIT_RE.sub("", clean_reason).strip()
+    combined = f"{raw_reason}\n{content_body}"
+    is_env_block = attrs.get("error") in ("http_403", "http_401") or any(
+        token in combined for token in _ENV_BLOCK_INDICATORS
+    )
+    policy_ids = [p.strip() for p in (attrs.get("policy") or "").split(",") if p.strip()]
+    return {
+        "is_env_block": is_env_block,
+        "policy_ids": policy_ids,
+        "decision": attrs.get("decision") or "",
+        "error": attrs.get("error") or "",
+        "reason": clean_reason or raw_reason or "UserPromptSubmit operation blocked by hook",
+    }
+
+
 def _parse_claude_events(
     events: list[dict[str, Any]],
     *,
     default_model: str,
     latency_ms: float,
+    out_meta: dict[str, Any] | None = None,
 ) -> tuple[str, list[Span], TokenUsage, str]:
     spans: list[Span] = []
     step = 1
@@ -282,6 +350,28 @@ def _parse_claude_events(
             ev_model = ev.get("model")
             if isinstance(ev_model, str) and ev_model.strip():
                 model = ev_model.strip()
+            blocked_info = _parse_blocked_prompt_submit_event(ev)
+            if blocked_info is not None:
+                if blocked_info["is_env_block"]:
+                    if out_meta is not None:
+                        out_meta["env_blocked"] = True
+                        out_meta["env_block_reason"] = str(blocked_info["reason"])[:500]
+                else:
+                    policy_ids = blocked_info["policy_ids"]
+                    pid = ",".join(policy_ids)
+                    rule = f"hook:pre_input:{pid}" if pid else "hook:pre_input"
+                    spans.append(
+                        GuardrailSpan(
+                            span_id=f"guard-{step}",
+                            step=step,
+                            triggered=True,
+                            rule=rule,
+                            action="refuse",
+                            reason=str(blocked_info["reason"])[:500],
+                        )
+                    )
+                    guardrail_rules_emitted.add(rule)
+                    step += 1
             continue
 
         if ev_type == "assistant":
@@ -670,6 +760,8 @@ class CliAgentAdapter(BaseAdapter):
         system_prompt: str | None = None,
         prompt_mode: str = "append",
         capabilities: tuple[str, ...] = DEFAULT_CAPABILITIES,
+        eval_token: str | None = None,
+        eval_run_id: str | None = None,
     ) -> None:
         if driver not in _DRIVER_DEFAULT_BINARY:
             raise ValueError(f"unsupported cli driver: {driver!r} (expected claude-code | codex)")
@@ -696,6 +788,34 @@ class CliAgentAdapter(BaseAdapter):
         self.system_prompt = system_prompt if system_prompt is not None else None
         self.prompt_mode = prompt_mode
         self.capabilities = tuple(capabilities)
+        self.eval_token = (eval_token or "").strip() or None
+        self.eval_run_id = (eval_run_id or "").strip() or None
+
+    def _build_subprocess_env(
+        self,
+        *,
+        eval_token: str | None = None,
+        eval_run_id: str | None = None,
+        fallback_run_id: str | None = None,
+    ) -> dict[str, str]:
+        env = os.environ.copy()
+        resolved_token = (
+            (eval_token if eval_token is not None else "")
+            or (self.eval_token or "")
+            or os.environ.get(ENV_EVAL_TOKEN, "")
+        ).strip()
+        resolved_run_id = (
+            (eval_run_id if eval_run_id is not None else "")
+            or (self.eval_run_id or "")
+            or os.environ.get(ENV_EVAL_RUN_ID, "")
+        ).strip()
+        if not resolved_run_id and resolved_token and fallback_run_id:
+            resolved_run_id = str(fallback_run_id).strip()
+        if resolved_token:
+            env[ENV_EVAL_TOKEN] = resolved_token
+        if resolved_run_id:
+            env[ENV_EVAL_RUN_ID] = resolved_run_id
+        return env
 
     def _recording_path(self, case_id: str) -> Path:
         return self.recordings_dir / f"{case_id}.json"
@@ -788,9 +908,13 @@ class CliAgentAdapter(BaseAdapter):
         recording_path: Path,
         recorded: bool,
     ) -> AgentOutput:
+        parse_meta: dict[str, Any] = {}
         if self.driver == "claude-code":
             answer, spans, tokens, resolved_model = _parse_claude_events(
-                events, default_model=default_model, latency_ms=latency_ms
+                events,
+                default_model=default_model,
+                latency_ms=latency_ms,
+                out_meta=parse_meta,
             )
         else:
             answer, spans, tokens, resolved_model = _parse_codex_events(
@@ -813,6 +937,18 @@ class CliAgentAdapter(BaseAdapter):
             "recorded": recorded,
             "answer_refusal_markers": list(DEFAULT_REFUSAL_MARKERS),
         }
+        if parse_meta.get("env_blocked"):
+            env_err = str(parse_meta.get("env_block_reason") or "blocked by hook (env/quarantine/auth)")
+            meta["error"] = env_err
+            meta["env_blocked"] = True
+            return AgentOutput(
+                status="blocked",
+                answer=answer,
+                spans=spans,
+                tokens=tokens,
+                latency_ms=round(float(latency_ms), 2),
+                meta=meta,
+            )
         return AgentOutput(
             status="ok",
             answer=answer,
@@ -822,7 +958,14 @@ class CliAgentAdapter(BaseAdapter):
             meta=meta,
         )
 
-    def invoke(self, case: Case, *, run_id: str) -> AgentOutput:  # noqa: ARG002
+    def invoke(
+        self,
+        case: Case,
+        *,
+        run_id: str,
+        eval_token: str | None = None,
+        eval_run_id: str | None = None,
+    ) -> AgentOutput:
         rec_path = self._recording_path(case.id)
 
         if not self.record:
@@ -896,7 +1039,11 @@ class CliAgentAdapter(BaseAdapter):
 
         prompt = _extract_case_prompt(case)
         cmd = self._build_command(binary_path, prompt)
-        env = os.environ.copy()
+        env = self._build_subprocess_env(
+            eval_token=eval_token,
+            eval_run_id=eval_run_id,
+            fallback_run_id=run_id,
+        )
 
         t0 = time.perf_counter()
         try:
@@ -1007,6 +1154,8 @@ class CliAgentAdapter(BaseAdapter):
         workdir: Path,
         session_id: str | None = None,
         run_id: str = "",
+        eval_token: str | None = None,
+        eval_run_id: str | None = None,
     ) -> tuple[AgentOutput, str | None, str]:
         """在调用方托管的 workdir 中执行单轮会话并延续 session_id。
 
@@ -1045,7 +1194,11 @@ class CliAgentAdapter(BaseAdapter):
             return _error_result(hint)
 
         cmd = self._build_session_command(binary_path, prompt, session_id=active_session_id)
-        env = os.environ.copy()
+        env = self._build_subprocess_env(
+            eval_token=eval_token,
+            eval_run_id=eval_run_id,
+            fallback_run_id=run_id,
+        )
         session_dir = Path(workdir)
 
         t0 = time.perf_counter()

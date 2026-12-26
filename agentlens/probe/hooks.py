@@ -18,6 +18,9 @@ from agentlens.probe.client import ProbeClient, ProbeClientError
 from agentlens.probe.config import ENV_PROBE_HOME, ProbeConfig
 
 PROBE_HOOK_MARKER = "agentlens-probe-hook"
+ENV_EVAL_TOKEN = "AGENTLENS_EVAL_TOKEN"
+ENV_EVAL_RUN_ID = "AGENTLENS_EVAL_RUN_ID"
+EVAL_TOKEN_HEADER = "X-AgentLens-Eval-Token"
 HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
 BLOCKING_DECISIONS = frozenset({"refuse", "block_session", "quarantine"})
 BLOCK_EXIT_CODE = 2
@@ -287,6 +290,35 @@ def parse_claude_hook_stdin(stage: str, stdin_text: str) -> dict[str, Any]:
     return payload
 
 
+def _extract_policy_ids(result: dict[str, Any]) -> list[str]:
+    raw_matched = result.get("matched_policies")
+    if not isinstance(raw_matched, list):
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for item in raw_matched:
+        pid = ""
+        if isinstance(item, dict):
+            pid = str(item.get("id") or "").strip()
+        elif isinstance(item, str):
+            pid = item.strip()
+        if pid and pid not in seen:
+            seen.add(pid)
+            ids.append(pid)
+    return ids
+
+
+def _format_policy_block_marker(
+    decision: str,
+    reason: str,
+    matched_policies: dict[str, Any] | list[Any] | None = None,
+) -> str:
+    policy_ids = _extract_policy_ids({"matched_policies": matched_policies})
+    if policy_ids:
+        return f"[agentlens-probe policy={','.join(policy_ids)} decision={decision}] {reason}"
+    return f"[agentlens-probe decision={decision}] {reason}"
+
+
 def run_hook_from_stdin(
     stage: str,
     config: ProbeConfig,
@@ -310,16 +342,33 @@ def run_hook_from_stdin(
             return BLOCK_EXIT_CODE, {"decision": "refuse", "refusal_message": msg}
         return 0, {"decision": "allow", "skipped": True, "reason": f"invalid_stdin: {exc}"}
 
+    eval_token = (os.environ.get(ENV_EVAL_TOKEN) or "").strip()
+    eval_run_id = (os.environ.get(ENV_EVAL_RUN_ID) or "").strip()
+    if eval_run_id:
+        meta = payload.get("meta")
+        if not isinstance(meta, dict):
+            meta = {}
+            payload["meta"] = meta
+        meta["eval_run_id"] = eval_run_id
+
     probe_client = client if client is not None else ProbeClient(config, home=home)
     try:
-        result = probe_client.check_guard(payload)
+        if eval_token:
+            result = probe_client.check_guard(
+                payload,
+                extra_headers={EVAL_TOKEN_HEADER: eval_token},
+            )
+        else:
+            result = probe_client.check_guard(payload)
     except ProbeClientError as exc:
         if exc.status_code in (401, 403):
+            auth_decision = "quarantine" if exc.status_code == 403 else "refuse"
             label = "主体已被隔离或权限被拒" if exc.status_code == 403 else "探测器凭证无效或已失效"
-            msg = f"[agentlens-probe] {label}（HTTP {exc.status_code}），操作已被强制阻断。"
+            reason = f"{label}（HTTP {exc.status_code}），操作已被强制阻断。"
+            msg = f"[agentlens-probe error=http_{exc.status_code} decision={auth_decision}] {reason}"
             err_stream.write(msg + "\n")
             return BLOCK_EXIT_CODE, {
-                "decision": "quarantine" if exc.status_code == 403 else "refuse",
+                "decision": auth_decision,
                 "refusal_message": msg,
                 "blocked_reason": str(exc),
                 "status_code": exc.status_code,
@@ -337,7 +386,9 @@ def run_hook_from_stdin(
             or result.get("blocked_reason")
             or f"操作已被 AgentLens 安全策略拦截（decision={decision}）。"
         )
-        err_stream.write(f"[agentlens-probe] {reason}\n")
+        err_stream.write(
+            _format_policy_block_marker(decision, str(reason), result.get("matched_policies")) + "\n"
+        )
         return BLOCK_EXIT_CODE, result
 
     return 0, result

@@ -42,6 +42,35 @@ class ProbeClientError(RuntimeError):
         self.status_code = status_code
 
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """凭证只发给配置的审计端：拒绝跟随任何重定向。
+
+    urllib 默认会把请求头（含 `X-Probe-Token`）原样带到重定向目标，307/308 还会连同
+    请求体（enroll 的账号密码）一起转发；公共 Wi-Fi 的强制门户、误配的反向代理都可能
+    把探针引到别的主机。审计端地址填错时应直接失败并提示，而不是悄悄换一个目标。
+    """
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+# 保留 urllib 默认的代理 / TLS / 错误处理，仅替换重定向行为
+_OPENER = urllib.request.build_opener(_RefuseRedirect)
+
+
+def _open(req: urllib.request.Request, *, timeout: float) -> Any:
+    """发出请求的唯一出口（测试可替换）；重定向在此被拒并以上游 3xx 状态码报错。"""
+    return _OPENER.open(req, timeout=timeout)
+
+
 class ProbeClient:
     """基于 urllib.request 的轻量审计端客户端。"""
 
@@ -54,12 +83,22 @@ class ProbeClient:
         self.config = config
         self.home = home
 
-    def _headers(self, *, has_body: bool = False) -> dict[str, str]:
+    def _headers(
+        self,
+        *,
+        has_body: bool = False,
+        extra_headers: dict[str, str] | None = None,
+        include_token: bool = True,
+    ) -> dict[str, str]:
         headers = {"Accept": "application/json"}
         if has_body:
             headers["Content-Type"] = "application/json"
-        if self.config.token:
+        if include_token and self.config.token:
             headers["X-Probe-Token"] = self.config.token
+        if extra_headers:
+            for key, value in extra_headers.items():
+                if key and value:
+                    headers[key] = str(value)
         return headers
 
     def _request_json(
@@ -67,6 +106,9 @@ class ProbeClient:
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        include_token: bool = True,
     ) -> dict[str, Any]:
         url = f"{self.config.server_url.rstrip('/')}{path}"
         body = (
@@ -77,11 +119,15 @@ class ProbeClient:
         req = urllib.request.Request(
             url,
             data=body,
-            headers=self._headers(has_body=body is not None),
+            headers=self._headers(
+                has_body=body is not None,
+                extra_headers=extra_headers,
+                include_token=include_token,
+            ),
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
+            with _open(req, timeout=self.config.timeout_s) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw) if raw.strip() else {}
                 if not isinstance(parsed, dict):
@@ -124,10 +170,20 @@ class ProbeClient:
                 "status_code": exc.status_code,
             }
 
-    def check_guard(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def check_guard(
+        self,
+        payload: dict[str, Any],
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """调用 POST /api/guard/check；审计端不可达时按 fail_mode 降级。"""
         try:
-            result = self._request_json("POST", "/api/guard/check", payload)
+            result = self._request_json(
+                "POST",
+                "/api/guard/check",
+                payload,
+                extra_headers=extra_headers,
+            )
             result.setdefault("offline", False)
             return result
         except ProbeClientError as exc:
