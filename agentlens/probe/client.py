@@ -195,3 +195,27 @@ class ProbeClient:
     def push_trace(self, trace_dict: dict[str, Any]) -> dict[str, Any]:
         """推送单条 Trace 到 POST /api/ingest/trace（携带 X-Probe-Token）。"""
         return self._request_json("POST", "/api/ingest/trace", trace_dict)
+
+    def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """上报设备/智能体资产心跳到 POST /api/probe/heartbeat（携带 X-Probe-Token）。"""
+        return self._request_json("POST", "/api/probe/heartbeat", payload)
+
+    def lease_job(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """领取控制面下发的任务（POST /api/probe/jobs/lease）。"""
+        return self._request_json("POST", "/api/probe/jobs/lease", payload)
+
+    def job_heartbeat(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """任务租约续期并查询取消（POST /api/probe/jobs/<job_id>/heartbeat）。"""
+        from urllib.parse import quote
+
+        return self._request_json(
+            "POST", f"/api/probe/jobs/{quote(str(job_id), safe='')}/heartbeat", payload
+        )
+
+    def post_job_result(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """回传任务原始证据（POST /api/probe/jobs/<job_id>/result）。"""
+        from urllib.parse import quote
+
+        return self._request_json(
+            "POST", f"/api/probe/jobs/{quote(str(job_id), safe='')}/result", payload
+        )

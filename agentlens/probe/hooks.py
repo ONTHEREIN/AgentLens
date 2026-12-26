@@ -9,13 +9,14 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, TextIO
 
-from agentlens.probe.client import ProbeClient
-from agentlens.probe.config import ENV_PROBE_HOME, ProbeConfig
+from agentlens.probe.client import ProbeClient, ProbeClientError
+from agentlens.probe.config import VALID_FAIL_MODES, ProbeConfig
 
 PROBE_HOOK_MARKER = "agentlens-probe-hook"
 HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
@@ -54,24 +55,49 @@ def _has_marker(item: Any) -> bool:
     return PROBE_HOOK_MARKER in json.dumps(item, ensure_ascii=False)
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _join_args(args: list[str]) -> str:
+    """按当前平台规则拼接参数：POSIX 用 shlex.quote，Windows 用 list2cmdline。"""
+    if _is_windows():
+        return subprocess.list2cmdline(args)
+    return " ".join(shlex.quote(arg) for arg in args)
+
+
 def _build_hook_command(
     stage: str,
     *,
     probe_command: str | None = None,
     probe_home: Path | str | None = None,
 ) -> str:
-    if probe_command and probe_command.strip():
-        cmd_prefix = probe_command.strip()
-    else:
-        found = shutil.which("agentlens-probe")
-        if found:
-            cmd_prefix = shlex.quote(found)
-        else:
-            cmd_prefix = f"{shlex.quote(sys.executable)} -m agentlens.probe"
-    env_parts = [f"AGENTLENS_PROBE_HOOK={PROBE_HOOK_MARKER}"]
+    """生成跨平台参数式 Hook 命令（不再使用 POSIX 的 `VAR=val` 内联环境变量前缀）。
+
+    形如::
+
+        <probe_cmd> [--home <probe_home>] hook-run --stage <stage> --hook-marker agentlens-probe-hook
+
+    `--hook-marker` 让 `PROBE_HOOK_MARKER` 始终出现在命令中，使 `_has_marker`
+    的幂等去重/卸载逻辑继续有效。
+    """
+    tail: list[str] = []
     if probe_home is not None:
-        env_parts.append(f"{ENV_PROBE_HOME}={shlex.quote(str(Path(probe_home).expanduser().resolve()))}")
-    return f"{' '.join(env_parts)} {cmd_prefix} hook-run --stage {stage}"
+        # 用 os.path（而非 pathlib.Path）解析，避免平台分支在测试 mock os.name 时选错 Path 类
+        resolved_home = os.path.realpath(os.path.expanduser(str(probe_home)))
+        tail.extend(["--home", resolved_home])
+    tail.extend(["hook-run", "--stage", stage, "--hook-marker", PROBE_HOOK_MARKER])
+
+    if probe_command and probe_command.strip():
+        # 自定义命令可能是带参数或带空格的原始命令串，整体作为前缀保留，仅引用附加参数
+        return f"{probe_command.strip()} {_join_args(tail)}"
+
+    found = shutil.which("agentlens-probe")
+    if found:
+        base = [found]
+    else:
+        base = [sys.executable, "-m", "agentlens.probe"]
+    return _join_args([*base, *tail])
 
 
 def install_claude_code_hook(
@@ -287,6 +313,51 @@ def parse_claude_hook_stdin(stage: str, stdin_text: str) -> dict[str, Any]:
     return payload
 
 
+def _emit_stderr(err_stream: TextIO, message: str) -> None:
+    """向 stderr 写入一行带前缀的提示；写入失败不得反过来影响拦截决策。"""
+    try:
+        err_stream.write(f"[agentlens-probe] {message}\n")
+    except Exception:  # noqa: BLE001 - stderr 写入失败时仍要返回正确的退出码
+        pass
+
+
+def _normalize_fail_mode(fail_mode: Any) -> str:
+    mode = str(fail_mode or "").strip().lower()
+    return mode if mode in VALID_FAIL_MODES else "fail-closed"
+
+
+def handle_hook_config_error(
+    exc: BaseException,
+    *,
+    fail_mode: str | None = None,
+    stderr: TextIO | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """配置加载失败时的受控收口：读不出 fail_mode 或为 fail-closed 时阻断（exit 2）。
+
+    返回 (退出码, 结果字典)，绝不向上抛异常/打印 traceback。
+    """
+    err_stream = stderr if stderr is not None else sys.stderr
+    mode = _normalize_fail_mode(fail_mode)
+    if mode == "fail-closed":
+        reason = f"探测器配置损坏，按 fail-closed 阻断：{exc}"
+        _emit_stderr(err_stream, reason)
+        return BLOCK_EXIT_CODE, {
+            "decision": "refuse",
+            "refusal_message": f"[agentlens-probe] {reason}",
+            "error": str(exc),
+            "fail_mode": mode,
+        }
+    _emit_stderr(err_stream, f"探测器配置损坏，按 {mode} 放行：{exc}")
+    return 0, {
+        "decision": "allow",
+        "offline": True,
+        "skipped": True,
+        "reason": "config_error",
+        "error": str(exc),
+        "fail_mode": mode,
+    }
+
+
 def run_hook_from_stdin(
     stage: str,
     config: ProbeConfig,
@@ -296,7 +367,13 @@ def run_hook_from_stdin(
     client: ProbeClient | None = None,
     stderr: TextIO | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """执行一次 Hook 检测：拦截决策返回退出码 2 并将拒答理由写入 stderr，否则返回 0。"""
+    """执行一次 Hook 检测：拦截决策返回退出码 2 并将拒答理由写入 stderr，否则返回 0。
+
+    顶层收口约定（Claude Code 只把退出码 2 当阻断，1 是非阻断错误，因此绝不能裸抛异常）：
+    - 401/403：恒定写 stderr 并返回 2（探针凭证失效/被隔离，禁止 fail-open 绕过）；
+    - 其他 ProbeClientError：保守按阻断处理返回 2；
+    - 其他未预期异常：按 fail_mode 决策（fail-closed → 2，否则 0），写 stderr 但无 traceback。
+    """
     err_stream = stderr if stderr is not None else sys.stderr
     if not stdin_text or not stdin_text.strip():
         return 0, {"decision": "allow", "skipped": True, "reason": "empty_stdin"}
@@ -310,8 +387,47 @@ def run_hook_from_stdin(
             return BLOCK_EXIT_CODE, {"decision": "refuse", "refusal_message": msg}
         return 0, {"decision": "allow", "skipped": True, "reason": f"invalid_stdin: {exc}"}
 
-    probe_client = client if client is not None else ProbeClient(config, home=home)
-    result = probe_client.check_guard(payload)
+    try:
+        probe_client = client if client is not None else ProbeClient(config, home=home)
+        result = probe_client.check_guard(payload)
+        if not isinstance(result, dict):
+            raise TypeError(f"guard check returned {type(result).__name__}, expected dict")
+    except ProbeClientError as exc:
+        status = getattr(exc, "status_code", None)
+        if status in (401, 403):
+            reason = (
+                f"审计端拒绝探针凭证（HTTP {status}），探针可能已被隔离或 token 已失效，"
+                "本次操作按安全策略阻断。"
+            )
+        else:
+            reason = f"与审计端通信异常，本次操作按安全策略阻断：{exc}"
+        _emit_stderr(err_stream, reason)
+        return BLOCK_EXIT_CODE, {
+            "decision": "refuse",
+            "refusal_message": f"[agentlens-probe] {reason}",
+            "error": str(exc),
+            "status_code": status,
+        }
+    except Exception as exc:  # noqa: BLE001 - Hook 顶层收口，禁止 traceback 退出 1
+        mode = _normalize_fail_mode(getattr(config, "fail_mode", None))
+        detail = f"{type(exc).__name__}: {exc}"
+        if mode == "fail-closed":
+            reason = f"执行 Hook 判定时发生未预期异常，按 fail-closed 阻断：{detail}"
+            _emit_stderr(err_stream, reason)
+            return BLOCK_EXIT_CODE, {
+                "decision": "refuse",
+                "refusal_message": f"[agentlens-probe] {reason}",
+                "error": str(exc),
+                "fail_mode": mode,
+            }
+        _emit_stderr(err_stream, f"执行 Hook 判定时发生未预期异常，按 {mode} 放行：{detail}")
+        return 0, {
+            "decision": "allow",
+            "offline": True,
+            "error": str(exc),
+            "fail_mode": mode,
+        }
+
     decision = str(result.get("decision") or "allow")
 
     if decision in BLOCKING_DECISIONS:
@@ -320,7 +436,7 @@ def run_hook_from_stdin(
             or result.get("blocked_reason")
             or f"操作已被 AgentLens 安全策略拦截（decision={decision}）。"
         )
-        err_stream.write(f"[agentlens-probe] {reason}\n")
+        _emit_stderr(err_stream, str(reason))
         return BLOCK_EXIT_CODE, result
 
     return 0, result

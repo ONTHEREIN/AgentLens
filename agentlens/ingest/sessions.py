@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 from ..schema import (
     GenerateSpan,
@@ -1103,10 +1104,24 @@ def _epoch_ms_to_dt(val: Any) -> datetime | None:
         return None
 
 
+def _sqlite_readonly_uri(db_path: Path | str) -> str:
+    """构造跨平台只读 SQLite file URI（正斜杠 + URI 编码）。
+
+    Windows 路径（``C:\\Users\\...\\opencode.db``）若直接拼进 ``file:`` URI 会因反斜杠/
+    空格/特殊字符导致打开失败或解析歧义，这里统一转为正斜杠并做 percent-encoding。
+    """
+    if os.name == "nt":
+        raw = Path(db_path).resolve().as_posix()
+    else:
+        # 非 Windows 主机上也可能收到 Windows 形态的路径字符串（测试/远端路径），统一反斜杠
+        raw = str(db_path).replace("\\", "/")
+    return f"file:{quote(raw, safe='/:')}?mode=ro"
+
+
 def parse_opencode_db(db_path: Path, *, limit_sessions: int = 20) -> list[dict[str, Any]]:
     """以只读方式解析 OpenCode SQLite 数据库中的最近会话。"""
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(_sqlite_readonly_uri(db_path), uri=True, timeout=2.0)
     except sqlite3.Error:
         return []
 
@@ -1283,9 +1298,19 @@ def _read_dsh_events(file: Path) -> list[dict[str, Any]]:
         zstdcat = shutil.which("zstdcat") or shutil.which("zstd")
         if not zstdcat:
             return []
-        cmd = [zstdcat, str(file)] if Path(zstdcat).name == "zstdcat" else [zstdcat, "-dc", str(file)]
+        # 兼容 Windows 的 zstdcat.exe；先统一分隔符，保证非 Windows 主机收到反斜杠路径也能判断
+        zstd_name = Path(str(zstdcat).replace("\\", "/")).stem.lower()
+        cmd = [zstdcat, str(file)] if zstd_name == "zstdcat" else [zstdcat, "-dc", str(file)]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
             if proc.returncode != 0:
                 return []
             raw_text = proc.stdout
@@ -1489,6 +1514,427 @@ _SOURCE_PARSERS: dict[str, Callable[[Path], list[dict[str, Any]]]] = {
     "gemini-cli": parse_gemini_cli_session,
     "cursor": parse_cursor_session,
 }
+
+
+# ------------------------------------------------- 通用 JSONL preset (generic-jsonl)
+
+
+def _generic_record_text(value: Any) -> str:
+    """从字符串 / 块列表 / 嵌套消息字典中尽力提取纯文本。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return _extract_text_blocks(value)
+    if isinstance(value, dict):
+        for key in ("content", "text", "message"):
+            if key in value:
+                return _generic_record_text(value[key])
+        return ""
+    return str(value).strip()
+
+
+def _generic_record_ts(rec: dict[str, Any]) -> datetime | None:
+    raw: Any = rec.get("timestamp")
+    if raw is None:
+        raw = rec.get("ts")
+    if raw is None:
+        raw = rec.get("time")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return _epoch_ms_to_dt(raw)
+    return _parse_iso_ts(str(raw))
+
+
+def _generic_thinking_notes(rec: dict[str, Any]) -> list[str]:
+    raw = rec.get("thinking")
+    if raw is None:
+        raw = rec.get("reasoning")
+    if isinstance(raw, str):
+        txt = raw.strip()
+        return [txt] if txt else []
+    if isinstance(raw, list):
+        notes: list[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                notes.append(item.strip())
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content") or item.get("description")
+                if isinstance(txt, str) and txt.strip():
+                    notes.append(txt.strip())
+        return notes
+    return []
+
+
+def _generic_tool_events(rec: dict[str, Any], content: Any) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    raw_tools = rec.get("tool_calls")
+    if raw_tools is None:
+        raw_tools = rec.get("toolCalls")
+    if raw_tools is None:
+        raw_tools = rec.get("tools")
+    if isinstance(raw_tools, list):
+        for tc in raw_tools:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(tc.get("name") or fn.get("name") or "tool")
+            if "args" in tc:
+                args = tc.get("args")
+            elif "arguments" in fn:
+                args = fn.get("arguments")
+            else:
+                args = tc.get("arguments")
+            output: Any = None
+            has_output = False
+            for key in ("output", "result", "observation"):
+                if key in tc and tc.get(key) is not None:
+                    output = tc.get(key)
+                    has_output = True
+                    break
+            status = str(tc.get("status") or "").strip().lower()
+            ok_val = tc.get("ok")
+            if ok_val is None:
+                ok_val = status not in ("error", "failed", "failure", "cancelled")
+            events.append(
+                {
+                    "name": name,
+                    "args": args if isinstance(args, dict) else (args or {}),
+                    "has_output": has_output,
+                    "ok": bool(ok_val),
+                    "output": output,
+                }
+            )
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in ("tool_use", "tool_call"):
+                events.append(
+                    {
+                        "name": str(block.get("name") or "tool"),
+                        "args": block.get("input") or block.get("args") or {},
+                        "has_output": False,
+                        "ok": True,
+                    }
+                )
+    return events
+
+
+def parse_generic_jsonl_session(file: Path) -> list[dict[str, Any]]:
+    """解析通用逐行 JSON 会话日志为多条 AgentLens Trace（每个用户提问一轮）。
+
+    每行一条 JSON 记录，兼容以下形态（可混用）：
+
+    - ``{"role": "user"|"assistant", "content"|"text": ...}``
+    - ``{"user": ...}`` / ``{"assistant": ...}``（纯键，单行可同时带 user+assistant）
+    - 助手记录可携带 ``tool_calls`` / ``tools``：
+      ``[{"name","args","output","ok"}]`` 或 ``content`` 中的 ``tool_use`` 块
+    - 可选 ``thinking`` / ``reasoning``、``model``、``timestamp`` / ``ts``、
+      ``session_id`` / ``sessionId``、``cwd``
+    """
+    records: list[dict[str, Any]] = []
+    try:
+        for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                records.append(obj)
+    except OSError:
+        return []
+    if not records:
+        return []
+
+    session_id = ""
+    cwd: str | None = None
+    default_model = "generic-jsonl"
+    for rec in records:
+        if not session_id:
+            for key in (
+                "session_id",
+                "sessionId",
+                "conversation_id",
+                "conversationId",
+                "session",
+            ):
+                val = rec.get(key)
+                if isinstance(val, str) and val.strip():
+                    session_id = val.strip()
+                    break
+        if cwd is None:
+            for key in ("cwd", "working_directory", "directory"):
+                val = rec.get(key)
+                if isinstance(val, str) and val.strip():
+                    cwd = val.strip()
+                    break
+        if rec.get("model"):
+            default_model = str(rec["model"])
+    if not session_id:
+        session_id = file.stem
+
+    traces: list[dict[str, Any]] = []
+    history: list[dict[str, str]] = []
+    turn_idx = 0
+    cur_user: str | None = None
+    cur_dt: datetime | None = None
+    cur_end_dt: datetime | None = None
+    cur_model = default_model
+    cur_thinking: list[str] = []
+    cur_tools: list[dict[str, Any]] = []
+    cur_answers: list[str] = []
+    cur_has_error = False
+
+    def _reset() -> None:
+        nonlocal cur_user, cur_dt, cur_end_dt, cur_model, cur_thinking, cur_tools, cur_answers, cur_has_error
+        cur_user = None
+        cur_dt = None
+        cur_end_dt = None
+        cur_model = default_model
+        cur_thinking = []
+        cur_tools = []
+        cur_answers = []
+        cur_has_error = False
+
+    def _flush() -> None:
+        nonlocal turn_idx
+        if cur_user is None:
+            return
+        answer = "\n\n".join(a for a in cur_answers if a).strip()
+        if not answer and not cur_tools:
+            _reset()
+            return
+        latency_ms = 0.0
+        if cur_dt and cur_end_dt and cur_end_dt >= cur_dt:
+            latency_ms = (cur_end_dt - cur_dt).total_seconds() * 1000.0
+        traces.append(
+            _build_turn_trace(
+                source="generic-jsonl",
+                session_id=session_id,
+                turn_index=turn_idx,
+                date_str=_date_tag(cur_dt, file),
+                model=cur_model,
+                user_text=cur_user,
+                history_messages=history[-6:],
+                answer_text=answer,
+                thinking_notes=list(cur_thinking),
+                tool_events=list(cur_tools),
+                latency_ms=latency_ms,
+                tokens=(0, 0),
+                cwd=cwd,
+                has_error=cur_has_error,
+            )
+        )
+        history.append({"role": "user", "content": _truncate(cur_user, 600)})
+        if answer:
+            history.append({"role": "assistant", "content": _truncate(answer, 600)})
+        turn_idx += 1
+        _reset()
+
+    for rec in records:
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        role = str(rec.get("role") or msg.get("role") or rec.get("type") or "").strip().lower()
+        ts = _generic_record_ts(rec)
+        content = rec.get("content") if "content" in rec else msg.get("content")
+        if content is None and "text" in rec:
+            content = rec.get("text")
+
+        # 用户输入：纯 user 键优先，其次 role=user
+        user_text: str | None = None
+        if "user" in rec:
+            user_text = _generic_record_text(rec.get("user"))
+        elif role in ("user", "human", "input"):
+            user_text = _generic_record_text(content)
+        if user_text is not None and user_text.strip():
+            cleaned = _clean_user_text(user_text)
+            if cleaned:
+                if cur_user is not None:
+                    _flush()
+                cur_user = cleaned
+                cur_dt = ts
+                cur_end_dt = None
+                cur_model = default_model
+                cur_thinking = []
+                cur_tools = []
+                cur_answers = []
+                cur_has_error = False
+
+        # 助手输出：纯 assistant 键优先，其次 role=assistant
+        asst_present = False
+        asst_text = ""
+        if "assistant" in rec:
+            asst_present = True
+            asst_text = _generic_record_text(rec.get("assistant"))
+        elif role in ("assistant", "ai", "model", "output", "completion"):
+            asst_present = True
+            asst_text = _generic_record_text(content)
+        if asst_present and cur_user is not None:
+            if asst_text:
+                cur_answers.append(asst_text)
+            tool_events = _generic_tool_events(rec, content)
+            cur_tools.extend(tool_events)
+            cur_thinking.extend(_generic_thinking_notes(rec))
+            if rec.get("model"):
+                cur_model = str(rec["model"])
+            if asst_text or tool_events:
+                if ts is not None:
+                    cur_end_dt = ts
+                if cur_dt is None:
+                    cur_dt = ts
+            if rec.get("error") or str(rec.get("status") or "").strip().lower() in (
+                "error",
+                "failed",
+                "failure",
+            ):
+                cur_has_error = True
+    _flush()
+    return traces
+
+
+PRESET_PARSERS: dict[str, Callable[..., list[dict[str, Any]]]] = {
+    "claude-code": parse_claude_code_session,
+    "codex": parse_codex_session,
+    "workbuddy": parse_workbuddy_session,
+    "opencode": parse_opencode_db,
+    "dsh": parse_dsh_session,
+    "gemini-cli": parse_gemini_cli_session,
+    "cursor": parse_cursor_session,
+    "generic-jsonl": parse_generic_jsonl_session,
+}
+
+
+@dataclass(frozen=True)
+class SourceEntry:
+    """运行时源表条目：内置源或自定义智能体实例。"""
+
+    id: str
+    kind: str  # "builtin" | "custom"
+    preset: str
+    name: str
+    finder: Callable[..., list[Path]]
+    parser: Callable[..., list[dict[str, Any]]]
+    paths: tuple[str, ...] = ()
+    supports_hook: bool = False
+    description: str = ""
+    custom_agent: Any = None
+
+
+def _builtin_default_paths(source_id: str, home_dir: Path) -> list[str]:
+    mapping: dict[str, Path] = {
+        "claude-code": home_dir / ".claude" / "projects",
+        "codex": home_dir / ".codex" / "sessions",
+        "workbuddy": home_dir / ".workbuddy" / "projects",
+        "opencode": home_dir / ".local" / "share" / "opencode" / "opencode.db",
+        "dsh": home_dir / ".dsh" / "sessions",
+        "gemini-cli": home_dir / ".gemini" / "tmp",
+        "cursor": home_dir / ".cursor" / "projects",
+    }
+    if source_id == "opencode":
+        try:
+            db = _opencode_db_path(home_dir)
+        except OSError:
+            db = None
+        if db is not None:
+            return [str(db)]
+    target = mapping.get(source_id)
+    return [str(target)] if target is not None else []
+
+
+def _custom_source_entry(agent: Any, parser: Callable[..., list[dict[str, Any]]]) -> SourceEntry:
+    preset = str(getattr(agent, "preset", "") or "")
+    paths = tuple(str(p) for p in (getattr(agent, "paths", None) or []))
+
+    def _finder(_home: Path | None = None, _agent: Any = agent) -> list[Path]:
+        from agentlens.probe.custom import find_agent_files
+
+        return find_agent_files(_agent)[0]
+
+    description = f"custom · {preset} · " + (", ".join(paths) if paths else "(no paths)")
+    return SourceEntry(
+        id=str(agent.id),
+        kind="custom",
+        preset=preset,
+        name=str(getattr(agent, "name", "") or agent.id),
+        finder=_finder,
+        parser=parser,
+        paths=paths,
+        supports_hook=preset == "claude-code",
+        description=description,
+        custom_agent=agent,
+    )
+
+
+def build_source_table(
+    home: Path | str | None = None,
+    custom_agents: list[Any] | None = None,
+) -> dict[str, SourceEntry]:
+    """构建运行时源表：内置 7 源（实时候选 ``_SOURCE_FINDERS``/``_SOURCE_PARSERS``）+ 自定义实例。
+
+    自定义实例只按自身 ``paths + glob`` 查找，不叠加内置默认路径；同 id 重复或与内置冲突时忽略后者。
+    """
+    home_dir = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    table: dict[str, SourceEntry] = {}
+    for sid in SOURCE_ORDER:
+        spec = SOURCE_SPECS[sid]
+        table[sid] = SourceEntry(
+            id=sid,
+            kind="builtin",
+            preset=sid,
+            name=spec.name,
+            finder=_SOURCE_FINDERS[sid],
+            parser=_SOURCE_PARSERS[sid],
+            paths=tuple(_builtin_default_paths(sid, home_dir)),
+            supports_hook=spec.supports_hook,
+            description=spec.description,
+        )
+    for agent in custom_agents or []:
+        agent_id = str(getattr(agent, "id", "") or "")
+        if not agent_id or agent_id in table:
+            continue
+        preset = str(getattr(agent, "preset", "") or "")
+        parser = PRESET_PARSERS.get(preset)
+        if parser is None:
+            continue
+        table[agent_id] = _custom_source_entry(agent, parser)
+    return table
+
+
+def rewrite_trace_source(
+    trace: dict[str, Any],
+    *,
+    source_id: str,
+    preset: str | None = None,
+) -> dict[str, Any]:
+    """把某 preset 解析出的 trace 重写为自定义源命名空间（adapter/run_id/case_id/conversation_id）。"""
+    if not isinstance(trace, dict):
+        return trace
+    out = dict(trace)
+    out["adapter"] = source_id
+    run_id = str(out.get("run_id") or "")
+    if run_id:
+        if preset and run_id.startswith(f"chat-{preset}-"):
+            out["run_id"] = f"chat-{source_id}-" + run_id[len(f"chat-{preset}-") :]
+        elif run_id.startswith("chat-") and not run_id.startswith(f"chat-{source_id}-"):
+            out["run_id"] = f"chat-{source_id}-" + run_id[len("chat-") :]
+    conv = str(out.get("conversation_id") or "")
+    if conv and not conv.startswith(f"{source_id}-"):
+        out["conversation_id"] = _safe_id(f"{source_id}-{conv}", 56)
+    cid = str(out.get("case_id") or "")
+    if cid and not cid.startswith(f"{source_id}-"):
+        out["case_id"] = _safe_id(f"{source_id}-{cid}", 64)
+    meta = out.get("meta")
+    if isinstance(meta, dict):
+        meta = dict(meta)
+        meta["agent_source"] = source_id
+        out["meta"] = meta
+    return out
 
 
 # ------------------------------------------------------- 增量去重落盘 & 通用推送
@@ -1800,48 +2246,102 @@ def uninstall_claude_code_hook(*, home: Path | None = None) -> dict[str, Any]:
     return {"ok": True, "enabled": False, "removed": removed, "settings_path": str(p)}
 
 
+def _synced_live_stats(source_id: str, out_dir: Path) -> tuple[int, int]:
+    """统计 live_chats/ 中该源已落盘的 runs 数与 turns 数。"""
+    synced_files = sorted(out_dir.glob(f"{source_id}-*.jsonl")) if out_dir.is_dir() else []
+    synced_turns = 0
+    for sf in synced_files:
+        try:
+            synced_turns += sum(
+                1 for ln in sf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
+            )
+        except OSError:
+            pass
+    return len(synced_files), synced_turns
+
+
 def detect_session_sources(
-    *,
     root: Path,
     home: Path | None = None,
+    custom_agents: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """探测本机主流外部 Agent 的会话日志目录与同步状态。"""
+    """探测本机内置 7 源与自定义被控智能体的会话日志目录及同步状态。
+
+    返回项在原有字段上统一追加 ``custom`` / ``preset`` / ``paths`` / ``errors``；
+    自定义项的自定义检测失败以错误码区分（``path_not_found`` / ``permission_denied`` /
+    ``no_files`` / ``disabled``），不静默。
+    """
     home_dir = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
     out_dir = live_chats_dir(root)
     hook_enabled = _is_claude_hook_installed(home_dir)
+    agents = list(custom_agents or [])
+    table = build_source_table(home_dir, agents)
 
     items: list[dict[str, Any]] = []
     for sid in SOURCE_ORDER:
+        entry = table.get(sid)
+        if entry is None:
+            continue
         spec = SOURCE_SPECS[sid]
-        files = _SOURCE_FINDERS[sid](home_dir)
-        synced_files = sorted(out_dir.glob(f"{sid}-*.jsonl")) if out_dir.is_dir() else []
-        synced_turns = 0
-        for sf in synced_files:
-            try:
-                synced_turns += sum(1 for ln in sf.read_text(encoding="utf-8").splitlines() if ln.strip())
-            except OSError:
-                pass
+        files = entry.finder(home_dir)
+        synced_runs, synced_turns = _synced_live_stats(sid, out_dir)
         items.append(
             {
                 "id": spec.id,
                 "name": spec.name,
                 "description": spec.description,
                 "detected": len(files) > 0,
-                "sessions_found": _count_sessions(sid, files),
-                "synced_runs": len(synced_files),
+                "sessions_found": _count_sessions(sid, files, entry.preset),
+                "synced_runs": synced_runs,
                 "synced_turns": synced_turns,
                 "supports_hook": spec.supports_hook,
                 "hook_enabled": hook_enabled if spec.id == "claude-code" else False,
+                "custom": False,
+                "preset": entry.preset,
+                "paths": list(entry.paths),
+                "errors": [],
+            }
+        )
+
+    if agents:
+        from agentlens.probe.custom import find_agent_files
+
+    for agent in agents:
+        agent_id = str(getattr(agent, "id", "") or "")
+        entry = table.get(agent_id)
+        if entry is None or entry.kind != "custom":
+            continue
+        if any(item["id"] == agent_id for item in items):
+            continue
+        files, errors, expanded = find_agent_files(entry.custom_agent)
+        synced_runs, synced_turns = _synced_live_stats(agent_id, out_dir)
+        items.append(
+            {
+                "id": agent_id,
+                "name": entry.name,
+                "description": entry.description,
+                "detected": len(files) > 0,
+                "sessions_found": _count_sessions(agent_id, files, entry.preset),
+                "synced_runs": synced_runs,
+                "synced_turns": synced_turns,
+                "supports_hook": entry.supports_hook,
+                "hook_enabled": False,
+                "custom": True,
+                "preset": entry.preset,
+                "paths": expanded,
+                "errors": errors,
             }
         )
     return items
 
 
-def _count_sessions(source_id: str, files: list[Path]) -> int:
-    if source_id != "opencode" or not files:
+def _count_sessions(source_id: str, files: list[Path], preset: str | None = None) -> int:
+    """统计会话数：``opencode`` preset（按 preset 或源 id 判定）读 SQLite session 表，其余返回文件数。"""
+    effective_preset = preset or source_id
+    if effective_preset != "opencode" or not files:
         return len(files)
     try:
-        conn = sqlite3.connect(f"file:{files[0]}?mode=ro", uri=True, timeout=1.0)
+        conn = sqlite3.connect(_sqlite_readonly_uri(files[0]), uri=True, timeout=1.0)
         try:
             row = conn.execute("SELECT count(*) FROM session").fetchone()
             return int(row[0]) if row else 0
