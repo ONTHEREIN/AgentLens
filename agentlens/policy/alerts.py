@@ -79,6 +79,8 @@ class AlertStore:
                         existing["updated_by"] = entry.get("operator", existing.get("updated_by", ""))
                         existing["note"] = entry.get("note", existing.get("note", ""))
                 else:
+                    entry.setdefault("token_id", "")
+                    entry.setdefault("device_id", "")
                     alerts[aid] = entry
         return alerts
 
@@ -93,6 +95,8 @@ class AlertStore:
         redacted_summary: str = "",
         session_id: str = "",
         actor_id: str = "",
+        token_id: str = "",
+        device_id: str = "",
         trace_id: str = "",
         span_id: str = "",
         policy_version: int = 1,
@@ -100,12 +104,16 @@ class AlertStore:
         raw_ref: str = "",
         raw_payload: dict[str, Any] | None = None,
         extra_keywords: Sequence[str] | None = None,
+        matched_rules: Sequence[str] | None = None,
         auto_redact: bool = True,
         status: str = "open",
         alert_id: str | None = None,
         created_at: str | None = None,
     ) -> dict[str, Any]:
-        """创建并追加一条告警记录；若提供 `raw_payload` 且配置了 `raw_store`，自动隔离保存原文。"""
+        """创建并追加一条告警记录；若提供 `raw_payload` 且配置了 `raw_store`，自动隔离保存原文。
+
+        `matched_rules` 记录命中的规则名（如 `deterministic:input_keywords`、`intent:tfidf_ngram`），供驾驶舱按层级计数。
+        """
         if status not in ALERT_STATUSES:
             raise ValueError(f"非法告警状态：{status!r}，可选：{ALERT_STATUSES}")
         if severity not in ALERT_SEVERITIES:
@@ -131,6 +139,8 @@ class AlertStore:
             "source": str(source or ""),
             "session_id": str(session_id or ""),
             "actor_id": str(actor_id or ""),
+            "token_id": str(token_id or ""),
+            "device_id": str(device_id or ""),
             "trace_id": str(trace_id or ""),
             "span_id": str(span_id or ""),
             "policy_id": str(policy_id or ""),
@@ -138,6 +148,7 @@ class AlertStore:
             "policy_mode": str(policy_mode),
             "severity": str(severity),
             "action_taken": str(action_taken or ""),
+            "matched_rules": [str(r) for r in (matched_rules or [])],
             "redacted_summary": summary_text,
             "raw_ref": resolved_raw_ref,
             "status": status,
@@ -165,6 +176,8 @@ class AlertStore:
         agent_id: str | None = None,
         source: str | None = None,
         action: str | None = None,
+        token_id: str | None = None,
+        device_id: str | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """按多维条件筛选告警，默认按创建时间倒序返回。"""
@@ -184,6 +197,10 @@ class AlertStore:
             if source and item.get("source") != source:
                 continue
             if action and item.get("action_taken") != action:
+                continue
+            if token_id and item.get("token_id") != token_id:
+                continue
+            if device_id and item.get("device_id") != device_id:
                 continue
             results.append(dict(item))
 

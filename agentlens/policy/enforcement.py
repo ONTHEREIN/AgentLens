@@ -246,33 +246,23 @@ class EnforcementStore:
         with self._lock:
             conn = self._connect()
             try:
-                if aid and tid:
-                    rows = conn.execute(
-                        """
-                        SELECT * FROM actor_quarantines
-                        WHERE (actor_id = ? OR token_id = ?) AND status = 'quarantined'
-                        ORDER BY id DESC
-                        """,
-                        (aid, tid),
-                    ).fetchall()
-                elif aid:
-                    rows = conn.execute(
-                        """
-                        SELECT * FROM actor_quarantines
-                        WHERE actor_id = ? AND status = 'quarantined'
-                        ORDER BY id DESC
-                        """,
-                        (aid,),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        """
-                        SELECT * FROM actor_quarantines
-                        WHERE token_id = ? AND status = 'quarantined'
-                        ORDER BY id DESC
-                        """,
-                        (tid,),
-                    ).fetchall()
+                clauses: list[str] = []
+                params: list[str] = []
+                if aid:
+                    clauses.append("(actor_id != '' AND actor_id = ?)")
+                    params.append(aid)
+                if tid:
+                    clauses.append("(token_id != '' AND token_id = ?)")
+                    params.append(tid)
+                where_match = " OR ".join(clauses)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM actor_quarantines
+                    WHERE ({where_match}) AND status = 'quarantined'
+                    ORDER BY id DESC
+                    """,
+                    params,
+                ).fetchall()
             finally:
                 conn.close()
         for row in rows:
@@ -578,6 +568,112 @@ class EnforcementStore:
                 conn.close()
         return updated
 
+    def quarantine_token(
+        self,
+        token_id: str,
+        *,
+        reason: str = "",
+        operator: str = "admin",
+        expires_in_s: int | None = None,
+        policy_id: str = "manual",
+        policy_version: int = 1,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """仅隔离单个 token_id（写入 actor_id=''，避免误伤同用户其他设备），并记录审计日志。"""
+        tid = str(token_id or "").strip()
+        if not tid:
+            raise ValueError("token_id 不能为空")
+        current = now or _utc_now()
+        created_iso = _iso_utc(current)
+        exp_iso = self._resolve_expires_at(now=current, ttl_seconds=expires_in_s)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN")
+                cur = conn.execute(
+                    """
+                    INSERT INTO actor_quarantines (
+                        actor_id, token_id, policy_id, policy_version,
+                        reason, status, created_at, expires_at, released_at, released_by
+                    )
+                    VALUES ('', ?, ?, ?, ?, 'quarantined', ?, ?, NULL, NULL)
+                    """,
+                    (
+                        tid,
+                        str(policy_id or "manual"),
+                        int(policy_version),
+                        str(reason or ""),
+                        created_iso,
+                        exp_iso,
+                    ),
+                )
+                row_id = int(cur.lastrowid)
+                self._write_audit_locked(
+                    conn,
+                    action="quarantine_token",
+                    target_type="token",
+                    target_id=tid,
+                    operator=str(operator or "admin"),
+                    reason=str(reason or ""),
+                    created_at=created_iso,
+                )
+                conn.execute("COMMIT")
+                row = conn.execute("SELECT * FROM actor_quarantines WHERE id = ?", (row_id,)).fetchone()
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        assert row is not None
+        return _row_to_actor_quarantine(row)
+
+    def release_token_quarantine(
+        self,
+        token_id: str,
+        *,
+        operator: str = "admin",
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> int:
+        """解除单个 token_id 的隔离记录并写入审计日志，返回解除的记录条数。"""
+        tid = str(token_id or "").strip()
+        if not tid:
+            raise ValueError("token_id 不能为空")
+        current = now or _utc_now()
+        ts_iso = _iso_utc(current)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN")
+                cur = conn.execute(
+                    """
+                    UPDATE actor_quarantines
+                    SET status = 'released', released_at = ?, released_by = ?
+                    WHERE token_id != '' AND token_id = ? AND status = 'quarantined'
+                    """,
+                    (ts_iso, str(operator or "admin"), tid),
+                )
+                updated = int(cur.rowcount)
+                if updated > 0:
+                    self._write_audit_locked(
+                        conn,
+                        action="release_token_quarantine",
+                        target_type="token",
+                        target_id=tid,
+                        operator=str(operator or "admin"),
+                        reason=str(reason or ""),
+                        created_at=ts_iso,
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return updated
+
     def release_quarantine(
         self,
         actor_id: str,
@@ -601,7 +697,7 @@ class EnforcementStore:
                     """
                     UPDATE actor_quarantines
                     SET status = 'released', released_at = ?, released_by = ?
-                    WHERE actor_id = ? AND status = 'quarantined'
+                    WHERE actor_id != '' AND actor_id = ? AND status = 'quarantined'
                     """,
                     (ts_iso, str(operator or "admin"), aid),
                 )

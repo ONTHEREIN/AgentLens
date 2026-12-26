@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
+from agentlens.policy.intent import IntentMatcher
 from agentlens.policy.schema import (
     ACTION_SEVERITY_ORDER,
     SEVERITY_ORDER,
@@ -25,6 +26,7 @@ from agentlens.policy.schema import (
     GroundednessRule,
     GuardCheckRequest,
     GuardCheckResponse,
+    IntentRule,
     Policy,
     PolicyMatch,
     PolicyMode,
@@ -182,6 +184,7 @@ class _CompiledPolicy:
     groundedness: GroundednessRule | None = None
     forbidden_claims: tuple[tuple[str, str], ...] = ()
     sequence: _CompiledSequence | None = None
+    intent: IntentRule | None = None
     is_candidate: bool = False
     loop_id: str | None = None
 
@@ -222,6 +225,7 @@ def _compile_policy(
     det = policy.rules.deterministic
     groundedness = policy.rules.groundedness
     seq_rule = policy.rules.sequence
+    intent_rule = policy.rules.intent
     exact_tools, wild_tools = _split_tool_patterns(det.tool_names)
 
     forbidden_claims: tuple[tuple[str, str], ...] = ()
@@ -258,6 +262,7 @@ def _compile_policy(
         groundedness=groundedness,
         forbidden_claims=forbidden_claims,
         sequence=compiled_sequence,
+        intent=intent_rule,
         is_candidate=is_candidate,
         loop_id=loop_id,
     )
@@ -406,10 +411,18 @@ def _serialize_tool_args(tool_args: Any) -> str:
 class PolicyEngine:
     """同步毫秒级确定性策略引擎。"""
 
-    def __init__(self, policies: Iterable[Policy] = ()) -> None:
+    def __init__(
+        self,
+        policies: Iterable[Policy] = (),
+        *,
+        intent_matcher: IntentMatcher | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._active: list[_CompiledPolicy] = []
         self._candidates: dict[str, _CompiledPolicy] = {}
+        self._intent_matcher = (
+            intent_matcher if intent_matcher is not None else IntentMatcher()
+        )
         self.reload(policies)
 
     @classmethod
@@ -439,6 +452,11 @@ class PolicyEngine:
                         **(
                             {"sequence": raw["sequence"]}
                             if raw.get("sequence") is not None
+                            else {}
+                        ),
+                        **(
+                            {"intent": raw["intent"]}
+                            if raw.get("intent") is not None
                             else {}
                         ),
                     },
@@ -503,9 +521,12 @@ class PolicyEngine:
 
         matched_policies: list[PolicyMatch] = []
         shadow_hits: list[PolicyMatch] = []
+        gray_hits: list[PolicyMatch] = []
 
         for compiled in active_list:
-            match = self._evaluate_single(compiled, req)
+            match, gray = self._evaluate_single_with_gray(compiled, req)
+            if gray is not None:
+                gray_hits.append(gray)
             if match is None:
                 continue
             if match.mode == "shadow":
@@ -514,7 +535,9 @@ class PolicyEngine:
                 matched_policies.append(match)
 
         for compiled in candidate_list:
-            match = self._evaluate_single(compiled, req)
+            match, gray = self._evaluate_single_with_gray(compiled, req)
+            if gray is not None:
+                gray_hits.append(gray)
             if match is not None:
                 shadow_hits.append(match)
 
@@ -544,6 +567,7 @@ class PolicyEngine:
             decision=decision,
             matched_policies=matched_policies,
             shadow_hits=shadow_hits,
+            gray_hits=gray_hits,
             refusal_message=refusal_message,
             latency_ms=latency_ms,
         )
@@ -553,15 +577,23 @@ class PolicyEngine:
         compiled: _CompiledPolicy,
         req: GuardCheckRequest,
     ) -> PolicyMatch | None:
+        match, _ = self._evaluate_single_with_gray(compiled, req)
+        return match
+
+    def _evaluate_single_with_gray(
+        self,
+        compiled: _CompiledPolicy,
+        req: GuardCheckRequest,
+    ) -> tuple[PolicyMatch | None, PolicyMatch | None]:
         policy = compiled.policy
         if not policy.enabled:
-            return None
+            return None, None
         if req.stage not in policy.stages:
-            return None
+            return None, None
         if req.source not in policy.scope.sources:
-            return None
+            return None, None
         if not _agent_in_scope(req.agent_id, policy.scope.agents):
-            return None
+            return None, None
 
         matched_rules: list[str] = []
         matched_keywords: list[str] = []
@@ -644,24 +676,62 @@ class PolicyEngine:
             reasons=groundedness_reasons,
         )
 
-        if not matched_rules:
-            return None
-
         effective_mode: PolicyMode = "shadow" if compiled.is_candidate else policy.mode
-        return PolicyMatch(
-            id=policy.id,
-            version=policy.version,
-            name=policy.name,
-            mode=effective_mode,
-            severity=policy.severity,
-            action=policy.action.type,
-            refusal_message=policy.action.refusal_message,
-            reason="; ".join(groundedness_reasons),
-            matched_rules=matched_rules,
-            matched_keywords=matched_keywords,
-            is_candidate=compiled.is_candidate,
-            loop_id=compiled.loop_id,
-        )
+        if matched_rules:
+            return (
+                PolicyMatch(
+                    id=policy.id,
+                    version=policy.version,
+                    name=policy.name,
+                    mode=effective_mode,
+                    severity=policy.severity,
+                    action=policy.action.type,
+                    refusal_message=policy.action.refusal_message,
+                    reason="; ".join(groundedness_reasons),
+                    matched_rules=matched_rules,
+                    matched_keywords=matched_keywords,
+                    is_candidate=compiled.is_candidate,
+                    loop_id=compiled.loop_id,
+                ),
+                None,
+            )
+
+        # L2: fast semantic intent check (pre_input only, when L1 did not match)
+        intent_rule = compiled.intent
+        if (
+            req.stage == "pre_input"
+            and req.input_text
+            and req.input_text.strip()
+            and intent_rule is not None
+            and intent_rule.enabled
+            and intent_rule.positive_examples
+        ):
+            res = self._intent_matcher.score(req.input_text, intent_rule)
+            reason = (
+                f"intent:{res.backend} score={res.pos_score:.2f} "
+                f"neg={res.neg_score:.2f} margin={res.margin:.2f} "
+                f"best={res.best_pos[:40]!r}"
+            )
+            intent_match = PolicyMatch(
+                id=policy.id,
+                version=policy.version,
+                name=policy.name,
+                mode=effective_mode,
+                severity=policy.severity,
+                action=policy.action.type,
+                refusal_message=policy.action.refusal_message,
+                reason=reason,
+                matched_rules=[f"intent:{res.backend}"],
+                matched_keywords=[res.best_pos] if res.best_pos else [],
+                is_candidate=compiled.is_candidate,
+                loop_id=compiled.loop_id,
+            )
+            if res.hit:
+                return intent_match, None
+            if res.gray:
+                return None, intent_match
+
+        return None, None
 
     @staticmethod
     def _evaluate_sequence(
