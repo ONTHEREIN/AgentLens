@@ -14167,6 +14167,11 @@
   document.addEventListener("keydown", (e) => {
     if (!S.user) return;
     if (!(e.target instanceof Element)) return;
+    // 密钥/密码输入框里的回车只用于确认输入，避免隐式提交或误触窗口级动作
+    if (e.key === "Enter" && e.target.matches("input[type='password']")) {
+      e.preventDefault();
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setUserMenu(false); return cmdk(); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") {
       if (e.target.matches("input,textarea,select,[contenteditable='true']")) return;
