@@ -1944,6 +1944,29 @@ def live_chats_dir(root: Path) -> Path:
     return Path(root).resolve() / "recordings" / "live_chats"
 
 
+_SERVER_ALERT_META_KEYS = ("sensitive_redacted", "matched_keywords", "alert_ids")
+
+
+def _trace_merge_equal(stored: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    """判断重解析的 trace 与已存 trace 是否内容等价（忽略服务端写入的告警装饰字段）。
+
+    扫描策略后会往 meta 写入 sensitive_redacted / matched_keywords / alert_ids；
+    下次解析源文件得到的是不带这些装饰的原始 trace，不能因此把历史轮次判为“更新”
+    并重新送进护栏。
+    """
+    if stored == incoming:
+        return True
+    stored_body = {k: v for k, v in stored.items() if k != "meta"}
+    incoming_body = {k: v for k, v in incoming.items() if k != "meta"}
+    if stored_body != incoming_body:
+        return False
+    stored_meta = stored.get("meta") if isinstance(stored.get("meta"), dict) else {}
+    incoming_meta = incoming.get("meta") if isinstance(incoming.get("meta"), dict) else {}
+    stored_clean = {k: v for k, v in stored_meta.items() if k not in _SERVER_ALERT_META_KEYS}
+    incoming_clean = {k: v for k, v in incoming_meta.items() if k not in _SERVER_ALERT_META_KEYS}
+    return stored_clean == incoming_clean
+
+
 def _merge_traces_to_file(
     file: Path,
     traces: list[dict[str, Any]],
@@ -1981,7 +2004,7 @@ def _merge_traces_to_file(
             added += 1
             if fresh_ids is not None:
                 fresh_ids.add(cid)
-        elif existing[cid] != t:
+        elif not _trace_merge_equal(existing[cid], t):
             existing[cid] = t
             updated += 1
             if fresh_ids is not None:

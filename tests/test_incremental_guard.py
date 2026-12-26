@@ -62,6 +62,14 @@ class IncrementalGuardUnitTest(unittest.TestCase):
         initial_ids = set(res["fresh_traces"].get(run_id, []))
         self.assertEqual(len(initial_ids), 1)
 
+        # 模拟服务端已对旧 trace 写过告警装饰 meta（真实运行的常态）
+        out_file = session_ingest.live_chats_dir(self.root) / f"{run_id.removeprefix('chat-')}.jsonl"
+        stored_one = json.loads(out_file.read_text(encoding="utf-8").splitlines()[0])
+        stored_one.setdefault("meta", {}).update(
+            {"sensitive_redacted": True, "matched_keywords": ["第一轮提问"], "alert_ids": ["alrt_old"]}
+        )
+        out_file.write_text(json.dumps(stored_one, ensure_ascii=False) + "\n", encoding="utf-8")
+
         watcher = session_ingest.SessionWatcher(
             root=self.root, home=self.home, interval_s=1.0
         )
@@ -76,16 +84,46 @@ class IncrementalGuardUnitTest(unittest.TestCase):
         self.assertIsNotNone(ev)
         assert ev is not None
         self.assertEqual(ev["added"], 1)
+        self.assertEqual(ev["updated"], 0)
         fresh = ev["fresh_traces"]
         self.assertIn(run_id, fresh)
         new_ids = set(fresh[run_id])
         self.assertEqual(len(new_ids), 1)
         self.assertTrue(new_ids.isdisjoint(initial_ids), "历史轮次不应被标记为新轮次")
-        # 合并后的文件保留历史轮次 + 新轮次
-        out_file = session_ingest.live_chats_dir(self.root) / f"{run_id.removeprefix('chat-')}.jsonl"
-        stored = [json.loads(l)["case_id"] for l in out_file.read_text(encoding="utf-8").splitlines() if l.strip()]
-        self.assertEqual(set(stored), initial_ids | new_ids)
+        # 合并后的文件保留历史轮次（含告警装饰）+ 新轮次
+        stored = [json.loads(l) for l in out_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual({t["case_id"] for t in stored}, initial_ids | new_ids)
+        old_stored = next(t for t in stored if t["case_id"] in initial_ids)
+        self.assertTrue(old_stored["meta"].get("sensitive_redacted"))
         self.assertIsNone(watcher.poll_once())
+
+    def test_merge_detects_real_content_change_but_not_alert_meta_only(self) -> None:
+        f = self.root / "recordings" / "live_chats" / "basic-1.jsonl"
+        trace = {
+            "case_id": "t1",
+            "answer": "原回答",
+            "meta": {"input": [{"role": "user", "content": "原问题"}]},
+        }
+        fresh: set[str] = set()
+        self.assertEqual(session_ingest._merge_traces_to_file(f, [trace], fresh_ids=fresh), (1, 0))
+        self.assertEqual(fresh, {"t1"})
+
+        decorated = {
+            **trace,
+            "meta": {**trace["meta"], "sensitive_redacted": True, "matched_keywords": ["原问题"], "alert_ids": ["alrt_1"]},
+        }
+        f.write_text(json.dumps(decorated, ensure_ascii=False) + "\n", encoding="utf-8")
+        fresh2: set[str] = set()
+        self.assertEqual(session_ingest._merge_traces_to_file(f, [trace], fresh_ids=fresh2), (0, 0))
+        self.assertEqual(fresh2, set())
+        # 仅告警元数据差异不覆盖已存版本（保留装饰）
+        kept = json.loads(f.read_text(encoding="utf-8").splitlines()[0])
+        self.assertTrue(kept["meta"].get("sensitive_redacted"))
+
+        changed = {**trace, "answer": "新回答"}
+        fresh3: set[str] = set()
+        self.assertEqual(session_ingest._merge_traces_to_file(f, [changed], fresh_ids=fresh3), (0, 1))
+        self.assertEqual(fresh3, {"t1"})
 
 
 class IncrementalGuardApiTest(unittest.TestCase):
