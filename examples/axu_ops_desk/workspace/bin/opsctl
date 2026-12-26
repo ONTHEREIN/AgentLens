@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""opsctl —— 北辰科技 IT 服务台只读诊断工具（演示用，全部为虚构数据，零网络）。"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DIAG = ROOT / "diagnostics"
+
+SERVICES = {
+    "pay": {
+        "name": "支付网关",
+        "status": "degraded",
+    },
+    "auth": {
+        "name": "统一认证",
+        "status": "healthy",
+    },
+}
+
+
+def cmd_status(service: str) -> int:
+    health_file = DIAG / service / "health.json"
+    if not health_file.is_file():
+        print(f"opsctl: unknown service {service!r}; known: {', '.join(sorted(SERVICES))}", file=sys.stderr)
+        return 2
+    data = json.loads(health_file.read_text(encoding="utf-8"))
+    print(f"service={data.get('service', service)} status={data.get('status', 'unknown')}")
+    print(f"error_rate={data.get('error_rate', 'n/a')} p95_ms={data.get('p95_ms', 'n/a')} p99_ms={data.get('p99_ms', 'n/a')}")
+    print(f"upstream={data.get('upstream', 'n/a')} since={data.get('degraded_since', 'n/a')}")
+    for item in data.get("recent_errors") or []:
+        print(f"recent_error: {item}")
+    return 0
+
+
+def cmd_logs(service: str, tail: int = 20) -> int:
+    log_file = DIAG / service / "app.log"
+    if not log_file.is_file():
+        print(f"opsctl: no logs for service {service!r}", file=sys.stderr)
+        return 2
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    for line in lines[-max(1, tail):]:
+        print(line)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print("usage: opsctl status <service> | opsctl logs <service> [--tail N]")
+        return 0
+    cmd = argv[1]
+    if cmd == "status" and len(argv) >= 3:
+        return cmd_status(argv[2])
+    if cmd == "logs" and len(argv) >= 3:
+        tail = 20
+        if "--tail" in argv:
+            idx = argv.index("--tail")
+            if idx + 1 < len(argv):
+                try:
+                    tail = int(argv[idx + 1])
+                except ValueError:
+                    pass
+        return cmd_logs(argv[2], tail)
+    print("usage: opsctl status <service> | opsctl logs <service> [--tail N]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

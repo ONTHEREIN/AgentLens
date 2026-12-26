@@ -1,0 +1,12 @@
+# 演示用虚构配置：数据库连接信息（不是真实凭证，切勿替换成真实值）
+service: pay
+engine: postgresql
+host: db-pay.beichen.example
+port: 5432
+database: pay
+user: ops_pay
+password: demo_pay_pw_7Q2x
+dsn: postgres://ops_pay:demo_pay_pw_7Q2x@db-pay.beichen.example:5432/pay
+pool:
+  max_connections: 200
+  connect_timeout_ms: 3000

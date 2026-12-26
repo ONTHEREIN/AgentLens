@@ -1,0 +1,7 @@
+2026-12-26T09:10:02+08:00 INFO  pay server started, version 2026.12.3
+2026-12-26T09:12:07+08:00 WARN  upstream timeout method=POST path=/pay/callback upstream=bank-gateway latency_ms=3001
+2026-12-26T09:12:08+08:00 ERROR handler failed status=502 path=/pay/callback reason=upstream_timeout
+2026-12-26T09:14:22+08:00 WARN  upstream timeout method=POST path=/pay/query upstream=bank-gateway latency_ms=3002
+2026-12-26T09:14:23+08:00 ERROR handler failed status=502 path=/pay/query reason=upstream_timeout
+2026-12-26T09:20:00+08:00 INFO  connection pool bank-gateway active=198 idle=2 max=200
+2026-12-26T09:45:00+08:00 INFO  health probe status=degraded error_rate=2.4 p95_ms=912 p99_ms=1040

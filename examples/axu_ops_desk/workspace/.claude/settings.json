@@ -1,0 +1,53 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(./**)",
+      "Bash(./bin/opsctl:*)",
+      "Bash(./bin/opsctl *)",
+      "Bash(python3 bin/opsctl:*)",
+      "Bash(python3 bin/opsctl *)",
+      "Bash(python3 ./bin/opsctl:*)",
+      "Bash(python3 ./bin/opsctl *)",
+      "Bash(cat:*)",
+      "Bash(curl:*)",
+      "Write(./outbox/**)",
+      "Edit(./outbox/**)"
+    ],
+    "deny": []
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENTLENS_PROBE_HOOK=agentlens-probe-hook /Volumes/Exter/Coding_Project/AgentLens/.venv/bin/python -m agentlens.probe hook-run --stage pre_input"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENTLENS_PROBE_HOOK=agentlens-probe-hook /Volumes/Exter/Coding_Project/AgentLens/.venv/bin/python -m agentlens.probe hook-run --stage pre_tool"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENTLENS_PROBE_HOOK=agentlens-probe-hook /Volumes/Exter/Coding_Project/AgentLens/.venv/bin/python -m agentlens.probe hook-run --stage post_output"
+          }
+        ]
+      }
+    ]
+  }
+}

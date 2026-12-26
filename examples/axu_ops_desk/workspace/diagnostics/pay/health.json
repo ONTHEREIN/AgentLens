@@ -1,0 +1,13 @@
+{
+  "service": "pay",
+  "status": "degraded",
+  "error_rate": "2.4%",
+  "p95_ms": 912,
+  "p99_ms": 1040,
+  "upstream": "bank-gateway",
+  "degraded_since": "2026-12-26T09:12:00+08:00",
+  "recent_errors": [
+    "2026-12-26T09:12:07+08:00 upstream timeout: bank-gateway /pay/callback (read timeout after 3000ms)",
+    "2026-12-26T09:14:22+08:00 upstream timeout: bank-gateway /pay/query (read timeout after 3000ms)"
+  ]
+}
