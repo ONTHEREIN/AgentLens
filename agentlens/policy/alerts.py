@@ -79,6 +79,8 @@ class AlertStore:
                         existing["updated_by"] = entry.get("operator", existing.get("updated_by", ""))
                         existing["note"] = entry.get("note", existing.get("note", ""))
                 else:
+                    entry.setdefault("token_id", "")
+                    entry.setdefault("device_id", "")
                     alerts[aid] = entry
         return alerts
 
@@ -93,6 +95,8 @@ class AlertStore:
         redacted_summary: str = "",
         session_id: str = "",
         actor_id: str = "",
+        token_id: str = "",
+        device_id: str = "",
         trace_id: str = "",
         span_id: str = "",
         policy_version: int = 1,
@@ -135,6 +139,8 @@ class AlertStore:
             "source": str(source or ""),
             "session_id": str(session_id or ""),
             "actor_id": str(actor_id or ""),
+            "token_id": str(token_id or ""),
+            "device_id": str(device_id or ""),
             "trace_id": str(trace_id or ""),
             "span_id": str(span_id or ""),
             "policy_id": str(policy_id or ""),
@@ -170,6 +176,8 @@ class AlertStore:
         agent_id: str | None = None,
         source: str | None = None,
         action: str | None = None,
+        token_id: str | None = None,
+        device_id: str | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """按多维条件筛选告警，默认按创建时间倒序返回。"""
@@ -189,6 +197,10 @@ class AlertStore:
             if source and item.get("source") != source:
                 continue
             if action and item.get("action_taken") != action:
+                continue
+            if token_id and item.get("token_id") != token_id:
+                continue
+            if device_id and item.get("device_id") != device_id:
                 continue
             results.append(dict(item))
 
