@@ -1,7 +1,8 @@
 //! AgentLens Probe 托盘应用后端。
 //!
-//! 职责：设备登录绑定（enroll）、30s 心跳守护、策略快照同步、Claude Code Hook 开关、
-//! 托管 `watch` 采集子进程，以及托盘常驻与面板窗口显隐。
+//! 职责：设备登录绑定（enroll）、托管 `agentlens.probe daemon` 后台子进程
+//! （心跳 / 配置下发 / 会话增量同步 / 远端任务）、策略快照刷新、Claude Code Hook 开关、
+//! 以及托盘常驻与面板窗口显隐。
 //!
 //! 安全约定：
 //! - 管理员密码只用于一次 `POST /api/probe/enroll`，请求发出后立即释放，绝不落盘、绝不写日志；
@@ -42,11 +43,6 @@ const ENV_CLAUDE_SETTINGS: &str = "AGENTLENS_PROBE_CLAUDE_SETTINGS";
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8765";
 const DEFAULT_FAIL_MODE: &str = "local-cache";
 const DEFAULT_TIMEOUT_S: f64 = 5.0;
-const HEARTBEAT_INTERVAL_SECS: u64 = 30;
-const HEARTBEAT_TICK_MS: u64 = 500;
-const WATCH_INTERVAL_SECS: &str = "15";
-/// agentlens.probe watch 在服务端对上报返回 401/403 时的退出码（WATCH_EXIT_AUTH_ERROR）
-const WATCH_EXIT_AUTH_ERROR: i32 = 3;
 const WATCH_MAX_RESTARTS: u32 = 5;
 const WATCH_RESTART_BACKOFF_SECS: &[u64] = &[5, 15, 30, 60, 120];
 const WATCH_HEALTHY_SECS: u64 = 300;
@@ -106,7 +102,9 @@ fn default_server_url() -> String {
     DEFAULT_SERVER_URL.to_string()
 }
 
-/// 与 Python `agentlens/probe/config.py` 的 `ProbeConfig` 字段保持一致（未知字段忽略）。
+/// 与 Python `agentlens/probe/config.py` 的 `ProbeConfig` 字段保持一致。
+/// 未知字段（custom_agents / execution / managed / config_epoch / heartbeat_interval_s 等，
+/// 以及旧版遗留字段）通过 flatten 原样保留，避免 Rust 写回时把它们丢掉。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProbeConfigFile {
     #[serde(default = "default_server_url")]
@@ -119,12 +117,8 @@ struct ProbeConfigFile {
     sources: Vec<String>,
     #[serde(default = "default_timeout_s")]
     timeout_s: f64,
-    #[serde(default)]
-    device_id: String,
-    #[serde(default)]
-    actor_id: String,
-    #[serde(default)]
-    label: String,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ProbeConfigFile {
@@ -135,18 +129,24 @@ impl Default for ProbeConfigFile {
             fail_mode: default_fail_mode(),
             sources: default_sources(),
             timeout_s: default_timeout_s(),
-            device_id: String::new(),
-            actor_id: String::new(),
-            label: String::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
 
-/// 应用私有偏好（与探针 config.json 分开存放）：记录采集开关是否应随应用启动自动恢复。
+/// 应用私有偏好（与探针 config.json 分开存放）：记录采集开关、归属人与设备元数据。
+/// 归属人 / 设备备注 / device_id 不放进 config.json——Python 探针保存配置时会按自身 schema
+/// 重写该文件，未知字段会被丢弃，所以这些展示元数据必须存在这里。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AppSettings {
     #[serde(default)]
     watch_enabled: bool,
+    #[serde(default)]
+    actor_id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,8 +216,10 @@ struct RuntimeState {
 struct WatchProcess {
     child: Child,
     sources: Vec<String>,
-    /// 启动该子进程时的 watch 代数；与当前代数不一致说明已被用户重新开关或已退出登录
+    /// 启动该子进程时的 daemon 代数；与当前代数不一致说明已被用户重新开关或已退出登录
     generation: u64,
+    /// 该 daemon 子进程是否启用了会话采集同步（--no-sync 时为 false，仅心跳与任务）
+    sync_enabled: bool,
 }
 
 #[derive(Default)]
@@ -512,9 +514,6 @@ fn normalize_config(cfg: &mut ProbeConfigFile) {
     if !cfg.timeout_s.is_finite() || cfg.timeout_s <= 0.0 {
         cfg.timeout_s = DEFAULT_TIMEOUT_S;
     }
-    cfg.device_id = cfg.device_id.trim().to_string();
-    cfg.actor_id = cfg.actor_id.trim().to_string();
-    cfg.label = cfg.label.trim().to_string();
 }
 
 /// 读取探针配置。文件不存在或为空视为默认配置；文件存在但无法解析时返回错误而不是退回默认值，
@@ -550,10 +549,35 @@ fn update_config<T>(apply: impl FnOnce(&mut ProbeConfigFile) -> T) -> Result<T, 
     Ok(value)
 }
 
-fn ensure_device_id(cfg: &mut ProbeConfigFile) {
-    if cfg.device_id.is_empty() {
-        cfg.device_id = Uuid::new_v4().to_string();
+fn update_app_settings<T>(app: &AppHandle, apply: impl FnOnce(&mut AppSettings) -> T) -> Result<T, String> {
+    let mut settings = load_app_settings(app);
+    let value = apply(&mut settings);
+    save_app_settings(app, &settings)?;
+    Ok(value)
+}
+
+/// 确保本机 device_id 已生成并持久化在应用设置中（旧版 v0.2.0 配置里的 device_id 作为兜底沿用）。
+fn ensure_device_id(app: &AppHandle) -> Result<String, String> {
+    let mut settings = load_app_settings(app);
+    if settings.device_id.trim().is_empty() {
+        if let Ok(cfg) = load_config() {
+            if let Some(legacy) = cfg
+                .extra
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                settings.device_id = legacy.to_string();
+            }
+        }
     }
+    if settings.device_id.trim().is_empty() {
+        settings.device_id = Uuid::new_v4().to_string();
+    }
+    let device_id = settings.device_id.clone();
+    save_app_settings(app, &settings)?;
+    Ok(device_id)
 }
 
 fn load_snapshot_meta() -> (bool, usize, Option<String>) {
@@ -1003,8 +1027,10 @@ fn build_hook_command(runner: &ProbeRunner, install: bool) -> Command {
     cmd
 }
 
-/// 组装 `watch --interval 15 --source ...` 子命令（stdin 接管道，供子进程感知托管方退出）。
-fn build_watch_command(runner: &ProbeRunner, sources: &[String]) -> Command {
+/// 组装 `daemon [--no-sync]` 子命令（stdin 接管道，供子进程感知托管方退出）。
+/// 登录后 daemon 常驻负责心跳 / 配置下发 / 远端任务；watch_enabled 为 false 时加 --no-sync，
+/// 仅关闭会话采集同步，心跳与任务仍照常运行。
+fn build_watch_command(runner: &ProbeRunner, sync_enabled: bool) -> Command {
     let uses_python_module = runner.prefix_args.first().map(|a| a == "-m").unwrap_or(false);
     let mut cmd = Command::new(&runner.program);
     if uses_python_module {
@@ -1014,9 +1040,12 @@ fn build_watch_command(runner: &ProbeRunner, sources: &[String]) -> Command {
             cmd.arg(arg);
         }
     }
-    cmd.arg("watch").arg("--interval").arg(WATCH_INTERVAL_SECS);
-    for src in sources {
-        cmd.arg("--source").arg(src);
+    if let Some(home) = probe_home_override() {
+        cmd.arg("--home").arg(home);
+    }
+    cmd.arg("daemon");
+    if !sync_enabled {
+        cmd.arg("--no-sync");
     }
     cmd
 }
@@ -1286,6 +1315,7 @@ fn build_status_payload(app: &AppHandle) -> ProbeStatusPayload {
         Ok(cfg) => (cfg, None),
         Err(error) => (ProbeConfigFile::default(), Some(error)),
     };
+    let settings = load_app_settings(app);
     let authenticated = config_error.is_none() && !cfg.token.is_empty();
     let (snapshot_present, snapshot_policy_count, snapshot_synced_at) = load_snapshot_meta();
 
@@ -1308,19 +1338,19 @@ fn build_status_payload(app: &AppHandle) -> ProbeStatusPayload {
         authenticated,
         connection_state,
         server_url: cfg.server_url,
-        device_id: cfg.device_id,
+        device_id: settings.device_id,
         hostname: detect_hostname(),
         os_platform: detect_os_platform(),
         app_version: APP_VERSION.to_string(),
-        actor_id: cfg.actor_id,
-        label: cfg.label,
+        actor_id: settings.actor_id,
+        label: settings.label,
         fail_mode: cfg.fail_mode,
         sources: cfg.sources,
         detected_agents: detect_local_agents(),
         hook_installed: is_hook_installed(),
         hook_settings_path: claude_settings_path().to_string_lossy().to_string(),
         watch_running,
-        watch_enabled: load_app_settings(app).watch_enabled,
+        watch_enabled: settings.watch_enabled,
         watch_note: runtime.watch_note,
         watch_error: runtime.watch_error,
         autostart_enabled: app.autolaunch().is_enabled().unwrap_or(false),
@@ -1419,10 +1449,13 @@ fn apply_http_failure(app: &AppHandle, error: HttpError) -> String {
 // ---------------------------------------------------------------------------
 
 fn is_watch_running(state: &AppState) -> bool {
-    lock(&state.watch.proc).is_some()
+    lock(&state.watch.proc)
+        .as_ref()
+        .map(|proc| proc.sync_enabled)
+        .unwrap_or(false)
 }
 
-/// 停止并回收采集子进程；返回此前是否存在托管中的子进程。
+/// 停止并回收后台 daemon 子进程；返回此前是否存在托管中的子进程。
 fn stop_watch(state: &AppState) -> bool {
     state.watch.generation.fetch_add(1, Ordering::SeqCst);
     let taken = lock(&state.watch.proc).take();
@@ -1434,25 +1467,28 @@ fn stop_watch(state: &AppState) -> bool {
     true
 }
 
-fn start_watch(app: &AppHandle, sources: Vec<String>) -> Result<(), String> {
+/// 启动后台 daemon 子进程：始终负责心跳 / 配置下发 / 远端任务；
+/// 应用设置 watch_enabled=true 时同时做会话增量同步，否则带 --no-sync 仅心跳。
+fn start_daemon(app: &AppHandle) -> Result<(), String> {
     let state = app
         .try_state::<AppState>()
         .ok_or_else(|| "应用状态未初始化".to_string())?;
     let cfg = load_config()?;
     if cfg.token.is_empty() {
-        return Err("尚未绑定设备，无法启动后台日志采集".to_string());
+        return Err("尚未绑定设备，无法启动后台守护".to_string());
     }
+    let sync_enabled = load_app_settings(app).watch_enabled;
 
     stop_watch(&state);
     let runner = resolve_probe_runner(app);
-    let mut cmd = build_watch_command(&runner, &sources);
+    let mut cmd = build_watch_command(&runner, sync_enabled);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_runner_env(&mut cmd, &runner);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动后台日志采集失败：{e}"))?;
+        .map_err(|e| format!("启动后台守护进程失败：{e}"))?;
 
     let generation = state.watch.generation.load(Ordering::SeqCst);
     if let Some(stdout) = child.stdout.take() {
@@ -1466,13 +1502,17 @@ fn start_watch(app: &AppHandle, sources: Vec<String>) -> Result<(), String> {
     *lock(&state.watch.started_at) = Some(Instant::now());
     *lock(&state.watch.proc) = Some(WatchProcess {
         child,
-        sources: sources.clone(),
+        sources: cfg.sources.clone(),
         generation,
+        sync_enabled,
     });
-    update_runtime(app, |rt| rt.watch_note = None);
+    update_runtime(app, |rt| {
+        rt.watch_note = None;
+        rt.watch_error = None;
+    });
     drop(state);
 
-    spawn_watch_monitor(app.clone(), generation, sources);
+    spawn_watch_monitor(app.clone(), generation, sync_enabled);
     Ok(())
 }
 
@@ -1485,7 +1525,7 @@ fn spawn_watch_stdout_reader(app: AppHandle, stream: impl Read + Send + 'static)
             if trimmed.is_empty() {
                 continue;
             }
-            // watch 每轮以缩进多行 JSON 输出结果，逐行拼接直到成为完整对象
+            // daemon 每轮以缩进多行 JSON 输出结果，逐行拼接直到成为完整对象
             buffer.push_str(trimmed);
             let Ok(report) = serde_json::from_str::<serde_json::Value>(&buffer) else {
                 if buffer.len() > 262_144 {
@@ -1514,51 +1554,103 @@ fn spawn_watch_stderr_reader(app: AppHandle, stream: impl Read + Send + 'static)
 }
 
 fn handle_watch_report(app: &AppHandle, report: &serde_json::Value) {
-    let pushed = report.get("pushed").and_then(|v| v.as_u64()).unwrap_or(0);
-    let scanned = report.get("scanned").and_then(|v| v.as_u64()).unwrap_or(0);
-    let skipped = report.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
-    let last_sync = report
-        .get("last_sync_at")
+    // daemon 启动期配置损坏等致命错误：只输出 {"ok": false, "error": ...}
+    if let Some(error) = report
+        .get("error")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let auth_error = report.get("auth_error").filter(|v| v.is_object());
-    let auth_code = auth_error
-        .and_then(|v| v.get("status_code"))
-        .and_then(|v| v.as_u64())
-        .and_then(|c| u16::try_from(c).ok());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let message = error.to_string();
+        update_runtime(app, move |rt| rt.last_error = Some(message));
+        emit_status(app);
+        return;
+    }
 
-    let summary = match auth_error {
-        Some(_) => format!(
-            "上报被服务端拒绝（HTTP {}），后台采集已停止",
-            auth_code.unwrap_or(0)
-        ),
-        None => {
-            let errors = report
-                .get("errors")
-                .and_then(|v| v.as_array())
-                .map(|items| items.len())
-                .unwrap_or(0);
-            if errors > 0 {
-                format!("同步异常：{errors} 项失败（已同步 {pushed} 条，扫描 {scanned}）")
-            } else {
-                format!("已同步 {pushed} 条（扫描 {scanned}，跳过 {skipped}）")
+    if let Some(hb) = report.get("heartbeat").filter(|v| v.is_object()) {
+        let ok = hb.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            let server_time = hb
+                .get("server_time")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let config_updated = hb
+                .get("config_updated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            update_runtime(app, move |rt| {
+                rt.connection_state = STATE_ONLINE.to_string();
+                if let Some(ts) = server_time {
+                    rt.last_heartbeat_at = Some(ts);
+                }
+                rt.last_error = None;
+                rt.last_notified_state = None;
+            });
+            emit_status(app);
+            if config_updated {
+                // 服务端刚下发了受管配置（sources / custom_agents / execution / 心跳间隔），
+                // 策略快照可能同步更新，后台拉取一次
+                let handle = app.clone();
+                thread::spawn(move || {
+                    let _ = fetch_and_save_snapshot_blocking(&handle);
+                });
             }
-        }
-    };
-
-    if auth_error.is_some() {
-        if let Some(state) = app.try_state::<AppState>() {
-            *lock(&state.watch.auth_status) = auth_code;
+        } else {
+            let code = hb
+                .get("status_code")
+                .and_then(|v| v.as_u64())
+                .and_then(|c| u16::try_from(c).ok());
+            let error = hb
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("心跳失败")
+                .to_string();
+            if code == Some(401) || code == Some(403) {
+                let quarantined = code == Some(403)
+                    && (error.contains("隔离") || error.to_ascii_lowercase().contains("quarantin"));
+                handle_auth_revoked_or_quarantined(app, quarantined, error);
+                return;
+            }
+            update_runtime(app, move |rt| {
+                rt.connection_state = STATE_OFFLINE.to_string();
+                rt.last_error = Some(error);
+            });
+            emit_status(app);
         }
     }
-    update_runtime(app, |rt| {
-        if last_sync.is_some() {
-            rt.last_sync_at = last_sync;
-        }
-        rt.last_sync_summary = Some(summary);
-    });
-    emit_status(app);
+
+    if let Some(sync) = report.get("sync").filter(|v| v.is_object()) {
+        let pushed = sync.get("pushed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let scanned = sync.get("scanned").and_then(|v| v.as_u64()).unwrap_or(0);
+        let skipped = sync.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
+        let errors = sync
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let last_sync = sync
+            .get("last_sync_at")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let summary = if errors > 0 {
+            format!("同步异常：{errors} 项失败（已同步 {pushed} 条，扫描 {scanned}）")
+        } else {
+            format!("已同步 {pushed} 条（扫描 {scanned}，跳过 {skipped}）")
+        };
+        update_runtime(app, move |rt| {
+            if let Some(ts) = last_sync {
+                rt.last_sync_at = Some(ts);
+            }
+            rt.last_sync_summary = Some(summary);
+        });
+        emit_status(app);
+    }
 }
 
 enum WatchExit {
@@ -1567,7 +1659,7 @@ enum WatchExit {
 }
 
 /// 监控线程：回收退出状态（不留僵尸进程），并按退出码决定「鉴权终止」还是「退避重启」。
-fn spawn_watch_monitor(app: AppHandle, generation: u64, sources: Vec<String>) {
+fn spawn_watch_monitor(app: AppHandle, generation: u64, sync_enabled: bool) {
     thread::spawn(move || {
         let Some(state) = app.try_state::<AppState>() else {
             return;
@@ -1598,23 +1690,10 @@ fn spawn_watch_monitor(app: AppHandle, generation: u64, sources: Vec<String>) {
             let Some(exit) = exited else {
                 continue;
             };
-            handle_watch_exit(&app, &state, generation, exit, sources);
+            handle_watch_exit(&app, &state, generation, exit, sync_enabled);
             return;
         }
     });
-}
-
-fn wait_for_watch_auth_status(state: &AppState, timeout: Duration) -> Option<u16> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(code) = *lock(&state.watch.auth_status) {
-            return Some(code);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn describe_watch_exit(exit: &WatchExit) -> String {
@@ -1632,7 +1711,7 @@ fn handle_watch_exit(
     state: &AppState,
     generation: u64,
     exit: WatchExit,
-    sources: Vec<String>,
+    sync_enabled: bool,
 ) {
     let ran_long = lock(&state.watch.started_at)
         .is_some_and(|started| started.elapsed() >= Duration::from_secs(WATCH_HEALTHY_SECS));
@@ -1640,28 +1719,6 @@ fn handle_watch_exit(
     // 稳定运行过一段时间的子进程再次异常时，重新给予完整的重启预算
     if ran_long {
         state.watch.restart_attempts.store(0, Ordering::SeqCst);
-    }
-
-    let exit_code = match &exit {
-        WatchExit::Code(status) => status.code(),
-        WatchExit::Unknown => None,
-    };
-    if exit_code == Some(WATCH_EXIT_AUTH_ERROR) {
-        // watch 在服务端对上报返回 401/403 后以退出码 3 自行退出：与心跳 401/403 同等处理——
-        // 停止托管、不自动重启、切换状态并通知。具体是 401 还是 403 取自其最后一条结果。
-        let auth_status = wait_for_watch_auth_status(state, Duration::from_secs(2));
-        let quarantined = auth_status == Some(403);
-        let detail = match auth_status {
-            Some(code) => format!("后台采集上报被服务端拒绝（HTTP {code}）"),
-            None => "后台采集上报被服务端拒绝，设备凭证无效或已被隔离".to_string(),
-        };
-        handle_auth_revoked_or_quarantined(app, quarantined, detail);
-        if auth_status.is_none() {
-            // 退出前未拿到具体状态码：立即补一次心跳，由服务端裁决是「已隔离」还是「凭证失效」
-            let handle = app.clone();
-            thread::spawn(move || send_heartbeat_once(&handle));
-        }
-        return;
     }
 
     let exit_desc = describe_watch_exit(&exit);
@@ -1674,7 +1731,7 @@ fn handle_watch_exit(
         update_runtime(app, |rt| {
             rt.watch_note = None;
             rt.watch_error = Some(format!(
-                "后台日志采集连续异常退出（{exit_desc}），已停止自动重启，请在排查后重新开启"
+                "后台守护进程连续异常退出（{exit_desc}），已停止自动重启，请在排查后重新开启"
             ));
         });
         emit_status(app);
@@ -1686,7 +1743,7 @@ fn handle_watch_exit(
         .unwrap_or(120);
     update_runtime(app, |rt| {
         rt.watch_note = Some(format!(
-            "后台采集异常退出（{exit_desc}），{delay_secs} 秒后自动重启"
+            "后台守护进程异常退出（{exit_desc}），{delay_secs} 秒后自动重启"
         ));
     });
     emit_status(app);
@@ -1707,14 +1764,17 @@ fn handle_watch_exit(
         Ok(cfg) if !cfg.token.is_empty() => {}
         _ => return,
     }
-    update_runtime(app, |rt| rt.watch_note = None);
-    if let Err(error) = start_watch(app, sources) {
+    update_runtime(app, |rt| {
+        rt.watch_note = None;
+        let _ = sync_enabled;
+    });
+    if let Err(error) = start_daemon(app) {
         update_runtime(app, |rt| rt.watch_error = Some(error));
     }
     emit_status(app);
 }
 
-/// 开机自启或重新打开应用时，按上次的开关状态恢复后台采集。
+/// 开机自启或重新打开应用时恢复后台 daemon（有 Token 即启动；是否采集由 watch_enabled 决定）。
 fn restore_watch_after_launch(app: AppHandle) {
     thread::spawn(move || {
         // 稍作等待，避免与首帧渲染争抢
@@ -1722,15 +1782,15 @@ fn restore_watch_after_launch(app: AppHandle) {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        if state.stop_heartbeat.load(Ordering::SeqCst) || !load_app_settings(&app).watch_enabled {
+        if state.stop_heartbeat.load(Ordering::SeqCst) {
             return;
         }
-        let sources = match load_config() {
-            Ok(cfg) if !cfg.token.is_empty() => cfg.sources,
+        match load_config() {
+            Ok(cfg) if !cfg.token.is_empty() => {}
             _ => return,
-        };
+        }
         state.watch.restart_attempts.store(0, Ordering::SeqCst);
-        if let Err(error) = start_watch(&app, sources) {
+        if let Err(error) = start_daemon(&app) {
             update_runtime(&app, |rt| rt.watch_error = Some(error));
         }
         emit_status(&app);
@@ -1769,168 +1829,9 @@ fn fetch_and_save_snapshot_blocking(app: &AppHandle) -> Result<(), String> {
         rt.last_notified_state = None;
         rt.last_refreshed_policies_at = rt.policies_updated_at.clone();
     });
-    // 快照已更新：立即补一次心跳，把新的 snapshot_synced_at 上报给看板
-    send_heartbeat_once(app);
+    // 快照已更新：状态回显由下一次 daemon 心跳 / 面板事件统一推送
     emit_status(app);
     Ok(())
-}
-
-fn send_heartbeat_once(app: &AppHandle) {
-    let mut cfg = match load_config() {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            update_runtime(app, |rt| rt.last_error = Some(error));
-            emit_status(app);
-            return;
-        }
-    };
-    if cfg.token.is_empty() {
-        update_runtime(app, |rt| {
-            rt.connection_state = STATE_UNAUTHENTICATED.to_string()
-        });
-        return;
-    }
-    if cfg.device_id.is_empty() {
-        if let Ok(device_id) = update_config(|current| {
-            ensure_device_id(current);
-            current.device_id.clone()
-        }) {
-            cfg.device_id = device_id;
-        }
-    }
-
-    let state = app.try_state::<AppState>();
-    let watch_running = state
-        .as_ref()
-        .map(|s| is_watch_running(s))
-        .unwrap_or(false);
-    let active_sources: Vec<String> = match state.as_ref().filter(|_| watch_running) {
-        Some(s) => lock(&s.watch.proc)
-            .as_ref()
-            .map(|proc| proc.sources.clone())
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    let (snapshot_present, _, snapshot_synced_at) = load_snapshot_meta();
-    let payload = serde_json::json!({
-        "device_id": cfg.device_id.clone(),
-        "hostname": detect_hostname(),
-        "os_platform": detect_os_platform(),
-        "app_version": APP_VERSION,
-        "hook_installed": is_hook_installed(),
-        "watch_running": watch_running,
-        "active_sources": active_sources,
-        "detected_agents": detect_local_agents(),
-        "snapshot_synced_at": snapshot_synced_at.clone(),
-        "fail_mode": cfg.fail_mode.clone(),
-    });
-
-    let client = match build_http_client(&cfg.server_url, cfg.timeout_s) {
-        Ok(client) => client,
-        Err(error) => {
-            update_runtime(app, |rt| {
-                rt.connection_state = STATE_OFFLINE.to_string();
-                rt.last_error = Some(error);
-            });
-            emit_status(app);
-            return;
-        }
-    };
-    let url = format!("{}/api/probe/heartbeat", cfg.server_url);
-    let request = client
-        .post(&url)
-        .header("X-Probe-Token", cfg.token.as_str())
-        .json(&payload);
-    let response = match send_json_request(request) {
-        Ok(value) => value,
-        Err(error) => {
-            apply_http_failure(app, error);
-            return;
-        }
-    };
-
-    // 服务端在 2xx 里也应明确给出状态；quarantined 说明主体或设备在两次心跳之间被隔离
-    let server_status = response
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if server_status == "quarantined" {
-        handle_auth_revoked_or_quarantined(
-            app,
-            true,
-            "设备已被管理员隔离".to_string(),
-        );
-        return;
-    }
-
-    let server_actor = response
-        .get("actor_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    if let Some(actor_id) = server_actor {
-        if actor_id != cfg.actor_id {
-            let _ = update_config(|current| current.actor_id = actor_id.clone());
-        }
-    }
-
-    let server_time = response
-        .get("server_time")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let policies_updated_at = response
-        .get("policies_updated_at")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let last_refreshed_at: Option<String> = state
-        .as_ref()
-        .map(|s| lock(&s.runtime).last_refreshed_policies_at.clone())
-        .unwrap_or(None);
-    let remote_policies_at = policies_updated_at.as_deref();
-    // 同一策略版本只自动拉取一次：即使服务端时间戳恒新于本地快照时间（如策略文件 mtime 异常）也不会循环拉取
-    let already_refreshed =
-        remote_policies_at.is_some() && remote_policies_at == last_refreshed_at.as_deref();
-    let newer_than_snapshot = remote_policies_at
-        .map(|remote| is_remote_timestamp_newer(remote, snapshot_synced_at.as_deref()))
-        .unwrap_or(false);
-    let need_refresh = !already_refreshed && (!snapshot_present || newer_than_snapshot);
-
-    update_runtime(app, |rt| {
-        rt.connection_state = STATE_ONLINE.to_string();
-        rt.last_heartbeat_at = server_time;
-        rt.policies_updated_at = policies_updated_at;
-        rt.last_error = None;
-        rt.last_notified_state = None;
-    });
-    emit_status(app);
-
-    // 服务端策略比本地快照新（或本地尚无快照）时自动拉取一次
-    if need_refresh {
-        let _ = fetch_and_save_snapshot_blocking(app);
-    }
-}
-
-fn spawn_heartbeat_thread(app: AppHandle, stop_flag: Arc<AtomicBool>) {
-    thread::spawn(move || {
-        // 启动后先上报一次，随后每 30s 一次；以 500ms 切片睡眠，保证退出时能及时结束
-        send_heartbeat_once(&app);
-        let ticks_per_interval = (HEARTBEAT_INTERVAL_SECS * 1000) / HEARTBEAT_TICK_MS;
-        let mut ticks: u64 = 0;
-        while !stop_flag.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(HEARTBEAT_TICK_MS));
-            ticks += 1;
-            if ticks >= ticks_per_interval {
-                ticks = 0;
-                if !stop_flag.load(Ordering::SeqCst) {
-                    send_heartbeat_once(&app);
-                }
-            }
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2056,11 +1957,11 @@ async fn probe_enroll(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        // 请求前先把 device_id 落盘：同一 device_id + actor_id 重新登录时，服务端据此自动吊销旧 Token
-        let (device_id, timeout_s) = update_config(|cfg| {
-            ensure_device_id(cfg);
-            (cfg.device_id.clone(), cfg.timeout_s)
-        })?;
+        // 请求前确保 device_id 已生成并保存在应用设置里
+        let device_id = ensure_device_id(&app)?;
+        let timeout_s = load_config()
+            .map(|cfg| cfg.timeout_s)
+            .unwrap_or(DEFAULT_TIMEOUT_S);
 
         // 管理员密码只进入这一次请求体；请求构造完成即释放明文——不落盘、不写日志
         let mut body = serde_json::Map::new();
@@ -2144,39 +2045,30 @@ async fn probe_enroll(
         update_config(|cfg| {
             cfg.server_url = clean_server.clone();
             cfg.token = token;
-            cfg.device_id = server_device_id.to_string();
-            cfg.actor_id = actor_id.clone();
-            cfg.label = final_label.clone();
+        })?;
+        update_app_settings(&app, |settings| {
+            settings.device_id = server_device_id.to_string();
+            settings.actor_id = actor_id.clone();
+            settings.label = final_label.clone();
         })?;
         if let Some(snapshot) = response.get("snapshot").filter(|v| v.is_object()) {
             save_snapshot(snapshot)?;
         }
 
-        // 重新登录会轮换设备 Token：若此前已有采集子进程在跑，需要用新 Token 重启
-        let mut resume_sources: Option<Vec<String>> = None;
-        if let Some(state) = app.try_state::<AppState>() {
-            let running_sources = lock(&state.watch.proc)
-                .as_ref()
-                .map(|proc| proc.sources.clone());
-            stop_watch(&state);
-            resume_sources = running_sources;
-        }
+        // 重新登录会轮换设备 Token：重启 daemon 子进程，让它用新 Token 立即心跳
         update_runtime(&app, |rt| {
             rt.connection_state = STATE_ONLINE.to_string();
             rt.last_error = None;
+            rt.watch_note = None;
+            rt.watch_error = None;
             rt.last_notified_state = None;
             rt.policies_updated_at = policies_updated_at.clone();
             // 绑定响应已内含当前策略快照，这一版策略无需再拉取
             rt.last_refreshed_policies_at = policies_updated_at;
         });
-        if let Some(sources) = resume_sources {
-            if let Err(error) = start_watch(&app, sources) {
-                update_runtime(&app, |rt| rt.watch_error = Some(error));
-            }
+        if let Err(error) = start_daemon(&app) {
+            update_runtime(&app, |rt| rt.watch_error = Some(error));
         }
-
-        // 绑定成功后立刻上报一次心跳（附带 Hook / Agent 状态）
-        send_heartbeat_once(&app);
         let payload = build_status_payload(&app);
         let _ = app.emit(EVENT_STATUS_CHANGED, payload.clone());
         Ok(payload)
@@ -2214,7 +2106,10 @@ async fn probe_logout(app: AppHandle, uninstall_hook: bool) -> Result<ProbeStatu
 
         update_config(|current| {
             current.token.clear();
-            current.actor_id.clear();
+        })?;
+        update_app_settings(&app, |settings| {
+            settings.actor_id.clear();
+            settings.label.clear();
         })?;
         set_watch_preference(&app, false);
         update_runtime(&app, |rt| {
@@ -2222,6 +2117,7 @@ async fn probe_logout(app: AppHandle, uninstall_hook: bool) -> Result<ProbeStatu
             rt.last_heartbeat_at = None;
             rt.last_error = None;
             rt.watch_note = None;
+            rt.watch_error = None;
             rt.last_notified_state = None;
             rt.policies_updated_at = None;
             rt.last_refreshed_policies_at = None;
@@ -2256,7 +2152,12 @@ async fn probe_set_fail_mode(app: AppHandle, fail_mode: String) -> Result<ProbeS
             return Err(format!("不支持的降级模式：{fail_mode}"));
         }
         update_config(|cfg| cfg.fail_mode = normalized)?;
-        send_heartbeat_once(&app);
+        // daemon 启动时会把配置读进内存，写回时可能覆盖掉这里的新值：重启守护让它重新加载
+        if load_config().map(|cfg| !cfg.token.is_empty()).unwrap_or(false) {
+            if let Err(error) = start_daemon(&app) {
+                update_runtime(&app, |rt| rt.watch_error = Some(error));
+            }
+        }
         let payload = build_status_payload(&app);
         let _ = app.emit(EVENT_STATUS_CHANGED, payload.clone());
         Ok(payload)
@@ -2276,7 +2177,6 @@ async fn probe_toggle_hook(app: AppHandle, enabled: bool) -> Result<ProbeStatusP
         }
         let runner = resolve_probe_runner(&app);
         set_hook_installed(&runner, enabled)?;
-        send_heartbeat_once(&app);
         let payload = build_status_payload(&app);
         let _ = app.emit(EVENT_STATUS_CHANGED, payload.clone());
         Ok(payload)
@@ -2302,24 +2202,27 @@ async fn probe_toggle_watch(
             cleaned.clone()
         };
         update_config(|cfg| cfg.sources = persisted.clone())?;
-        update_runtime(&app, |rt| rt.watch_error = None);
+        update_runtime(&app, |rt| {
+            rt.watch_error = None;
+            rt.watch_note = None;
+        });
 
         if enabled {
             let state = app
                 .try_state::<AppState>()
                 .ok_or_else(|| "应用状态未初始化".to_string())?;
             state.watch.restart_attempts.store(0, Ordering::SeqCst);
-            start_watch(&app, cleaned)?;
-            set_watch_preference(&app, true);
-        } else {
-            if let Some(state) = app.try_state::<AppState>() {
-                stop_watch(&state);
+        }
+        set_watch_preference(&app, enabled);
+
+        // daemon 常驻负责心跳与任务；采集开关变化时重启它切换 --no-sync，
+        // 并让它重新读取 sources / fail_mode 等配置（避免内存旧配置写回覆盖磁盘）
+        if load_config().map(|cfg| !cfg.token.is_empty()).unwrap_or(false) {
+            if let Err(error) = start_daemon(&app) {
+                update_runtime(&app, |rt| rt.watch_error = Some(error));
             }
-            set_watch_preference(&app, false);
-            update_runtime(&app, |rt| rt.watch_note = None);
         }
 
-        send_heartbeat_once(&app);
         let payload = build_status_payload(&app);
         let _ = app.emit(EVENT_STATUS_CHANGED, payload.clone());
         Ok(payload)
@@ -2437,12 +2340,7 @@ pub fn run() {
                 show_main_window(handle);
             }
 
-            // 启动后台 30s 心跳守护线程
-            let stop_flag = handle
-                .try_state::<AppState>()
-                .map(|state| Arc::clone(&state.stop_heartbeat))
-                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-            spawn_heartbeat_thread(handle.clone(), stop_flag);
+            // 已绑定时恢复后台 daemon 子进程（心跳 / 配置下发 / 任务；采集由 watch_enabled 决定）
             restore_watch_after_launch(handle.clone());
 
             Ok(())

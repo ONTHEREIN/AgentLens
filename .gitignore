@@ -24,6 +24,9 @@ video/
 desktop/node_modules/
 desktop/src-tauri/target/
 desktop/src-tauri/resources/
+probe-app/node_modules/
+probe-app/src-tauri/target/
+probe-app/src-tauri/resources/
 
 # 演示工作区里只有假密钥（sk-demo-*）；保留这个假 .env 以便演示工作区开箱即用
 !examples/axu_ops_desk/workspace/.env

@@ -303,7 +303,7 @@
       setText(el.watchHint, s.watch_note);
     } else if (s.watch_running) {
       el.watchHint.dataset.tone = 'pass';
-      setText(el.watchHint, '运行中 · 每 15 秒增量同步');
+      setText(el.watchHint, '运行中 · 随心跳增量同步');
     } else {
       el.watchHint.dataset.tone = 'muted';
       setText(el.watchHint, s.watch_enabled ? '等待恢复 · 下次启动时自动开启' : '未运行');
