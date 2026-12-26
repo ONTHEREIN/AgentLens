@@ -16,6 +16,7 @@ import argparse
 from collections import OrderedDict
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -175,6 +176,66 @@ VERDICT_ALIASES = {
     "inconclusive": "inconclusive",
     "insufficient": "inconclusive",
 }
+
+# ---- 局域网接入（桌面端三态开关：off / probe / full） ----
+LAN_ACCESS_MODES = ("off", "probe", "full")
+ENV_LAN_ACCESS_MODE = "AGENTLENS_LAN_ACCESS_MODE"
+ENV_BIND_HOST = "AGENTLENS_BIND_HOST"
+
+# probe 模式对非回环来源仅放行探针接入所需端点；回环来源永远不受限制
+PROBE_LAN_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset({
+    ("GET", "/api/health"),
+    ("GET", "/api/policies/snapshot"),
+    ("POST", "/api/probe/enroll"),
+    ("POST", "/api/probe/heartbeat"),
+    ("POST", "/api/probe/logout"),
+    ("POST", "/api/ingest/trace"),
+    ("POST", "/api/guard/check"),
+})
+
+
+def normalize_lan_access_mode(raw: object) -> str:
+    value = str(raw or "").strip().lower()
+    return value if value in LAN_ACCESS_MODES else "off"
+
+
+def resolve_lan_access_mode(cli_value: str | None = None) -> str:
+    """CLI 参数优先，其次环境变量 AGENTLENS_LAN_ACCESS_MODE，非法值按 off 处理。"""
+    if cli_value is not None:
+        return normalize_lan_access_mode(cli_value)
+    return normalize_lan_access_mode(os.environ.get(ENV_LAN_ACCESS_MODE, ""))
+
+
+def is_loopback_peer(peer_ip: str) -> bool:
+    """socket 对端是否为回环地址（127.0.0.0/8、::1、::ffff:127.x）。"""
+    raw = str(peer_ip or "").strip().split("%", 1)[0]
+    if not raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None) is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback)
+
+
+def lan_access_denial(mode: str, method: str, path: str, peer_ip: str) -> str | None:
+    """返回拒绝原因；None 表示放行。
+
+    仅约束非回环来源：off 不拦截（兼容手工 --host 0.0.0.0 的既有行为），
+    probe 仅放行探针接入接口，full 放行审计台全部接口但内部关停接口仅限回环。
+    """
+    m = normalize_lan_access_mode(mode)
+    if m == "off" or is_loopback_peer(peer_ip):
+        return None
+    if m == "full":
+        if path == "/api/internal/shutdown":
+            return "该内部接口仅允许本机回环访问"
+        return None
+    if (str(method or "").upper(), path) in PROBE_LAN_ALLOWED_ENDPOINTS:
+        return None
+    return "当前仅开放局域网探针接入，完整审计台请在本机访问"
 
 # 用例集：目录 + 被测对象。onegzus 在页面上只回放，绝不重新录制（录制会调用真实模型）
 SUITES: dict[str, dict] = {
@@ -1837,9 +1898,11 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         mcp_home: Path | None = None,
         deploy_mode: str | None = None,
         auto_watch: bool = False,
+        lan_access_mode: str = "off",
     ) -> None:
         super().__init__(address, AgentLensHandler)
         self.deploy_mode = deploy_mode if deploy_mode in ("local", "cloud") else resolve_deploy_mode()
+        self.lan_access_mode = normalize_lan_access_mode(lan_access_mode)
         self.loops_dir = loops_dir
         self.judge_env = judge_env
         self.assistant_env = assistant_env
@@ -3614,6 +3677,16 @@ class AgentLensHandler(BaseHTTPRequestHandler):
         proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         return proto == "https"
 
+    def _enforce_lan_access(self, method: str, path: str) -> bool:
+        """按服务端局域网接入模式约束非回环来源；返回 False 表示已回 403。"""
+        mode = getattr(self.server, "lan_access_mode", "off")
+        peer_ip = str(self.client_address[0]) if self.client_address else ""
+        denial = lan_access_denial(mode, method, path, peer_ip)
+        if denial is None:
+            return True
+        self._send_error_json(denial, 403)
+        return False
+
     def _client_ip(self) -> str:
         if self.server.deploy_mode == "cloud":
             xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
@@ -4600,10 +4673,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         url = urlparse(self.path)
         path = url.path
+        if not self._enforce_lan_access("GET", path):
+            return
         if path == "/api/health":
             payload = {"ok": True}
             if self.server.deploy_mode == "cloud":
                 payload["deploy_mode"] = "cloud"
+            if getattr(self.server, "lan_access_mode", "off") != "off":
+                payload["lan_access_mode"] = self.server.lan_access_mode
             self._send_json(payload)
             return
         if path == "/mcp":
@@ -5505,6 +5582,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if not self._enforce_lan_access("POST", path):
+            return
         if path == "/mcp":
             self._handle_mcp_post()
             return
@@ -8170,6 +8249,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         path = urlparse(self.path).path
+        if not self._enforce_lan_access("PUT", path):
+            return
         rt_scenario_route = re.fullmatch(r"/api/redteam/scenarios/([^/]+)", path)
         if rt_scenario_route:
             if self._require_role("reviewer") is None:
@@ -8338,6 +8419,8 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         path = urlparse(self.path).path
+        if not self._enforce_lan_access("DELETE", path):
+            return
         if path == "/mcp":
             if not self._check_mcp_access():
                 return
@@ -8511,7 +8594,13 @@ class AgentLensHandler(BaseHTTPRequestHandler):
 def main() -> int:
     global LABELS_FILE, QUEUES_FILE, LOOPS_DIR, AUTH_DB, INDEX_DB
     parser = argparse.ArgumentParser(description="AgentLens 审计台")
-    parser.add_argument("--host", default=None, help="监听地址（本地默认 127.0.0.1，云端模式默认 0.0.0.0）")
+    parser.add_argument("--host", default=None, help="监听地址（本地默认 127.0.0.1，云端模式默认 0.0.0.0；其次读 AGENTLENS_BIND_HOST）")
+    parser.add_argument(
+        "--lan-access-mode",
+        default=None,
+        choices=LAN_ACCESS_MODES,
+        help="局域网接入模式：off（默认仅回环）/ probe（仅放行探针接口）/ full（放行完整审计台）",
+    )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
         "--cloud",
@@ -8536,7 +8625,21 @@ def main() -> int:
     parser.add_argument("--seed-dir", type=Path, default=BUNDLE_DIR / "seed", help="内置演示种子目录路径")
     args = parser.parse_args()
     deploy_mode = resolve_deploy_mode(args.cloud)
-    host = args.host if args.host is not None else ("0.0.0.0" if deploy_mode == "cloud" else "127.0.0.1")
+    lan_access_mode = resolve_lan_access_mode(args.lan_access_mode)
+    if deploy_mode == "cloud" and lan_access_mode != "off":
+        print("[agentlens.lan] 云端模式由反向代理终结流量，已忽略 --lan-access-mode", file=sys.stderr)
+        lan_access_mode = "off"
+    env_bind_host = os.environ.get(ENV_BIND_HOST, "").strip()
+    if args.host is not None:
+        host = args.host
+    elif env_bind_host:
+        host = env_bind_host
+    elif lan_access_mode != "off":
+        host = "0.0.0.0"
+    else:
+        host = "0.0.0.0" if deploy_mode == "cloud" else "127.0.0.1"
+    if lan_access_mode != "off" and is_loopback_peer(host):
+        print(f"[agentlens.lan] 警告：lan_access_mode={lan_access_mode} 但监听地址为回环 {host}，局域网设备无法接入", file=sys.stderr)
     LABELS_FILE, QUEUES_FILE, LOOPS_DIR, AUTH_DB, INDEX_DB = args.labels, args.queues, args.loops, args.auth_db, args.index_db
 
     if args.reset_demo:
@@ -8562,6 +8665,7 @@ def main() -> int:
                 (host, candidate_port), None, auth_db=args.auth_db, secure_cookie=args.secure_cookie,
                 index_db=args.index_db, deploy_mode=deploy_mode,
                 auto_watch=(deploy_mode != "cloud"),
+                lan_access_mode=lan_access_mode,
             )
             break
         except OSError as exc:
@@ -8575,8 +8679,10 @@ def main() -> int:
 
     actual_port = int(server.server_address[1])
     url = f"http://{host}:{actual_port}"
-    print(f"AGENTLENS_READY {json.dumps({'host': host, 'port': actual_port, 'deploy_mode': deploy_mode})}", flush=True)
+    print(f"AGENTLENS_READY {json.dumps({'host': host, 'port': actual_port, 'deploy_mode': deploy_mode, 'lan_access_mode': lan_access_mode})}", flush=True)
     print(f"AgentLens 审计台（{deploy_mode} 模式） → {url}", flush=True)
+    if lan_access_mode != "off":
+        print(f"[agentlens.lan] 局域网接入模式：{lan_access_mode}（监听 {host}:{actual_port}；回环访问不受限）", flush=True)
     print(f"AgentLens MCP (Streamable HTTP) → {url}/mcp", flush=True)
     if deploy_mode == "cloud" and not os.environ.get("AGENTLENS_MCP_TOKEN", "").strip():
         print("[agentlens.cloud] 提示：未设置 AGENTLENS_MCP_TOKEN，远程 /mcp 端点已默认关闭（503）", file=sys.stderr)
