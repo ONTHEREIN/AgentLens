@@ -3380,10 +3380,29 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             self.trigger_session_review_async(session_id)
         return alert_ids
 
-    def scan_synced_runs(self, run_ids: list[str]) -> dict:
-        """扫描已同步到 live_chats/ 的 run_id 列表，补齐策略告警、封禁、打标与异步语义复判。"""
+    def scan_synced_runs(
+        self,
+        run_ids: list[str],
+        *,
+        fresh_traces: dict[str, list[str]] | None = None,
+    ) -> dict:
+        """扫描已同步到 live_chats/ 的 run_id 列表，补齐策略告警、封禁、打标与异步语义复判。
+
+        ``fresh_traces``：run_id（可省略 ``chat-`` 前缀）→ 本次同步新增/更新的 trace case_id。
+        传入时只护栏这些新轮次，历史轮次不重扫——避免新启用或改关键词的策略追溯旧会话
+        补发告警/封禁。为 None 时保持全量扫描的兼容行为。
+        """
         if not run_ids:
             return {"alerts_created": 0, "alert_ids": []}
+        fresh_map: dict[str, set[str]] | None = None
+        if fresh_traces is not None:
+            fresh_map = {}
+            for key, ids in fresh_traces.items():
+                stem_key = str(key or "").removeprefix("chat-").strip()
+                if stem_key:
+                    fresh_map.setdefault(stem_key, set()).update(
+                        str(cid) for cid in (ids or []) if str(cid)
+                    )
         out_dir = session_ingest.live_chats_dir(self.registry.root)
         existing_pairs: set[tuple[str, str]] = {
             (str(a.get("trace_id") or ""), str(a.get("policy_id") or ""))
@@ -3396,6 +3415,12 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             stem = str(rid or "").removeprefix("chat-").strip()
             if not stem:
                 continue
+            fresh_set: set[str] | None = None
+            if fresh_map is not None:
+                fresh_set = fresh_map.get(stem, set())
+                if not fresh_set:
+                    # 本次同步没有新增/更新轮次：不重扫历史，防止策略变更追溯旧会话
+                    continue
             path = out_dir / f"{stem}.jsonl"
             if not path.is_file():
                 continue
@@ -3411,6 +3436,10 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                 except ValueError:
                     continue
                 if not isinstance(t, dict):
+                    continue
+                if fresh_set is not None and str(t.get("case_id") or "") not in fresh_set:
+                    # 历史轮次原样保留，不重跑策略、不补告警、不执行封禁
+                    traces.append(t)
                     continue
                 was_redacted = bool((t.get("meta") or {}).get("sensitive_redacted"))
                 new_ids = self.scan_trace_dict(
@@ -3477,7 +3506,11 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             self.reload_suites()
             event = dict(event, agents_updated=True)
         try:
-            scan_res = self.scan_synced_runs(list(event.get("runs") or []))
+            fresh_map = event.get("fresh_traces")
+            scan_res = self.scan_synced_runs(
+                list(event.get("runs") or []),
+                fresh_traces=fresh_map if isinstance(fresh_map, dict) else None,
+            )
             if scan_res.get("alerts_created"):
                 event = dict(event, alerts_created=scan_res["alerts_created"])
         except Exception:
@@ -3486,7 +3519,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             self.session_review_worker.sweep_idle()
         except Exception:
             pass
-        self.publish_ingest_event(event)
+        self.publish_ingest_event({k: v for k, v in event.items() if k != "fresh_traces"})
 
     def subscribe_ingest_events(self) -> queue.Queue[dict | None]:
         q: queue.Queue[dict | None] = queue.Queue(maxsize=32)
@@ -6578,7 +6611,10 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_error_json(str(exc), 400)
                 return
-            scan_res = self.server.scan_synced_runs(list(res.get("runs") or []))
+            fresh_map = res.pop("fresh_traces", None)
+            scan_res = self.server.scan_synced_runs(
+                list(res.get("runs") or []), fresh_traces=fresh_map,
+            )
             res["alerts_created"] = scan_res["alerts_created"]
             if res.get("added") or res.get("updated") or scan_res["alerts_created"]:
                 self.server.publish_ingest_event({
@@ -8211,7 +8247,10 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             if registered:
                 self.server.reload_suites()
             res["registered_agents"] = registered
-            scan_res = self.server.scan_synced_runs(list(res.get("runs") or []))
+            fresh_map = res.pop("fresh_traces", None)
+            scan_res = self.server.scan_synced_runs(
+                list(res.get("runs") or []), fresh_traces=fresh_map,
+            )
             res["alerts_created"] = scan_res["alerts_created"]
             if res.get("added") or res.get("updated") or registered or scan_res["alerts_created"]:
                 self.server.publish_ingest_event({

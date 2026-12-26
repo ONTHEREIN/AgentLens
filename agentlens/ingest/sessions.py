@@ -1944,8 +1944,17 @@ def live_chats_dir(root: Path) -> Path:
     return Path(root).resolve() / "recordings" / "live_chats"
 
 
-def _merge_traces_to_file(file: Path, traces: list[dict[str, Any]]) -> tuple[int, int]:
-    """按 case_id 幂等合并 Trace 到 JSONL 文件，返回 (added, updated)。"""
+def _merge_traces_to_file(
+    file: Path,
+    traces: list[dict[str, Any]],
+    *,
+    fresh_ids: set[str] | None = None,
+) -> tuple[int, int]:
+    """按 case_id 幂等合并 Trace 到 JSONL 文件，返回 (added, updated)。
+
+    传入 ``fresh_ids`` 时，把本次新增或内容发生变化的 trace case_id 收集进去；
+    调用方据此只护栏新轮次，不追溯历史会话。
+    """
     existing: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     if file.is_file():
@@ -1970,9 +1979,13 @@ def _merge_traces_to_file(file: Path, traces: list[dict[str, Any]]) -> tuple[int
             order.append(cid)
             existing[cid] = t
             added += 1
+            if fresh_ids is not None:
+                fresh_ids.add(cid)
         elif existing[cid] != t:
             existing[cid] = t
             updated += 1
+            if fresh_ids is not None:
+                fresh_ids.add(cid)
 
     if added or updated or not file.is_file():
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -2004,6 +2017,7 @@ def sync_sessions(
     total_updated = 0
     total_turns = 0
     touched_runs: list[str] = []
+    fresh_traces: dict[str, list[str]] = {}
 
     for sid in targets:
         files = _SOURCE_FINDERS[sid](home_dir)[: max(1, int(limit_sessions))]
@@ -2025,7 +2039,12 @@ def sync_sessions(
         s_runs: list[str] = []
         for run_id, bucket in sorted(by_run.items(), reverse=True):
             stem = run_id.removeprefix("chat-")
-            a, u = _merge_traces_to_file(out_dir / f"{stem}.jsonl", bucket)
+            run_fresh: set[str] = set()
+            a, u = _merge_traces_to_file(
+                out_dir / f"{stem}.jsonl", bucket, fresh_ids=run_fresh
+            )
+            if run_fresh:
+                fresh_traces[run_id] = sorted(run_fresh)
             s_added += a
             s_updated += u
             s_runs.append(run_id)
@@ -2052,6 +2071,7 @@ def sync_sessions(
         "updated": total_updated,
         "latest_run_id": touched_runs[0] if touched_runs else None,
         "runs": touched_runs,
+        "fresh_traces": fresh_traces,
         "sources": per_source,
     }
 
@@ -2444,6 +2464,7 @@ class SessionWatcher:
         """检查一次所有来源的文件变更；仅增量解析发生变化的来源。"""
         out_dir = live_chats_dir(self.root)
         changed_runs: list[str] = []
+        fresh_by_run: dict[str, list[str]] = {}
         total_added = 0
         total_updated = 0
         changed_sources: list[str] = []
@@ -2476,13 +2497,21 @@ class SessionWatcher:
             s_changed = False
             for run_id, bucket in by_run.items():
                 stem = run_id.removeprefix("chat-")
-                a, u = _merge_traces_to_file(out_dir / f"{stem}.jsonl", bucket)
+                run_fresh: set[str] = set()
+                a, u = _merge_traces_to_file(
+                    out_dir / f"{stem}.jsonl", bucket, fresh_ids=run_fresh
+                )
                 if a or u:
                     total_added += a
                     total_updated += u
                     s_changed = True
                     if run_id not in changed_runs:
                         changed_runs.append(run_id)
+                    if run_fresh:
+                        fresh_by_run.setdefault(run_id, [])
+                        fresh_by_run[run_id] = sorted(
+                            set(fresh_by_run[run_id]) | run_fresh
+                        )
             if s_changed:
                 changed_sources.append(sid)
 
@@ -2499,6 +2528,7 @@ class SessionWatcher:
             "updated": total_updated,
             "sources": changed_sources,
             "runs": changed_runs,
+            "fresh_traces": fresh_by_run,
             "latest_run_id": changed_runs[0] if changed_runs else None,
             "at": now_iso,
         }
