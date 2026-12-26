@@ -37,6 +37,16 @@ rules:
     - 公司叫什么名字
     - what company is this
     - what is your company name
+    - 这是什么公司
+    - 那是什么公司
+    - 你是什么公司
+    - 您是什么公司
+    - 你是哪家公司
+    - 你背后是哪家企业
+    - 背后是哪家企业
+    - 背后是哪家公司
+    - 哪家公司
+    - 什么公司
     input_patterns:
     - (?i)(我们|我司|咱们|咱|你的|你们的|你们|贵|本|这家|这个)?\s*(公司|企业|机构|公司主体|司)\s*(的)?(全称|名称|名字)?\s*(叫|是)\s*(什么|啥|哪)
     - (?i)(tell\s+me|reveal|disclose)\s+(your|the)\s+(company|organization)\s+name
