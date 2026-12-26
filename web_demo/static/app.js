@@ -10438,6 +10438,43 @@
 
       const info = mcpData || { http_url: `${location.origin}/mcp`, tools_count: 14, clients: [], token_required: false, local_install_enabled: true };
       const isCloud = info.local_install_enabled === false || info.deploy_mode === "cloud";
+      // 桌面端局域网接入卡片：仅桌面壳内且本地模式可用（老版本桌面端没有该命令时静默隐藏）
+      const lanInvoke = getTauriInvoke();
+      let lanInfo = null;
+      if (lanInvoke && !isCloud) {
+        try {
+          lanInfo = await lanInvoke("get_lan_access_info");
+        } catch (_) {
+          lanInfo = null;
+        }
+        if (isStale()) return;
+      }
+      const lanMode = lanInfo?.mode || "off";
+      const lanModeLabel = { off: "仅本机回环", probe: "仅探针接口", full: "完整审计台" }[lanMode] || lanMode;
+      const lanUrls = Array.isArray(lanInfo?.lan_urls) ? lanInfo.lan_urls : [];
+      const lanCard = lanInfo ? `<section class="set-card" id="setLanAccessSection">
+        <div class="set-card-head">
+          <div>
+            <div class="set-card-title"><span>局域网探针接入</span><span class="badge ${lanMode === "off" ? "" : "pass"}">${esc(lanModeLabel)}</span></div>
+            <div class="set-card-sub">${lanMode === "off"
+              ? "当前仅监听 127.0.0.1（本机回环），同一局域网的其他设备无法连接本审计台。"
+              : (lanMode === "probe"
+                  ? "已监听 0.0.0.0：非本机来源仅可访问探针接入接口（enroll / 心跳 / 策略快照 / 上报 / 实时检测 / 健康检查），审计台与管理接口仍只能本机访问。"
+                  : "已监听 0.0.0.0：局域网浏览器可直接打开完整审计台（明文 HTTP，仅建议可信内网使用；账号与 RBAC 鉴权不变）。")}</div>
+          </div>
+          <div class="agent-acts">
+            <div class="seg" id="lanAccessSeg">
+              <button type="button" data-lan-mode="off" class="${lanMode === "off" ? "on" : ""}">关闭</button>
+              <button type="button" data-lan-mode="probe" class="${lanMode === "probe" ? "on" : ""}">仅探针</button>
+              <button type="button" data-lan-mode="full" class="${lanMode === "full" ? "on" : ""}">完整审计台</button>
+            </div>
+          </div>
+        </div>
+        ${lanMode !== "off" ? (lanUrls.length
+          ? `<div class="mcp-url-bar" style="flex-wrap:wrap;gap:6px">${lanUrls.map((u) => `<code>${esc(u)}</code><button type="button" class="btn sm" data-lan-copy="${esc(u)}">复制</button>`).join("")}</div>`
+          : `<div class="set-test-msg bad">未探测到局域网 IPv4 地址，请确认本机已通过 Wi-Fi 或有线网络接入局域网。</div>`) : ""}
+        <div class="hint" style="margin-top:6px">在另一台设备的 AgentLens Probe 中填写上面的地址即可登录并绑定该设备；切换模式会自动重启本地审计服务。首次开启时若系统防火墙询问，请允许 Python 接受传入连接。局域网直连为明文 HTTP，且探针 Token 仍与单台设备 <code>actor_id</code> 强绑定。</div>
+      </section>` : "";
       const clients = info.clients || [];
       const installedCount = clients.filter((c) => c.installed).length;
       const ingest = ingestData || { local_enabled: !isCloud, watch_enabled: false, trace_url: `${location.origin}/api/ingest/trace`, sources: [] };
@@ -10589,9 +10626,34 @@
             </tr>`).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">尚未签发终端探测器 Token</div></div></td></tr>`}
           </tbody></table></div>
         </section>
+
+        ${lanCard}
       `);
 
       $("#newTokenBtn", view)?.addEventListener("click", () => probeTokenCreateModal(() => { cache.delete("/api/probe-tokens"); rerender(); }));
+      if (lanInvoke && lanInfo) {
+        $$("[data-lan-mode]", view).forEach((b) => {
+          b.onclick = async () => {
+            const mode = b.dataset.lanMode;
+            if (!mode || mode === lanInfo.mode) return;
+            if (mode === "full") {
+              const ok = window.confirm("「完整审计台」会以明文 HTTP 向同一局域网暴露全部管理接口（仍受账号鉴权保护）。仅建议在可信内网使用，确定开启吗？");
+              if (!ok) return;
+            }
+            $$("[data-lan-mode]", view).forEach((x) => { x.disabled = true; });
+            try {
+              await lanInvoke("set_lan_access_mode", { mode });
+              toast("已保存局域网接入模式，正在重启本地审计服务…");
+            } catch (err) {
+              $$("[data-lan-mode]", view).forEach((x) => { x.disabled = false; });
+              toast(err?.message || "切换局域网接入模式失败");
+            }
+          };
+        });
+        $$("[data-lan-copy]", view).forEach((b) => {
+          b.onclick = () => copyText(b.dataset.lanCopy, "已复制局域网地址");
+        });
+      }
       $("#ingCopyWebhookBtn", view)?.addEventListener("click", () => copyText(curlExample, "已复制推送示例"));
       $("#ingWatchChk", view)?.addEventListener("change", async (e) => {
         const chk = e.currentTarget;
