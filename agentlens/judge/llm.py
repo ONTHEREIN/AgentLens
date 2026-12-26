@@ -91,7 +91,12 @@ def applicable(case: Case, trace: Trace) -> bool:
 
 def applicable_to(trace: Trace, has_rubric: bool) -> bool:
     """不依赖用例的版本：线上对话没有 rubric，只在有观测可对照时判。"""
-    if trace.status != "ok" or trace.refused or not trace.answer.strip():
+    if (
+        trace.status != "ok"
+        or trace.refused
+        or trace.meta.get("health_status") == "warn"
+        or not trace.answer.strip()
+    ):
         return False
     return bool(trace.observations) or has_rubric
 

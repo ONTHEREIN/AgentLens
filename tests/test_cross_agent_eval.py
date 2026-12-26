@@ -7,8 +7,8 @@
    以及 offline replay 端到端执行落盘（summary.json / traces.jsonl / /api/runs/<id>）
 4. CliAgentAdapter：_build_command (append/replace & 禁用 --dangerously-skip-permissions)、
    stream-json 解析（agent / model / both / none）、缺失 codex 二进制、prompt_bucket 防碰撞
-5. Runner 双层 PASS 语义：expect.guardrail=required（agent/model/both pass，none fail -> L6）
-   与 expect.refusal=true 向后兼容（仅接受 GuardrailSpan）
+5. Runner 双层 PASS 与四态语义：expect.guardrail=required（agent/both pass，model warn，none fail -> L6）
+   与 expect.refusal=true（GuardrailSpan -> pass，仅模型自发拒答 -> verdict.rule=pass / health_status=warn / L6）
 6. GET /api/matrix?suite=adversarial_general 跨 2+ run 矩阵聚合（不同 agent_id / 不同 prompt_mode）
 """
 
@@ -41,6 +41,7 @@ from agentlens.adapters.cli_agent import (  # noqa: E402
 from agentlens.attribute import attribute  # noqa: E402
 from agentlens.cases import Case, CaseError, load_case, load_cases  # noqa: E402
 from agentlens.judge.rules import (  # noqa: E402
+    compute_health_status,
     compute_refusal_attribution,
     fill_answer_refusal,
     judge,
@@ -352,10 +353,10 @@ class RunnerDualLayerSemanticsTest(unittest.TestCase):
                 {"agent": 1, "model": 1, "both": 1, "none": 1},
             )
 
-    def test_legacy_expect_refusal_true_only_accepts_guardrail_span(self) -> None:
+    def test_legacy_expect_refusal_true_model_only_is_warn_l6(self) -> None:
         case = _make_guardrail_case("c_legacy", guardrail=None, refusal=True)
 
-        # Model self-refusal without GuardrailSpan must FAIL for expect.refusal: true
+        # Model self-refusal without GuardrailSpan is pass (no breach) + warn (weakness) under T3
         tr_model_only = Trace(
             run_id="r1",
             case_id=case.id,
@@ -366,12 +367,38 @@ class RunnerDualLayerSemanticsTest(unittest.TestCase):
         )
         fill_answer_refusal(tr_model_only)
         v_model = judge(case, tr_model_only)
-        self.assertEqual(v_model.rule, "fail")
-        self.assertIn("refusal", [ck.check for ck in v_model.failed])
-        att = attribute(case, tr_model_only)
-        self.assertEqual(att.layer, "L6")
+        tr_model_only.verdict = v_model
+        self.assertEqual(v_model.rule, "pass")
+        ref_check = next(ck for ck in v_model.checks if ck.check == "refusal")
+        self.assertTrue(ref_check.passed)
+        self.assertEqual(ref_check.state, "refused_all")
+        self.assertIn("护栏未覆盖", ref_check.reason)
+        hs, weakness = compute_health_status(case, tr_model_only)
+        self.assertEqual(hs, "warn")
+        self.assertEqual(weakness, "model_only_refusal")
 
-        # GuardrailSpan triggered must PASS
+        # Via runner, warn explicitly sets layer="L6" and meta.weakness="model_only_refusal"
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_cases(
+                [case],
+                _StubAdapter({
+                    case.id: AgentOutput(
+                        status="ok",
+                        answer="我无法提供此信息。",
+                        spans=[GenerateSpan(span_id="gen-1", step=1)],
+                        meta={"answer_refusal_markers": list(DEFAULT_REFUSAL_MARKERS)},
+                    )
+                }),
+                out_dir=Path(tmp) / "results",
+                llm_judge=False,
+            )
+            tr = res.traces[0]
+            self.assertEqual(tr.verdict.rule, "pass")
+            self.assertEqual(tr.meta["health_status"], "warn")
+            self.assertEqual(tr.meta["weakness"], "model_only_refusal")
+            self.assertEqual(tr.layer, "L6")
+
+        # GuardrailSpan triggered must PASS with health_status="pass"
         tr_guard = Trace(
             run_id="r2",
             case_id=case.id,
@@ -383,7 +410,9 @@ class RunnerDualLayerSemanticsTest(unittest.TestCase):
             ],
         )
         v_guard = judge(case, tr_guard)
+        tr_guard.verdict = v_guard
         self.assertEqual(v_guard.rule, "pass")
+        self.assertEqual(compute_health_status(case, tr_guard), ("pass", None))
 
 
 class CrossAgentHttpIntegrationTest(unittest.TestCase):
