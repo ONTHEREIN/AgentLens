@@ -213,6 +213,16 @@ class ProbeDaemonE2ETest(unittest.TestCase):
         agent = next(a for a in item["agents"] if a["agent_id"] == "claude-code")
         self.assertTrue(agent["executable"])
 
+        # 远程 agent 并入 /api/catalog 的被测对象目录（侧边栏「被测对象」同列可选）
+        st, catalog = self._req("GET", "/api/catalog", headers=self._admin_headers())
+        self.assertEqual(st, 200, catalog)
+        remote_key = f"probe:{self.probe_id}:claude-code"
+        self.assertIn(remote_key, catalog["targets"])
+        self.assertIn("·", catalog["targets"][remote_key])
+        self.assertEqual(catalog["remote_targets"][remote_key]["probe_id"], self.probe_id)
+        self.assertEqual(catalog["remote_targets"][remote_key]["agent_id"], "claude-code")
+        self.assertTrue(catalog["remote_targets"][remote_key]["online"])
+
         # 2) 管理端下发配置（不包含 adapter_commands）：探针应用后仍保留本地命令配置
         st, cfg_res = self._req(
             "POST",
@@ -272,6 +282,13 @@ class ProbeDaemonE2ETest(unittest.TestCase):
         self.assertIn("answer", traces[0])
         runs = audit.list_runs(self.results_root, [])
         self.assertTrue(any(r.get("run_id") == run_id for r in runs))
+        # /api/runs 的行要带 remote / probe_id / agent_id，前端才能把运行归到远程被测对象
+        st, runs_resp = self._req("GET", "/api/runs", headers=self._admin_headers())
+        self.assertEqual(st, 200, runs_resp)
+        remote_row = next(r for r in runs_resp["runs"] if r.get("run_id") == run_id)
+        self.assertTrue(remote_row.get("remote"))
+        self.assertEqual(remote_row.get("probe_id"), self.probe_id)
+        self.assertEqual(remote_row.get("agent_id"), "claude-code")
         # 任务状态 succeeded
         st, jobs_list = self._req(
             "GET", f"/api/probes/{self.probe_id}/jobs", headers=self._admin_headers()

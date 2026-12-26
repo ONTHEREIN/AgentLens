@@ -383,6 +383,12 @@
   const targetOfRun = (runId) => {
     const r = runById(runId);
     if (!r) return null;
+    // 远程体检运行：按 probe_id + agent_id 归到远程被测对象（probe:<probe_id>:<agent_id>），
+    // 必须先于本地同名 agent_id 判断，否则 claude-code 等远程运行会被错归到本机对象
+    if (r.probe_id && r.agent_id) {
+      const remoteKey = `probe:${r.probe_id}:${r.agent_id}`;
+      if (S.catalog?.targets?.[remoteKey]) return remoteKey;
+    }
     if (r.agent_id && S.catalog?.targets?.[r.agent_id]) return r.agent_id;
     if (r.suite && S.suiteMeta[r.suite]?.target) return S.suiteMeta[r.suite].target;
     if (r.adapter && S.catalog?.targets?.[r.adapter]) return r.adapter;
@@ -390,8 +396,14 @@
   };
   const validTargets = () => {
     if (!S.catalog) return [];
-    const list = Object.keys(S.catalog.targets || {}).filter((t) => (S.catalog.suites || []).some((s) => s.target === t && !s.injected));
-    return list.length ? list : Object.keys(S.catalog.targets || {});
+    const all = Object.keys(S.catalog.targets || {});
+    const remoteMeta = S.catalog.remote_targets || {};
+    const isRemote = (t) => Object.prototype.hasOwnProperty.call(remoteMeta, t);
+    const local = all.filter((t) => !isRemote(t));
+    const remote = all.filter(isRemote);
+    const withSuites = local.filter((t) => (S.catalog.suites || []).some((s) => s.target === t && !s.injected));
+    const list = [...(withSuites.length ? withSuites : local), ...remote];
+    return list.length ? list : all;
   };
   const primarySuiteOf = (targetId) => {
     const suites = S.catalog?.suites || [];
@@ -1616,6 +1628,15 @@
     const activeSuite = suites.find((s) => s.id === reqSuite) || suites[0];
 
     if (!activeSuite) {
+      const remoteMeta = S.catalog?.remote_targets?.[target];
+      if (remoteMeta) {
+        view.innerHTML = `<div class="page">
+          <div class="page-head"><div><h1>用例集</h1><div class="meta"><span class="meta-item">当前对象：${esc(targetName)}</span><span class="meta-item">远程被测对象 · ${esc(remoteMeta.hostname || remoteMeta.probe_id)}</span></div></div></div>
+          <div class="empty">远程被测对象不使用本机用例集目录：请在「设置 → 被测智能体 → 远程设备」为其绑定用例集并下发体检 / 红蓝对抗。${isAdmin() ? `<div style="margin-top:10px"><button class="btn primary" id="remoteObjManageBtn">打开远程对象管理</button></div>` : ""}</div>
+        </div>`;
+        $("#remoteObjManageBtn")?.addEventListener("click", () => settingsModal("agents"));
+        return;
+      }
       view.innerHTML = `<div class="page">
         <div class="page-head"><div><h1>用例集</h1><div class="meta"><span class="meta-item">当前对象：${esc(targetName)}</span></div></div></div>
         <div class="empty">当前智能体下暂无可用用例集。${isAdmin() ? `<div style="margin-top:10px"><button class="btn primary" id="emptyAddSub">+ 新建子集</button></div>` : ""}</div>
@@ -13856,6 +13877,28 @@
     };
   }
 
+  let remoteCatalogTimer = null;
+  function pollRemoteCatalog() {
+    if (remoteCatalogTimer) return;
+    const refresh = async () => {
+      if (document.hidden || !S.user) return;
+      try {
+        cache.delete("/api/catalog");
+        const cat = await api("/api/catalog");
+        const sameTargets = JSON.stringify(S.catalog?.targets || {}) === JSON.stringify(cat.targets || {});
+        const sameRemote = JSON.stringify(S.catalog?.remote_targets || {}) === JSON.stringify(cat.remote_targets || {});
+        if (sameTargets && sameRemote) return;
+        S.catalog = cat;
+        S.suiteMeta = Object.fromEntries((cat.suites || []).map((s) => [s.id, s]));
+        syncTargetUI();
+        try { await reloadRuns(); } catch {}
+      } catch {}
+    };
+    // 远程探针心跳 / 下线不推 SSE：轮询目录让侧边栏「被测对象」及时出现或更新远程 agent
+    remoteCatalogTimer = setInterval(refresh, 15000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  }
+
   async function bootApp() {
     cache.clear();
     $("#authGate").hidden = true;
@@ -13887,6 +13930,7 @@
     onRoute.lastKey = null;
     await onRoute();
     pollJobs();
+    pollRemoteCatalog();
     connectIngestStream();
     if (S.user?.must_change_password) {
       toast("密码已被重置，请及时修改密码");

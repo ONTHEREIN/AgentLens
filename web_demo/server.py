@@ -2214,17 +2214,19 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         return detail
 
     def list_runs_enriched(self) -> list[dict]:
-        runs_list = audit.list_runs(RESULTS_DIR, self.chat_dirs(), self.suite_of, index=self.active_index())
+        # 实例级覆盖 results_dir（测试/远程体检隔离）时文件扫描，避免命中默认 RESULTS_DIR 的 SQLite 索引
+        idx = self.active_index() if self.results_dir == RESULTS_DIR else None
+        runs_list = audit.list_runs(self.results_dir, self.chat_dirs(), self.suite_of, index=idx)
         for r in runs_list:
             rid = r.get("run_id")
             if not rid or str(rid).startswith("chat-"):
                 continue
-            sp = RESULTS_DIR / str(rid) / "summary.json"
+            sp = self.results_dir / str(rid) / "summary.json"
             if sp.is_file():
                 try:
                     sdata = json.loads(sp.read_text(encoding="utf-8"))
                     if isinstance(sdata, dict):
-                        for k in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown", "health_breakdown"):
+                        for k in ("agent_id", "suite_id", "prompt_mode", "system_prompt_sha256", "refusal_breakdown", "health_breakdown", "remote", "probe_id", "job_id", "redteam"):
                             if sdata.get(k) is not None:
                                 r[k] = sdata[k]
                 except (OSError, json.JSONDecodeError):
@@ -2232,6 +2234,50 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             hb = _normalize_health_breakdown(r.get("health_breakdown"))
             r["health_breakdown"] = hb if hb is not None else _compute_health_breakdown(None, r)
         return runs_list
+
+    def remote_target_catalog(self) -> tuple[dict[str, str], dict[str, dict]]:
+        """把已接入探针上报的远程 agent 映射为被测对象目录条目（键 ``probe:<probe_id>:<agent_id>``）。
+
+        返回 (targets, meta)：targets 与本地被测对象同名同形（key -> 展示名），
+        meta 携带远程归属与管理所需字段，供侧边栏「被测对象」下拉与前端归属判断使用。
+        """
+        targets: dict[str, str] = {}
+        meta: dict[str, dict] = {}
+        try:
+            probes = self.probe_store.list_probes()
+        except Exception:
+            return targets, meta
+        for probe in probes:
+            pid = str(probe.get("probe_id") or "").strip()
+            if not pid:
+                continue
+            host = str(probe.get("hostname") or "").strip() or pid
+            for ag in probe.get("agents") or []:
+                if not isinstance(ag, dict):
+                    continue
+                aid = str(ag.get("agent_id") or "").strip()
+                if not aid:
+                    continue
+                key = f"probe:{pid}:{aid}"
+                disp = str(ag.get("name") or "").strip() or aid
+                targets[key] = f"{host} · {disp}"
+                meta[key] = {
+                    "probe_id": pid,
+                    "agent_id": aid,
+                    "name": disp,
+                    "hostname": host,
+                    "online": bool(probe.get("online")),
+                    "status": str(probe.get("status") or ""),
+                    "os": str(probe.get("os") or ""),
+                    "kind": ag.get("kind"),
+                    "detected": ag.get("detected"),
+                    "managed": ag.get("managed"),
+                    "hook_enabled": ag.get("hook_enabled"),
+                    "suite_id": ag.get("suite_id"),
+                    "supports_hook": ag.get("supports_hook"),
+                    "executable": ag.get("executable"),
+                }
+        return targets, meta
 
     def overview_payload(self) -> dict:
         queue = audit.review_queue(
@@ -5612,13 +5658,21 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             self._send_json(detail)
         elif path == "/api/catalog":
             with self.server.suites_lock:
-                self._send_json(catalog_payload(
+                catalog = catalog_payload(
                     self.server.suites,
                     self.server.runtime_mode,
                     suite_specs=self.server.suite_specs,
                     targets=self.server.targets,
                     agent_meta=self.server.agent_meta,
-                ))
+                )
+            # 远程探针上报的 agent 与本地被测对象同列：同一 targets 映射，另附 remote_targets 元数据
+            remote_targets, remote_meta = self.server.remote_target_catalog()
+            if remote_targets:
+                merged_targets = dict(catalog.get("targets") or {})
+                merged_targets.update(remote_targets)
+                catalog["targets"] = merged_targets
+            catalog["remote_targets"] = remote_meta
+            self._send_json(catalog)
         elif path == "/api/agents":
             specs, errors = self.server.registry.scan(include_disabled=True)
             order_rank = {aid: idx for idx, aid in enumerate(_BUILTIN_ORDER)}
