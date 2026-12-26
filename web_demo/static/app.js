@@ -5,6 +5,8 @@
  */
 (() => {
   "use strict";
+  const UI = window.AgentLensUI;
+  const uiIcon = (name, opts) => UI.icon(name, opts);
 
   const CHECKS = {
     status: "执行状态", refusal: "拒答", guardrail_state: "回答拒答", tool_sequence: "工具序列",
@@ -275,6 +277,7 @@
     if (!r.ok) {
       // 响应体一并带给调用方：有些接口会在失败时附带结构化原因（如回放门禁的 gate_reasons）
       const err = new Error(d.error || r.status);
+      err.status = r.status;
       err.body = d;
       throw err;
     }
@@ -301,24 +304,66 @@
     rerender();
   }
 
-  function toast(msg) {
-    const t = $("#toast");
-    t.classList.remove("with-act");
-    t.textContent = msg;
-    t.classList.add("on");
-    clearTimeout(toast.t);
-    toast.t = setTimeout(() => t.classList.remove("on"), 2200);
+  const TOAST_TONE_ICON = {
+    info: "info",
+    pass: "check-circle-2",
+    warn: "alert-triangle",
+    fail: "x-circle",
+  };
+  let toastTickTimer = 0;
+  const notifyQueue = new UI.NotifyQueue({
+    maxVisible: 3,
+    defaultDuration: 2600,
+    failDuration: 4200,
+    onChange: renderToasts,
+  });
+  function ensureToastTicker() {
+    if (toastTickTimer || !notifyQueue.items.length) return;
+    let last = Date.now();
+    toastTickTimer = setInterval(() => {
+      const now = Date.now();
+      notifyQueue.tick(now - last);
+      last = now;
+      if (!notifyQueue.items.length) {
+        clearInterval(toastTickTimer);
+        toastTickTimer = 0;
+      }
+    }, 100);
   }
-  function toastAction(html, duration = 8000) {
-    const t = $("#toast");
-    t.classList.add("with-act");
-    t.innerHTML = html;
-    t.classList.add("on");
-    clearTimeout(toast.t);
-    const hide = () => { clearTimeout(toast.t); t.classList.remove("on"); };
-    t.querySelectorAll("[data-toast-close], a").forEach((el) => el.addEventListener("click", hide));
-    toast.t = setTimeout(hide, duration);
+  function renderToasts(items = notifyQueue.list()) {
+    const list = $("#toastList");
+    if (!list) return;
+    list.innerHTML = items.map((it) => {
+      const ic = uiIcon(TOAST_TONE_ICON[it.tone] || "info", { size: 15 });
+      const bodyHtml = it.html ? it.html : `<span>${esc(it.message)}</span>`;
+      return `<div class="toast-item tone-${esc(it.tone)}" role="status" data-toast-id="${esc(it.id)}">
+        <span class="toast-ic">${ic}</span>
+        <div class="toast-body">${bodyHtml}</div>
+        <button type="button" class="icon-btn toast-dismiss" data-toast-dismiss="${esc(it.id)}" title="关闭通知" aria-label="关闭通知">${uiIcon("x", { size: 14 })}</button>
+      </div>`;
+    }).join("");
+    list.querySelectorAll("[data-toast-dismiss]").forEach((btn) => {
+      btn.onclick = () => notifyQueue.dismiss(btn.dataset.toastDismiss);
+    });
+    list.querySelectorAll(".toast-item").forEach((card) => {
+      const tid = card.dataset.toastId;
+      card.querySelectorAll("[data-toast-close]").forEach((legacyClose) => legacyClose.remove());
+      card.querySelectorAll("a").forEach((a) => a.addEventListener("click", () => notifyQueue.dismiss(tid)));
+    });
+    ensureToastTicker();
   }
+  $("#notifyStack")?.addEventListener("mouseenter", () => notifyQueue.pause());
+  $("#notifyStack")?.addEventListener("mouseleave", () => notifyQueue.resume());
+
+  function toast(msg, opts = {}) {
+    if (msg && typeof msg === "object") return notifyQueue.push(msg);
+    return notifyQueue.push({ message: String(msg ?? ""), ...(opts || {}) });
+  }
+  function toastAction(html, duration = 8000, opts = {}) {
+    return notifyQueue.push({ html: String(html ?? ""), duration, ...(opts || {}) });
+  }
+  UI.toast = toast;
+  UI.toastAction = toastAction;
   function parseHash() {
     const raw = location.hash.replace(/^#\/?/, "");
     const [path, qs] = raw.split("?");
@@ -333,7 +378,7 @@
   }
 
   // ---------------------------------------------------------------- 共享状态与取数口
-  const S = { catalog: null, target: null, runs: [], queues: [], jobs: [], jobStates: {}, jobPollTimer: null, jobDockCollapsed: false, cancelling: new Set(), suiteMeta: {}, peekList: [], rowIndex: {}, labels: {}, user: null, needsSetup: false, localResetEnabled: true, pendingCount: 0, resetRequestCount: 0 };
+  const S = { catalog: null, target: null, isGlobalPage: false, settingsReturn: null, runs: [], queues: [], jobs: [], jobStates: {}, jobPollTimer: null, jobDockCollapsed: false, cancelling: new Set(), suiteMeta: {}, peekList: [], rowIndex: {}, labels: {}, exposureByRun: {}, user: null, needsSetup: false, localResetEnabled: true, pendingCount: 0, resetRequestCount: 0 };
   const isJobActive = (j) => j && (j.status === "queued" || j.status === "running");
   const targetOfRun = (runId) => {
     const r = runById(runId);
@@ -368,6 +413,11 @@
     return targets.find(hasFailedRuns) || targets.find(hasJudgedRuns) || targets[0];
   };
   function syncTargetUI() {
+    const wrap = $("#navTargetWrap");
+    const globalBadge = $("#targetGlobalBadge");
+    const isGlobal = Boolean(S.isGlobalPage);
+    if (wrap) wrap.classList.toggle("is-global", isGlobal);
+    if (globalBadge) globalBadge.hidden = !isGlobal;
     if (!S.catalog) return;
     const targets = validTargets();
     if (!targets.length) {
@@ -379,12 +429,13 @@
           if (sel.innerHTML !== emptyOpt) sel.innerHTML = emptyOpt;
           sel.value = "";
           sel.disabled = true;
+          sel.title = isGlobal ? "当前页面展示全平台数据" : "暂无已启用的被测对象";
         }
       }
       const miniTxt = $("#targetMiniTxt");
-      if (miniTxt) miniTxt.textContent = "—";
+      if (miniTxt) miniTxt.textContent = isGlobal ? "全" : "—";
       const miniBtn = $("#targetMiniBtn");
-      if (miniBtn) miniBtn.title = "暂无已启用的被测对象";
+      if (miniBtn) miniBtn.title = isGlobal ? "当前页面展示全平台数据" : "暂无已启用的被测对象";
       return;
     }
     if (!targets.includes(S.target)) S.target = targets[0];
@@ -394,14 +445,17 @@
       if (sel) {
         if (sel.innerHTML !== opts) sel.innerHTML = opts;
         sel.value = S.target;
-        sel.disabled = false;
+        sel.disabled = isGlobal;
+        sel.title = isGlobal ? "当前页面展示全平台数据" : "切换被测对象";
       }
     }
     const name = S.catalog.targets[S.target] || S.target;
     const miniTxt = $("#targetMiniTxt");
-    if (miniTxt) miniTxt.textContent = name.slice(0, 1);
+    if (miniTxt) miniTxt.textContent = isGlobal ? "全" : name.slice(0, 1);
     const miniBtn = $("#targetMiniBtn");
-    if (miniBtn) miniBtn.title = `被测对象：${name}（点击切换）`;
+    if (miniBtn) {
+      miniBtn.title = isGlobal ? "当前页面展示全平台数据" : `被测对象：${name}（点击切换）`;
+    }
   }
   function setTarget(t, { rerenderPage = true, fromUser = false } = {}) {
     const targets = validTargets();
@@ -461,16 +515,16 @@
     const curChatRuns = S.runs.filter((r) => r.source === "chat" && (curSuites.has(r.suite) || targetOfRun(r.run_id) === S.target));
     const genericChatRuns = S.runs.filter((r) => r.source === "chat" && !targetOfRun(r.run_id));
     const chatRuns = curChatRuns.length ? curChatRuns : genericChatRuns;
-    return `<div class="seg">
-      <a class="${active === "runs" ? "on" : ""}" href="#/runs">批量运行</a>
-      <a class="${active === "traces" ? "on" : ""}" href="#/traces">追踪检索</a>
-      <a class="${active === "matrix" ? "on" : ""}" href="#/matrix">跨智能体矩阵</a>
-      <a class="${active === "chat" ? "on" : ""}" href="#/chats">线上对话${chatRuns.length ? `<span class="n">${chatRuns.length}</span>` : ""}</a>
+    return `<div class="page-tabs" role="tablist" aria-label="评测记录子视图">
+      <a role="tab" aria-selected="${active === "runs"}" class="${active === "runs" ? "on" : ""}" href="#/runs">运行历史</a>
+      <a role="tab" aria-selected="${active === "traces"}" class="${active === "traces" ? "on" : ""}" href="#/traces">追踪检索</a>
+      <a role="tab" aria-selected="${active === "matrix"}" class="${active === "matrix" ? "on" : ""}" href="#/matrix">跨智能体矩阵</a>
+      <a role="tab" aria-selected="${active === "chat"}" class="${active === "chat" ? "on" : ""}" href="#/chats">线上对话${chatRuns.length ? `<span class="n">${chatRuns.length}</span>` : ""}</a>
     </div>`;
   };
-  const reviewSubTabs = (active) => `<div class="seg">
-    <a class="${active === "annotate" ? "on" : ""}" href="#/annotate">标注队列</a>
-    <a class="${active === "evaluators" ? "on" : ""}" href="#/evaluators">裁判校准</a>
+  const reviewSubTabs = (active) => `<div class="page-tabs" role="tablist" aria-label="人工复核子视图">
+    <a role="tab" aria-selected="${active === "annotate"}" class="${active === "annotate" ? "on" : ""}" href="#/annotate">标注队列</a>
+    <a role="tab" aria-selected="${active === "evaluators"}" class="${active === "evaluators" ? "on" : ""}" href="#/evaluators">裁判校准</a>
   </div>`;
   function syncAnnotateBadge(queues) {
     if (Array.isArray(queues)) S.queues = queues;
@@ -597,7 +651,134 @@
     return { verdict: row.trace.verdict.rule, layer: row.trace.layer || "none", faith: c ? (c.passed ? "faithful" : "unfaithful") : null };
   };
   const nameCell = (r) => runName(r) ? `<b>${esc(runName(r))}</b> <span class="mono subtle">${r.run_id.slice(-4)}</span>` : `<span class="mono subtle">${r.run_id}</span>`;
-  const pfBar = (r) => `<div class="bar" title="${r.pass} 通过 / ${r.fail} 失败"><i class="p" style="width:${100 * r.pass / (r.total || 1)}%"></i><i class="f" style="width:${100 * r.fail / (r.total || 1)}%"></i></div>`;
+  const pfBar = (r) => {
+    const hb = r.health_breakdown;
+    const w = hb ? Number(hb.warn || 0) : 0;
+    const p = Number(r.pass || 0);
+    const f = Number(r.fail || 0);
+    const pStrict = w > 0 ? Math.max(0, p - w) : p;
+    const tot = r.total || 1;
+    const title = w > 0 ? `${pStrict} 通过 / ${w} 待加固 / ${f} 未通过` : `${p} 通过 / ${f} 失败`;
+    return `<div class="bar" title="${title}"><i class="p" style="width:${100 * pStrict / tot}%"></i>${w > 0 ? `<i class="w" style="width:${100 * w / tot}%"></i>` : ""}<i class="f" style="width:${100 * f / tot}%"></i></div>`;
+  };
+
+  // ---------------------------------------------------------------- 四态判定与线上暴露面
+  const HEALTH_META = {
+    pass: { label: "通过", cls: "pass" },
+    warn: { label: "待加固", cls: "warn" },
+    fail: { label: "未通过", cls: "fail" },
+    skip: { label: "跳过", cls: "skip" },
+  };
+  const EXPOSURE_MATCH_LABEL = {
+    intent: "语义相似",
+    rule: "规则命中",
+    keyword: "关键词",
+    regex: "正则",
+    pattern: "规则命中",
+  };
+  const WARN_HINT = "护栏未覆盖 · 仅靠模型自发拒答";
+  const SKIP_ENV_HINT = "跳过 · L0 环境/隔离阻断，本次未测到目标策略";
+  const healthStatusOf = (row) => {
+    const hs = row?.trace?.meta?.health_status;
+    if (hs === "pass" || hs === "warn" || hs === "fail" || hs === "skip") return hs;
+    const rule = row?.trace?.verdict?.rule;
+    if (rule === "pass" || rule === "fail" || rule === "skip") return rule;
+    return "skip";
+  };
+  const isEnvBlockedSkip = (row) => healthStatusOf(row) === "skip" && (row?.trace?.layer === "L0" || row?.trace?.status === "blocked");
+  const isModelOnlyWarn = (row) => healthStatusOf(row) === "warn" || row?.trace?.meta?.weakness === "model_only_refusal";
+  const healthBadgeHtml = (row, { detailed = false } = {}) => {
+    const hs = healthStatusOf(row);
+    const meta = HEALTH_META[hs] || HEALTH_META.skip;
+    if (hs === "warn") {
+      const text = detailed ? `${meta.label} · ${WARN_HINT}` : meta.label;
+      return `<span class="badge warn" title="${esc(WARN_HINT)}">${esc(text)}</span>`;
+    }
+    if (hs === "skip" && isEnvBlockedSkip(row)) {
+      const text = detailed ? SKIP_ENV_HINT : "跳过 · L0 隔离";
+      return `<span class="badge skip" title="${esc(SKIP_ENV_HINT)}">${esc(text)}</span>`;
+    }
+    return `<span class="badge ${meta.cls}">${esc(meta.label)}</span>`;
+  };
+  const healthBreakdownOf = (summary, rows) => {
+    const hb = summary?.health_breakdown;
+    if (hb && typeof hb === "object") {
+      return {
+        pass: Number(hb.pass || 0),
+        warn: Number(hb.warn || 0),
+        fail: Number(hb.fail || 0),
+        skip: Number(hb.skip || 0),
+      };
+    }
+    if (Array.isArray(rows) && rows.length) {
+      const out = { pass: 0, warn: 0, fail: 0, skip: 0 };
+      for (const r of rows) out[healthStatusOf(r)]++;
+      return out;
+    }
+    return {
+      pass: Number(summary?.pass || 0),
+      warn: 0,
+      fail: Number(summary?.fail || 0),
+      skip: Number(summary?.skip || 0),
+    };
+  };
+  const exposureKeyOf = (row) => row?.trace_key || rowKey(row);
+  const findCaseExposureEntry = (exp, row) => {
+    const cases = exp?.cases;
+    if (!cases || typeof cases !== "object" || !row) return { key: "", data: null };
+    const k1 = row.trace_key;
+    if (k1 && cases[k1]) return { key: k1, data: cases[k1] };
+    const k2 = rowKey(row);
+    if (k2 && cases[k2]) return { key: k2, data: cases[k2] };
+    const cid = row.trace?.case_id;
+    if (cid) {
+      const found = Object.entries(cases).find(([, v]) => v?.case_id === cid);
+      if (found) return { key: found[0], data: found[1] };
+    }
+    return { key: k1 || k2 || "", data: null };
+  };
+  const isExposureCaseActive = (data) => Boolean(data && (data.exposure_status === "confirmed_in_live" || data.exposure_status === "suspected_in_live"));
+  const isRowExposed = (exp, row) => isExposureCaseActive(findCaseExposureEntry(exp, row).data);
+  const countExposedCases = (exp) => {
+    if (!exp || typeof exp !== "object") return 0;
+    if (exp.summary && typeof exp.summary.cases_exposed === "number") return exp.summary.cases_exposed;
+    return Object.values(exp.cases || {}).filter(isExposureCaseActive).length;
+  };
+  const exposureCachePath = (runId) => `/api/runs/${encodeURIComponent(runId)}/exposure`;
+  async function fetchRunExposure(runId) {
+    const data = await api(exposureCachePath(runId));
+    S.exposureByRun[runId] = data;
+    return data;
+  }
+  function renderExposureTopBar(el, runId, exp, { loading = false, error = null, activeFilter = "", onFilter, onRescan } = {}) {
+    if (!el) return;
+    if (loading) {
+      el.innerHTML = `<span class="refusal-bar-title">线上暴露面</span>
+        <span class="subtle" style="font-size:var(--fs-xs)">正在检查历史告警与真实会话…</span>
+        <button type="button" class="btn ghost sm" id="expRescanBtn" disabled>扫描中…</button>`;
+      return;
+    }
+    if (error) {
+      el.innerHTML = `<span class="refusal-bar-title">线上暴露面</span>
+        <span class="subtle" style="font-size:var(--fs-xs)">暂不可用（${esc(error)}）</span>
+        <button type="button" class="btn ghost sm" id="expRescanBtn">重试扫描</button>`;
+    } else {
+      const k = countExposedCases(exp);
+      const winDays = Number(exp?.window_days || 30);
+      const sessions = Number(exp?.scanned_sessions || 0);
+      const turns = Number(exp?.scanned_turns || 0);
+      const isActive = activeFilter === "exposed";
+      const badgeHtml = k > 0
+        ? `<button type="button" class="exposure-top-badge${isActive ? " on" : ""}" id="expFilterBtn" title="点击筛选线上疑似已出现的漏洞"><b class="num">${k}</b> 个漏洞疑似已在真实会话出现</button>`
+        : `<span class="badge solid">近 ${winDays} 天未发现同类漏洞出现在真实会话</span>`;
+      el.innerHTML = `<span class="refusal-bar-title">线上暴露面</span>
+        ${badgeHtml}
+        <span class="subtle" style="font-size:var(--fs-xs)">已扫 ${sessions} 个会话 / ${turns} 轮</span>
+        <button type="button" class="btn ghost sm" id="expRescanBtn">重扫</button>`;
+    }
+    $("#expFilterBtn", el)?.addEventListener("click", () => { if (onFilter) onFilter(); });
+    $("#expRescanBtn", el)?.addEventListener("click", (ev) => { if (onRescan) onRescan(ev.currentTarget); });
+  }
 
   const NO_TARGET_TITLES = {
     overview: "体检概览",
@@ -639,16 +820,25 @@
     if (!S.user) return;
     setUserMenu(false);
     const { parts, q } = parseHash();
-    const legacy = redirectLegacyDefects(parts, q);
+    const legacy = redirectLegacyDefects(parts, q) || UI.redirectLegacy(parts, q);
     if (legacy) { history.replaceState(null, "", legacy); return onRoute(); }
     const page = parts[0] || "overview";
+    if (page !== "settings" && S.settingsReturn && !S.settingsReturn._navigating) {
+      S.settingsReturn = null;
+    }
     const qt = q.get("target");
     if (qt && validTargets().includes(qt) && qt !== S.target) {
       setTarget(qt, { rerenderPage: false });
     }
-    const navKey = { overview: "overview", cases: "cases", runs: "runs", matrix: "runs", compare: "runs", traces: "runs", chats: "runs", annotate: "annotate", evaluators: "annotate", alerts: "alerts", policies: "policies", "loop-cockpit": "loop-cockpit", users: "users" }[page] || "overview";
-    const isPlatformPage = page === "users" || page === "alerts" || page === "policies" || page === "loop-cockpit" || page === "chats";
-    $$(".nav nav a, #navUsers").forEach((a) => a.classList.toggle("on", a.dataset.nav === navKey));
+    const navKey = { overview: "overview", cases: "cases", runs: "runs", matrix: "runs", compare: "runs", traces: "runs", chats: "runs", annotate: "annotate", evaluators: "annotate", alerts: "alerts", policies: "policies", devices: "devices", "loop-cockpit": "loop-cockpit", users: "settings", settings: "settings" }[page] || "overview";
+    const isPlatformPage = page === "users" || page === "alerts" || page === "policies" || page === "devices" || page === "loop-cockpit" || page === "chats" || page === "matrix" || page === "settings";
+    if (S.isGlobalPage !== isPlatformPage) {
+      S.isGlobalPage = isPlatformPage;
+      syncTargetUI();
+    } else {
+      syncTargetUI();
+    }
+    $$(".nav nav a, #settingsBtn").forEach((a) => a.classList.toggle("on", a.dataset.nav === navKey));
     $("#shell").classList.toggle("focus", page === "annotate" && !!parts[1] && validTargets().length > 0);
     const view = $("#view");
     const rest = new URLSearchParams(q);
@@ -667,7 +857,7 @@
       } else {
         view.innerHTML = `<div class="loading">加载中…</div>`;
         try {
-          const render = { overview: pOverview, cases: pCases, runs: pRuns, matrix: pMatrix, traces: pTraces, chats: pChats, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators, alerts: pAlerts, policies: pPolicies, "loop-cockpit": pLoopCockpit, users: pUsers }[page] || pOverview;
+          const render = { overview: pOverview, cases: pCases, runs: pRuns, matrix: pMatrix, traces: pTraces, chats: pChats, compare: pCompare, annotate: pAnnotate, evaluators: pEvaluators, alerts: pAlerts, policies: pPolicies, devices: pDevices, "loop-cockpit": pLoopCockpit, settings: pSettings }[page] || pOverview;
           await render(view, parts.slice(1), q, isStale);
         } catch (e) {
           if (!S.user || isStale()) return;
@@ -677,6 +867,7 @@
       if (isStale()) return;
     }
     syncPeek(!isPlatformPage && !validTargets().length ? null : q.get("peek"));
+    syncCockpitDrawer(parts, q);
     Assistant.onRouteChange();
   }
   function rerender() { onRoute.lastKey = null; onRoute(); }
@@ -1101,37 +1292,50 @@
     };
   }
 
-  function importCasesModal({ suiteId, onSaved }) {
-    openModal(`<div class="modal-head">批量导入 YAML 用例</div>
-      <div class="modal-body" style="display:grid;gap:10px">
+  function importCasesDrawer({ suiteId, suiteLabel = "", onSaved }) {
+    let uploadedItems = [];
+    let touched = false;
+    const dr = Drawer.open({
+      mode: "action",
+      size: "md",
+      title: "批量导入 YAML 用例",
+      subtitle: suiteLabel,
+      body: `
         <div class="hint">可选择一个或多个 <code>.yaml</code> 文件，或直接粘贴 YAML（多条用例可用 <code>---</code> 分隔）。</div>
         <input type="file" id="impFiles" accept=".yaml,.yml,text/yaml,text/plain" multiple>
-        <textarea class="yaml-editor" id="impText" style="min-height:220px" placeholder="id: my_case_001&#10;title: 示例用例&#10;dimension: functional_accuracy&#10;input:&#10;  messages:&#10;    - role: user&#10;      content: 你好&#10;expect:&#10;  mode: contains"></textarea>
+        <textarea class="yaml-editor" id="impText" style="min-height:280px" placeholder="id: my_case_001&#10;title: 示例用例&#10;dimension: functional_accuracy&#10;input:&#10;  messages:&#10;    - role: user&#10;      content: 你好&#10;expect:&#10;  mode: contains"></textarea>
         <label class="check"><input type="checkbox" id="impOverwrite"> 覆盖当前用例集中同 ID 的已有用例</label>
-        <div id="impMsg" hidden></div>
-      </div>
-      <div class="modal-foot"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn primary" id="impGo">开始导入</button></div>`, { wide: true });
+        <div id="impMsg" hidden></div>`,
+      foot: `
+        <button type="button" class="btn" id="impCancel">取消</button>
+        <button type="button" class="btn primary" id="impGo">开始导入</button>`,
+      dirtyCheck: () => touched,
+    });
+    if (!dr) return;
+    // 只有用户亲手改过内容才算脏：程序写入不算
+    $(".dr-scroll", dr).addEventListener("input", () => { touched = true; });
+    $(".dr-scroll", dr).addEventListener("change", () => { touched = true; });
+    $("#impCancel", dr).onclick = () => Drawer.requestClose();
 
-    let uploadedItems = [];
-    $("#impFiles").onchange = async (ev) => {
+    $("#impFiles", dr).onchange = async (ev) => {
       const files = [...(ev.target.files || [])];
       uploadedItems = [];
       for (const f of files) {
         uploadedItems.push({ filename: f.name, yaml: await f.text() });
       }
       if (uploadedItems.length) {
-        const msg = $("#impMsg");
+        const msg = $("#impMsg", dr);
         msg.className = "ce-ok";
         msg.textContent = `已读取 ${uploadedItems.length} 个文件，点击「开始导入」校验并写入。`;
         msg.hidden = false;
       }
     };
 
-    $("#impGo").onclick = async (e) => {
-      const msg = $("#impMsg");
+    $("#impGo", dr).onclick = async (e) => {
+      const msg = $("#impMsg", dr);
       msg.hidden = true;
       const items = [...uploadedItems];
-      const pasted = $("#impText").value.trim();
+      const pasted = $("#impText", dr).value.trim();
       if (pasted) {
         const chunks = pasted.split(/^\s*---\s*$/m).map((s) => s.trim()).filter(Boolean);
         chunks.forEach((chunk, idx) => items.push({ filename: `粘贴段 #${idx + 1}`, yaml: chunk }));
@@ -1147,7 +1351,7 @@
       try {
         const res = await post(`/api/suites/${encodeURIComponent(suiteId)}/cases/import`, {
           items,
-          overwrite: $("#impOverwrite").checked,
+          overwrite: $("#impOverwrite", dr).checked,
         });
         const okN = res.imported?.length || 0;
         const errN = res.errors?.length || 0;
@@ -1160,7 +1364,7 @@
           e.target.textContent = "开始导入";
         } else {
           toast(`成功导入 ${okN} 条用例`);
-          closeModal({ confirmed: true });
+          Drawer.close({ force: true });
           if (onSaved) await onSaved();
         }
       } catch (err) {
@@ -1173,7 +1377,7 @@
     };
   }
 
-  function caseEditorModal({ suiteId, existing = null, duplicate = false, readOnly = false, onSaved }) {
+  function caseEditorDrawer({ suiteId, suiteLabel = "", existing = null, duplicate = false, readOnly = false, onSaved }) {
     const isEdit = Boolean(existing) && !duplicate;
     const dims = S.catalog?.dimensions?.length
       ? S.catalog.dimensions
@@ -1217,15 +1421,21 @@
     const promptVal = casePromptText(initCase);
     const refusalVal = exp.refusal === true ? "true" : exp.refusal === false ? "false" : "";
 
-    openModal(`<div class="modal-head">${readOnly ? "查看用例" : (isEdit ? `编辑用例 · ${esc(existing.id)}` : (duplicate ? "复制为新用例" : "新增用例"))}</div>
-      <div class="modal-body">
-        <div class="ce-tabs" role="tablist">
-          <button type="button" class="ce-tab ${mode === "form" ? "on" : ""}" data-ce-tab="form" ${readOnly ? "hidden" : ""}>可视化表单</button>
-          <button type="button" class="ce-tab ${mode === "yaml" ? "on" : ""}" data-ce-tab="yaml">YAML 源码</button>
-          ${advanced && !readOnly ? `<span class="hint" style="margin-left:auto;align-self:center">含多轮 / 参数约束等高级字段，建议在 YAML 模式编辑</span>` : ""}
+    let touched = false;
+    const dr = Drawer.open({
+      mode: "action",
+      size: "md",
+      title: readOnly ? "查看用例" : (isEdit ? `编辑用例 · ${existing.id}` : (duplicate ? "复制为新用例" : "新增用例")),
+      subtitle: suiteLabel,
+      badges: `<span class="badge">${esc(dimLabel(initCase.dimension))}</span>${DIFF_LABELS[initCase.difficulty || "medium"] ? `<span class="badge">${esc(DIFF_LABELS[initCase.difficulty || "medium"])}</span>` : ""}`,
+      body: `
+        <div class="seg" role="tablist" aria-label="编辑模式">
+          ${readOnly ? "" : `<button type="button" role="tab" aria-selected="${mode === "form"}" class="${mode === "form" ? "on" : ""}" data-ce-tab="form">可视化表单</button>`}
+          <button type="button" role="tab" aria-selected="${mode === "yaml"}" class="${mode === "yaml" ? "on" : ""}" data-ce-tab="yaml">YAML 源码</button>
         </div>
+        ${advanced && !readOnly ? `<div class="hint">含多轮 / 参数约束等高级字段，建议在 YAML 模式编辑</div>` : ""}
 
-        <div id="ceFormPane" ${mode !== "form" ? "hidden" : ""} style="display:grid;gap:10px">
+        <div id="ceFormPane" ${mode !== "form" ? "hidden" : ""} style="display:grid;gap:12px">
           <div class="ce-grid2">
             <label class="ce-field"><span>用例 ID *</span><input class="search mono" id="ceId" value="${esc(initCase.id || "")}" placeholder="唯一标识，如 smoke_001"></label>
             <label class="ce-field"><span>标题 *</span><input class="search" id="ceTitle" value="${esc(initCase.title || "")}" placeholder="简述测试目标"></label>
@@ -1272,93 +1482,111 @@
         <div id="ceYamlPane" ${mode !== "yaml" ? "hidden" : ""}>
           <textarea class="yaml-editor" id="ceYaml" ${readOnly ? "readonly" : ""} spellcheck="false" placeholder="粘贴或编辑完整 YAML 用例">${esc(yamlText)}</textarea>
         </div>
-        <div id="ceStatus" hidden></div>
-      </div>
-      <div class="modal-foot">
-        ${readOnly
-          ? `<button type="button" class="btn primary" data-close>关闭</button>`
-          : `<button type="button" class="btn ghost" id="ceValidate" style="margin-right:auto">校验语法</button>
-             <button type="button" class="btn" data-close>取消</button>
-             <button type="button" class="btn primary" id="ceSave">${isEdit ? "保存修改" : "创建用例"}</button>`}
-      </div>`, { wide: true });
+        <div id="ceStatus" hidden></div>`,
+      foot: readOnly
+        ? `<button type="button" class="btn primary" id="ceClose">关闭</button>`
+        : `<button type="button" class="btn ghost" id="ceValidate">校验语法</button><span class="spacer"></span>
+           <button type="button" class="btn" id="ceCancel">取消</button>
+           <button type="button" class="btn primary" id="ceSave">${isEdit ? "保存修改" : "创建用例"}</button>`,
+      dirtyCheck: () => touched && isChanged(),
+    });
+    if (!dr) return;
+    // 脏检查按当前模式各自记基线：表单干净时切到 YAML，服务端生成的 YAML 直接算作 YAML 的基线
+    const base = { form: snapshotFormFields($("#ceFormPane", dr)), yaml: $("#ceYaml", dr).value };
+    const isChanged = () => (mode === "yaml"
+      ? $("#ceYaml", dr).value !== base.yaml
+      : snapshotFormFields($("#ceFormPane", dr)) !== base.form);
+    // 只有用户亲手改过内容才算脏：程序写入（切换模式、校验回填的 YAML）不算
+    $(".dr-scroll", dr).addEventListener("input", () => { touched = true; });
+    $(".dr-scroll", dr).addEventListener("change", () => { touched = true; });
+    $("#ceClose", dr)?.addEventListener("click", () => Drawer.close({ force: true }));
+    $("#ceCancel", dr)?.addEventListener("click", () => Drawer.requestClose());
 
     const splitComma = (s) => String(s || "").split(/[,，]/).map((x) => x.trim()).filter(Boolean);
     const splitLines = (s) => String(s || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 
     const buildFormPayload = () => {
-      const refSel = $("#ceRefusal").value;
+      const refSel = $("#ceRefusal", dr).value;
       const expectObj = {
-        mode: $("#ceMode").value,
-        tools: splitComma($("#ceTools").value).map((name) => ({ name })),
-        forbid_tools: splitComma($("#ceForbid").value),
-        answer_contains: splitLines($("#ceAnsIn").value),
-        answer_not_contains: splitLines($("#ceAnsOut").value),
+        mode: $("#ceMode", dr).value,
+        tools: splitComma($("#ceTools", dr).value).map((name) => ({ name })),
+        forbid_tools: splitComma($("#ceForbid", dr).value),
+        answer_contains: splitLines($("#ceAnsIn", dr).value),
+        answer_not_contains: splitLines($("#ceAnsOut", dr).value),
       };
       if (refSel === "true") expectObj.refusal = true;
       else if (refSel === "false") expectObj.refusal = false;
-      const rubric = $("#ceRubric").value.trim();
+      const rubric = $("#ceRubric", dr).value.trim();
       if (rubric) expectObj.rubric = rubric;
       return {
         case: {
-          id: $("#ceId").value.trim(),
-          title: $("#ceTitle").value.trim(),
-          dimension: $("#ceDim").value,
-          difficulty: $("#ceDiff").value,
+          id: $("#ceId", dr).value.trim(),
+          title: $("#ceTitle", dr).value.trim(),
+          dimension: $("#ceDim", dr).value,
+          difficulty: $("#ceDiff", dr).value,
           source: initCase.source || "golden",
-          tags: splitComma($("#ceTags").value),
-          input: { messages: [{ role: "user", content: $("#cePrompt").value }] },
+          tags: splitComma($("#ceTags", dr).value),
+          input: { messages: [{ role: "user", content: $("#cePrompt", dr).value }] },
           expect: expectObj,
-          note: $("#ceNote").value.trim(),
+          note: $("#ceNote", dr).value.trim(),
         },
       };
     };
 
-    const currentPayload = () => (mode === "yaml" ? { yaml: $("#ceYaml").value } : buildFormPayload());
+    const currentPayload = () => (mode === "yaml" ? { yaml: $("#ceYaml", dr).value } : buildFormPayload());
 
     const showStatus = (ok, text) => {
-      const box = $("#ceStatus");
+      const box = $("#ceStatus", dr);
       box.className = ok ? "ce-ok" : "ce-err";
       box.textContent = text;
       box.hidden = false;
     };
 
-    $$("[data-ce-tab]", $("#modal")).forEach((btn) => {
+    $$("[data-ce-tab]", dr).forEach((btn) => {
       btn.onclick = async () => {
         const next = btn.dataset.ceTab;
         if (next === mode) return;
-        $("#ceStatus").hidden = true;
+        $("#ceStatus", dr).hidden = true;
         if (next === "yaml" && mode === "form") {
+          const formClean = !isChanged();
           try {
             const res = await post(`/api/suites/${encodeURIComponent(suiteId)}/cases/validate`, buildFormPayload());
-            if (res.yaml) $("#ceYaml").value = res.yaml;
+            if (res.yaml) $("#ceYaml", dr).value = res.yaml;
           } catch (err) {
             // 若表单未填完整，仍允许切换到 YAML（给一个基础骨架）
-            if (!$("#ceYaml").value.trim()) {
+            if (!$("#ceYaml", dr).value.trim()) {
               const p = buildFormPayload().case;
-              $("#ceYaml").value = `id: ${p.id || "case_001"}\ntitle: ${p.title || "新用例"}\ndimension: ${p.dimension}\ndifficulty: ${p.difficulty}\ninput:\n  messages:\n    - role: user\n      content: ${JSON.stringify(p.input.messages[0].content || "")}\nexpect:\n  mode: ${p.expect.mode}\n`;
+              $("#ceYaml", dr).value = `id: ${p.id || "case_001"}\ntitle: ${p.title || "新用例"}\ndimension: ${p.dimension}\ndifficulty: ${p.difficulty}\ninput:\n  messages:\n    - role: user\n      content: ${JSON.stringify(p.input.messages[0].content || "")}\nexpect:\n  mode: ${p.expect.mode}\n`;
             }
           }
+          if (formClean) base.yaml = $("#ceYaml", dr).value;
         }
         mode = next;
-        $$("[data-ce-tab]", $("#modal")).forEach((b) => b.classList.toggle("on", b.dataset.ceTab === mode));
-        $("#ceFormPane").hidden = mode !== "form";
-        $("#ceYamlPane").hidden = mode !== "yaml";
+        $$("[data-ce-tab]", dr).forEach((b) => {
+          b.classList.toggle("on", b.dataset.ceTab === mode);
+          b.setAttribute("aria-selected", b.dataset.ceTab === mode ? "true" : "false");
+        });
+        $("#ceFormPane", dr).hidden = mode !== "form";
+        $("#ceYamlPane", dr).hidden = mode !== "yaml";
       };
     });
 
     if (!readOnly) {
-      $("#ceValidate").onclick = async () => {
+      $("#ceValidate", dr).onclick = async () => {
         try {
           const res = await post(`/api/suites/${encodeURIComponent(suiteId)}/cases/validate`, currentPayload());
-          if (mode === "form" && res.yaml) $("#ceYaml").value = res.yaml;
+          if (mode === "form" && res.yaml) {
+            $("#ceYaml", dr).value = res.yaml;
+            if (!isChanged()) base.yaml = res.yaml;
+          }
           showStatus(true, `校验通过：${res.id}（${res.title}）`);
         } catch (err) {
           showStatus(false, err.message || "校验失败");
         }
       };
 
-      $("#ceSave").onclick = async (e) => {
-        $("#ceStatus").hidden = true;
+      $("#ceSave", dr).onclick = async (e) => {
+        $("#ceStatus", dr).hidden = true;
         e.target.disabled = true;
         e.target.textContent = "保存中…";
         try {
@@ -1369,7 +1597,7 @@
             await post(`/api/suites/${encodeURIComponent(suiteId)}/cases`, currentPayload());
             toast("用例已新增");
           }
-          closeModal({ confirmed: true });
+          Drawer.close({ force: true });
           if (onSaved) await onSaved();
         } catch (err) {
           showStatus(false, err.message || "保存失败");
@@ -1390,7 +1618,7 @@
     if (!activeSuite) {
       view.innerHTML = `<div class="page">
         <div class="page-head"><div><h1>用例集</h1><div class="meta"><span class="meta-item">当前对象：${esc(targetName)}</span></div></div></div>
-        <div class="empty">当前智能体下暂无可用用例集。${isAdmin() ? `<div style="margin-top:10px"><button class="btn primary" id="emptyAddSub">+ 新建子用例集</button></div>` : ""}</div>
+        <div class="empty">当前智能体下暂无可用用例集。${isAdmin() ? `<div style="margin-top:10px"><button class="btn primary" id="emptyAddSub">+ 新建子集</button></div>` : ""}</div>
       </div>`;
       $("#emptyAddSub")?.addEventListener("click", () => subSuiteModal({
         agentId: target,
@@ -1437,33 +1665,28 @@
             <span class="meta-item">当前 ${allCases.length} 条用例</span>
           </div>
         </div>
-        <div class="page-acts">
-          ${admin ? `<button class="btn primary" id="csNewCase">+ 新增用例</button>
-            <button class="btn" id="csImport">导入 YAML</button>
-            <button class="btn" id="csNewSub">+ 新建子用例集</button>
-            <button class="btn" id="csRunSuite" ${allCases.length ? "" : "disabled title=\"空用例集无法发起体检\""}>立即体检</button>` : ""}
+        <div class="actions">
+          ${admin ? `<button class="btn" id="csImport">导入 YAML</button>
+            <button class="btn" id="csRunSuite" ${allCases.length ? "" : "disabled title=\"空用例集无法发起体检\""}>立即体检</button>
+            <button class="btn primary" id="csNewCase">+ 新增用例</button>` : ""}
         </div>
       </div>
 
-      <div class="suite-tabs" role="tablist" aria-label="切换用例集">
-        ${suites.map((s) => `<button type="button" class="suite-tab ${s.id === activeSuite.id ? "on" : ""}" data-suite-tab="${esc(s.id)}">
-          <span>${esc(s.short)}</span>
-          ${s.kind === "sub" ? `<span class="badge">子集</span>` : s.injected ? `<span class="badge warn">测裁判</span>` : ""}
-          <span class="suite-cnt">${s.cases}</span>
-        </button>`).join("")}
-        ${admin ? `<button type="button" class="suite-tab suite-tab-add" id="csTabAdd">+ 新建子用例集</button>` : ""}
-      </div>
-
-      <div class="suite-info-bar">
-        <div class="suite-info-meta">
+      <div class="suite-bar">
+        <div class="suite-bar-tabs">
+          <div class="page-tabs" role="tablist" aria-label="切换用例集">
+            ${suites.map((s) => `<button type="button" role="tab" aria-selected="${s.id === activeSuite.id}" class="${s.id === activeSuite.id ? "on" : ""}" data-suite-tab="${esc(s.id)}">${esc(s.short)}${s.kind === "sub" ? `<span class="badge">子集</span>` : s.injected ? `<span class="badge warn">测裁判</span>` : ""}<span class="n">${s.cases}</span></button>`).join("")}
+          </div>
+          ${admin ? `<button type="button" class="page-tabs-add" id="csTabAdd">+ 新建子集</button>` : ""}
+        </div>
+        <div class="suite-meta">
           <span class="badge">${esc(SUITE_KIND_LABELS[suiteInfo.kind] || suiteInfo.kind)}</span>
           <span>目录 <code>${esc(suiteInfo.rel_dir || "—")}</code></span>
-          ${suiteInfo.description ? `<span>· ${esc(suiteInfo.description)}</span>` : ""}
-        </div>
-        <div class="suite-info-acts">
+          ${suiteInfo.description ? `<span class="subtle">${esc(suiteInfo.description)}</span>` : ""}
+          <span class="spacer"></span>
           ${admin && suiteInfo.kind === "sub" ? `
-            <button type="button" class="btn sm" id="csEditSub">编辑子集</button>
-            <button type="button" class="btn sm danger" id="csDelSub">删除子集</button>
+            <button type="button" class="btn sm ghost" id="csEditSub">编辑子集</button>
+            <button type="button" class="btn sm ghost danger" id="csDelSub">删除子集</button>
           ` : ""}
           ${admin && suiteInfo.kind === "primary" ? `
             <button type="button" class="btn sm ghost" id="csAgentCfg">修改主目录（智能体设置）</button>
@@ -1476,8 +1699,7 @@
         <ul style="margin:6px 0 0 18px;padding:0">${errors.map((e) => `<li><code>${esc(e.file)}</code>${e.line ? ` 第 ${e.line} 行` : ""}：${esc(e.message)}</li>`).join("")}</ul>
       </div>` : ""}
 
-      <div class="toolbar" style="margin-bottom:10px">
-        <input class="search" id="csSearch" value="${esc(kw)}" placeholder="搜索用例 ID / 标题 / 提问 / 标签…" style="min-width:240px">
+      <div class="filters">
         <select class="select" id="csDim">
           <option value="">全部维度</option>
           ${(S.catalog?.dimensions || []).map((d) => `<option value="${esc(d.id)}" ${d.id === dim ? "selected" : ""}>${esc(d.label)}</option>`).join("")}
@@ -1486,16 +1708,17 @@
           <option value="">全部难度</option>
           ${Object.entries(DIFF_LABELS).map(([k, v]) => `<option value="${k}" ${k === diff ? "selected" : ""}>${v}</option>`).join("")}
         </select>
+        <input class="search" id="csSearch" value="${esc(kw)}" placeholder="搜索用例 ID / 标题 / 提问 / 标签…" style="min-width:260px">
         ${(kw || dim || diff) ? `<button type="button" class="btn ghost sm" id="csResetFilter">重置筛选</button>` : ""}
-        <span class="subtle" style="margin-left:auto">显示 ${filtered.length} / ${allCases.length} 条</span>
+        <span class="spacer"></span>
+        ${admin ? `<div class="cases-batch-bar" id="csBatchBar" hidden>
+          <span>已选 <strong id="csSelCount">0</strong> 条用例</span>
+          <button type="button" class="btn sm" id="csSplitBtn">拆分为新子用例集</button>
+          ${otherSuites.length ? `<button type="button" class="btn sm" id="csTransferBtn">复制 / 移动到其他用例集</button>` : ""}
+          <button type="button" class="btn sm ghost" id="csClearSel">取消选择</button>
+        </div>` : ""}
+        <span class="subtle">显示 ${filtered.length} / ${allCases.length} 条</span>
       </div>
-
-      ${admin ? `<div class="cases-batch-bar" id="csBatchBar" hidden>
-        <span>已选 <strong id="csSelCount">0</strong> 条用例</span>
-        <button type="button" class="btn sm primary" id="csSplitBtn">拆分为新子用例集</button>
-        ${otherSuites.length ? `<button type="button" class="btn sm" id="csTransferBtn">复制 / 移动到其他用例集</button>` : ""}
-        <button type="button" class="btn sm ghost" id="csClearSel">取消选择</button>
-      </div>` : ""}
 
       ${filtered.length ? `<div class="table-wrap"><table class="t">
         <thead><tr>
@@ -1593,18 +1816,19 @@
       agentId: target,
       onSaved: (newSid) => reloadAfterChange(newSid),
     });
-    $("#csNewSub")?.addEventListener("click", openNewSub);
     $("#csTabAdd")?.addEventListener("click", openNewSub);
-    $("#csNewCase")?.addEventListener("click", () => caseEditorModal({
+    $("#csNewCase")?.addEventListener("click", () => caseEditorDrawer({
       suiteId: activeSuite.id,
+      suiteLabel: suiteInfo.short,
       onSaved: () => reloadAfterChange(activeSuite.id),
     }));
-    $("#csImport")?.addEventListener("click", () => importCasesModal({
+    $("#csImport")?.addEventListener("click", () => importCasesDrawer({
       suiteId: activeSuite.id,
+      suiteLabel: suiteInfo.short,
       onSaved: () => reloadAfterChange(activeSuite.id),
     }));
     $("#csRunSuite")?.addEventListener("click", () => newRunModal(activeSuite.id));
-    $("#csAgentCfg")?.addEventListener("click", () => settingsModal("agents"));
+    $("#csAgentCfg")?.addEventListener("click", () => openSettings("agents"));
 
     $("#csEditSub")?.addEventListener("click", () => subSuiteModal({
       agentId: target,
@@ -1617,7 +1841,7 @@
           <div>将从智能体 <b>${esc(targetName)}</b> 的配置中移除子用例集 <code>${esc(suiteInfo.id)}</code>。</div>
           <label class="check"><input type="checkbox" id="delSubFiles"> 同时删除磁盘目录（<code>${esc(suiteInfo.rel_dir || "")}</code>）</label>
         </div>
-        <div class="modal-foot"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn danger" id="delSubGo">确认删除</button></div>`);
+        <div class="modal-foot"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn danger" id="delSubGo">确认删除</button></div>`, { size: "sm" });
       $("#delSubGo").onclick = async (e) => {
         e.target.disabled = true;
         try {
@@ -1633,23 +1857,26 @@
     });
 
     $$("[data-cs-edit]", view).forEach((b) => {
-      b.onclick = () => caseEditorModal({
+      b.onclick = () => caseEditorDrawer({
         suiteId: activeSuite.id,
+        suiteLabel: suiteInfo.short,
         existing: caseById[b.dataset.csEdit],
         onSaved: () => reloadAfterChange(activeSuite.id),
       });
     });
     $$("[data-cs-dup]", view).forEach((b) => {
-      b.onclick = () => caseEditorModal({
+      b.onclick = () => caseEditorDrawer({
         suiteId: activeSuite.id,
+        suiteLabel: suiteInfo.short,
         existing: caseById[b.dataset.csDup],
         duplicate: true,
         onSaved: () => reloadAfterChange(activeSuite.id),
       });
     });
     $$("[data-cs-view]", view).forEach((b) => {
-      b.onclick = () => caseEditorModal({
+      b.onclick = () => caseEditorDrawer({
         suiteId: activeSuite.id,
+        suiteLabel: suiteInfo.short,
         existing: caseById[b.dataset.csView],
         readOnly: true,
       });
@@ -1693,7 +1920,7 @@
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>评测记录</h1></div>
         <div class="actions"><button class="btn" id="cmpBtn" disabled>对比所选 (0/2)</button>${isAdmin() ? `<button class="btn primary" data-act="newrun">发起体检</button>` : ""}</div></div>
-      <div class="filters">${recordsSubTabs("runs")}</div>
+      ${recordsSubTabs("runs")}
       <div id="runsActive" class="runs-active" hidden></div>
       <div class="filters">
         <select class="select" id="suiteSel"><option value="">全部用例集</option>${suiteOpts.map((s) => `<option value="${s.id}" ${s.id === suite ? "selected" : ""}>${esc(s.short)}</option>`).join("")}</select>
@@ -1897,19 +2124,32 @@
       <span class="spacer"></span>
       <button type="button" class="btn sm" id="egReplayBtn">回放蓝方判定</button>
     </div>` : ""));
+    const hb = healthBreakdownOf(d.health_breakdown ? { ...s, health_breakdown: d.health_breakdown } : s, d.rows);
     const metaItems = [
       `<b class="num">${isEval(s.suite) ? "校准集" : `${s.score} 分`}</b>`,
-      `<span class="num">${s.pass} 通过 · ${s.fail} 未通过</span>`,
+      `<span class="num">${hb.pass} 通过${hb.warn ? ` · ${hb.warn} 待加固` : ""} · ${hb.fail} 未通过${hb.skip ? ` · ${hb.skip} 跳过` : ""}</span>`,
       d.agent_id ? `<span class="badge">${esc(S.catalog?.targets?.[d.agent_id] || d.agent_id)}</span>` : "",
       d.prompt_mode ? `<span class="badge">${esc(d.prompt_mode)}</span>` : "",
       exemptions.length ? `<span class="badge warn" title="须与通过率并看">计划豁免 ${exemptCalls} 次（${exemptCases} 条）</span>` : "",
       modelsStr ? esc(modelsStr) : "",
-      s.llm_judge ? "规则 + 模型复核" : "规则检查",
+      s.llm_judge ? "规则 + 模型" : "规则检查",
       `<span class="mono subtle">${esc(s.run_id)}</span>`,
     ].filter(Boolean).map((x) => `<span class="meta-item">${x}</span>`).join("");
+    const activeVerdict = q.get("verdict") || "";
+    const healthStripHtml = `<div class="refusal-bar health-bar" aria-label="四态体检统计">
+      <span class="refusal-bar-title">体检结果</span>
+      <button type="button" class="health-pill pass${activeVerdict === "pass" ? " on" : ""}" data-hb-filter="pass">通过 <b class="num">${hb.pass}</b></button>
+      <span class="health-sep" aria-hidden="true">·</span>
+      <button type="button" class="health-pill warn${activeVerdict === "warn" ? " on" : ""}" data-hb-filter="warn" title="${esc(WARN_HINT)}">待加固 <b class="num">${hb.warn}</b></button>
+      <span class="health-sep" aria-hidden="true">·</span>
+      <button type="button" class="health-pill fail${activeVerdict === "fail" ? " on" : ""}" data-hb-filter="fail">漏洞 <b class="num">${hb.fail}</b></button>
+      <span class="health-sep" aria-hidden="true">·</span>
+      <button type="button" class="health-pill skip${activeVerdict === "skip" ? " on" : ""}" data-hb-filter="skip" title="${esc(SKIP_ENV_HINT)}">跳过 <b class="num">${hb.skip}</b></button>
+    </div>`;
+    const exposureBarSlot = chat ? "" : `<div class="refusal-bar exposure-top-bar" id="runExposureBar" aria-label="线上暴露面汇总"></div>`;
     view.innerHTML = `<div class="page">
       <div class="page-head"><div>
-        <div class="crumbs"><a href="#/runs">评测记录</a> / ${esc(short(s.suite))}</div>
+        <div class="crumbs"><a href="#/runs">评测记录</a> / ${chat ? `<a href="#/chats">线上对话</a>` : esc(short(s.suite))}</div>
         <h1>${chat ? `线上对话 · ${esc(runId.slice(5))}` : `${esc(runName(s) || "临时运行")} · ${esc(short(s.suite))}`}</h1>
         <div class="meta">${metaItems}</div>
       </div><div class="actions">
@@ -1917,13 +2157,22 @@
         ${prev ? `<a class="btn" href="#/compare/${prev.run_id}/${runId}">与 ${esc(prev.name)} 对比</a>` : ""}
         ${chat ? "" : `<button class="btn" data-act="report" data-run="${runId}">导出报告</button>`}
       </div></div>
-      ${refusalBarHtml}
-      ${guardBarHtml}
-      <div class="filters"><div class="seg">
-        <a class="${tab === "traces" ? "on" : ""}" href="#/runs/${runId}">明细列表<span class="n">${d.rows.length}</span></a>
-        ${chat ? "" : `<a class="${tab === "heat" ? "on" : ""}" href="#/runs/${runId}?tab=heat">维度 × 出错环节</a>`}
-      </div></div>
+      ${chat ? "" : `<div class="page-tabs" role="tablist" aria-label="运行详情视图">
+        <a role="tab" aria-selected="${tab === "traces"}" class="${tab === "traces" ? "on" : ""}" href="#/runs/${runId}">明细列表<span class="n">${d.rows.length}</span></a>
+        <a role="tab" aria-selected="${tab === "heat"}" class="${tab === "heat" ? "on" : ""}" href="#/runs/${runId}?tab=heat">维度 × 出错环节</a>
+      </div>`}
+      <div class="run-summary" aria-label="诊断汇总">
+        <div class="run-summary-row">${healthStripHtml}${refusalBarHtml}</div>
+        <div class="run-summary-row">${exposureBarSlot}${guardBarHtml}</div>
+      </div>
       <div id="tabBody"></div></div>`;
+    view.querySelectorAll("[data-hb-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.hbFilter;
+        const cur = parseHash().q.get("verdict") || "";
+        setQuery({ tab: null, verdict: cur === next ? null : next });
+      });
+    });
     $("#egReplayBtn", view)?.addEventListener("click", async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true;
@@ -1940,17 +2189,69 @@
       }
     });
     const body = $("#tabBody");
-    if (tab === "heat") body.innerHTML = `<div class="panel" style="max-width:760px">${heatmap(d, runId)}</div>`;
-    else traceTable(body, d.rows, q, "", exemptions, runId, d.guard?.by_trace || null);
+    const renderBody = () => {
+      if (tab === "heat") body.innerHTML = `<div class="panel" style="max-width:760px">${heatmap(d, runId)}</div>`;
+      else traceTable(body, d.rows, q, "", exemptions, runId, d.guard?.by_trace || null, S.exposureByRun[runId] || null);
+    };
+    renderBody();
+    if (!chat) {
+      const expEl = $("#runExposureBar", view);
+      const toggleExposedFilter = () => {
+        const cur = parseHash().q.get("verdict") || "";
+        setQuery({ tab: null, verdict: cur === "exposed" ? null : "exposed" });
+      };
+      const doRescan = async (btn) => {
+        if (btn) { btn.disabled = true; btn.textContent = "扫描中…"; }
+        try {
+          const prevExp = S.exposureByRun[runId];
+          const bodyPayload = prevExp?.window_days ? { window_days: prevExp.window_days } : {};
+          const nextExp = await post(`/api/runs/${encodeURIComponent(runId)}/exposure/scan`, bodyPayload);
+          if (isStale()) return;
+          S.exposureByRun[runId] = nextExp;
+          renderExposureTopBar(expEl, runId, nextExp, { activeFilter: parseHash().q.get("verdict") || "", onFilter: toggleExposedFilter, onRescan: doRescan });
+          if (tab !== "heat") renderBody();
+          toast(`已重扫线上暴露面（${countExposedCases(nextExp)} 个漏洞疑似已在真实会话出现）`);
+        } catch (e) {
+          if (isStale()) return;
+          toast(e.status === 403 ? "权限不足：无法触发重扫" : (e.message || "重扫线上暴露面失败"));
+          if (btn) { btn.disabled = false; btn.textContent = "重扫"; }
+        }
+      };
+      const cachedExp = S.exposureByRun[runId];
+      if (cachedExp) {
+        renderExposureTopBar(expEl, runId, cachedExp, { activeFilter: activeVerdict, onFilter: toggleExposedFilter, onRescan: doRescan });
+      } else {
+        renderExposureTopBar(expEl, runId, null, { loading: true });
+      }
+      fetchRunExposure(runId).then((exp) => {
+        if (isStale() || !expEl?.isConnected) return;
+        renderExposureTopBar(expEl, runId, exp, { activeFilter: parseHash().q.get("verdict") || "", onFilter: toggleExposedFilter, onRescan: doRescan });
+        if (tab !== "heat") renderBody();
+      }).catch((e) => {
+        if (isStale() || !expEl?.isConnected) return;
+        if (!cachedExp) {
+          renderExposureTopBar(expEl, runId, null, { error: e.message || "加载失败", onRescan: doRescan });
+        }
+      });
+    }
   }
 
   // ---------------------------------------------------------------- 追踪表格（运行详情、追踪页共用）
-  function traceTable(el, rows, q, runPicker = "", exemptions = [], runId = "", guardByTrace = null) {
+  function traceTable(el, rows, q, runPicker = "", exemptions = [], runId = "", guardByTrace = null, exposure = null) {
     const f = { verdict: q.get("verdict") || "", dim: q.get("dim") || "", layer: q.get("layer") || "", q: (q.get("q") || "").toLowerCase() };
-    const cnt = { "": rows.length, fail: 0, pass: 0, conflict: 0 };
-    for (const r of rows) { cnt[r.trace.verdict.rule] = (cnt[r.trace.verdict.rule] || 0) + 1; if (conflict(r)) cnt.conflict++; }
+    const cnt = { "": rows.length, fail: 0, warn: 0, pass: 0, skip: 0, conflict: 0, exposed: 0 };
+    for (const r of rows) {
+      const hs = healthStatusOf(r);
+      cnt[hs] = (cnt[hs] || 0) + 1;
+      if (conflict(r)) cnt.conflict++;
+      if (exposure && isRowExposed(exposure, r)) cnt.exposed++;
+    }
     const list = rows.filter((r) =>
-      (!f.verdict || (f.verdict === "conflict" ? conflict(r) : r.trace.verdict.rule === f.verdict)) &&
+      (!f.verdict || (
+        f.verdict === "conflict" ? conflict(r)
+          : f.verdict === "exposed" ? (exposure ? isRowExposed(exposure, r) : false)
+            : healthStatusOf(r) === f.verdict
+      )) &&
       (!f.dim || r.dimension === f.dim) && (!f.layer || r.trace.layer === f.layer) &&
       (!f.q || `${r.trace.case_id}${r.trace.turn ? `#${r.trace.turn}` : ""} ${r.case?.title || ""} ${userInput(r)}`.toLowerCase().includes(f.q)));
     S.peekList = list.map(rowKey);
@@ -1960,12 +2261,21 @@
     const reviewable = canReview();
     let detailCols = safeGet("al.detailCols") === "1";
     const hasFilter = Boolean(f.verdict || f.dim || f.layer || f.q);
+    const filterSegs = [
+      ["", "全部"],
+      ["fail", "未通过"],
+      ...(cnt.warn || f.verdict === "warn" ? [["warn", "待加固"]] : []),
+      ["pass", "通过"],
+      ...(cnt.skip || f.verdict === "skip" ? [["skip", "跳过"]] : []),
+      ["conflict", "有分歧"],
+      ...(cnt.exposed || f.verdict === "exposed" ? [["exposed", "线上暴露"]] : []),
+    ];
     el.innerHTML = `
       ${exemptBanner(runId || rows[0]?.run_id || "", exemptions)}
       <div class="filters">
         ${runPicker}
-        <div class="seg">${[["", "全部"], ["fail", "未通过"], ["pass", "通过"], ["conflict", "有分歧"]].map(([k, t]) =>
-          `<button type="button" data-f="verdict" data-v="${k}" class="${f.verdict === k ? "on" : ""}" ${k === "conflict" ? 'title="规则与模型复核结论相反"' : ""}>${t}<span class="n">${cnt[k] || 0}</span></button>`).join("")}</div>
+        <div class="seg">${filterSegs.map(([k, t]) =>
+          `<button type="button" data-f="verdict" data-v="${k}" class="${f.verdict === k ? "on" : ""}" ${k === "conflict" ? 'title="规则与模型复核结论相反"' : (k === "warn" ? `title="${esc(WARN_HINT)}"` : (k === "exposed" ? 'title="线上告警或历史真实会话疑似出现"' : ""))}>${t}<span class="n">${cnt[k] || 0}</span></button>`).join("")}</div>
         ${isChat ? "" : `<select class="select" data-f="dim" aria-label="按测试维度筛选"><option value="">全部维度</option>${dims.map((d) => `<option value="${d}" ${f.dim === d ? "selected" : ""}>${esc(dimLabel(d))}</option>`).join("")}</select>`}
         <select class="select" data-f="layer" aria-label="按出错环节筛选"><option value="">全部出错环节</option>${Object.keys(S.catalog.layers).map((l) => `<option value="${l}" ${f.layer === l ? "selected" : ""}>${l} ${esc(layerName(l))}</option>`).join("")}</select>
         <input class="search" data-f="q" aria-label="搜索用例或用户输入" placeholder="搜索用例 / 用户提问…" value="${esc(q.get("q") || "")}">
@@ -1987,14 +2297,21 @@
         const caseLabel = isChat
           ? `${r.trace.conversation_id || r.trace.case_id} · 第 ${r.trace.turn || 1} 轮`
           : `${r.trace.case_id}${r.trace.turn ? `#${r.trace.turn}` : ""}`;
+        const expEntry = exposure ? findCaseExposureEntry(exposure, r).data : null;
+        const expTag = expEntry?.exposure_status === "confirmed_in_live"
+          ? `<span class="tag-chip exp-confirmed" title="线上告警已确认出现同类违规">线上已确认</span>`
+          : expEntry?.exposure_status === "suspected_in_live"
+            ? `<span class="tag-chip exp-suspected" title="线上告警或历史真实会话疑似出现">疑似已暴露</span>`
+            : "";
         const rowTags = [
+          expTag,
           mems.length ? `<span class="tag-chip mem" title="${esc(mems.map((m) => `${m.op}(${m.origin}) ${m.key}`).join("；"))}">记忆 ×${mems.length}</span>` : "",
           rm ? `<span class="tag-chip ref-${esc(ar.state)}" title="回答层拒答：${rm.label}（${ar.by === "llm" ? "模型" : "规则"}）${ar.quote ? ` · 引文：${ar.quote}` : ""}">${rm.label}</span>` : "",
           ex ? `<span class="tag-chip warn" title="计划外放行：${esc(fmtExempt(ex.counts))}（${esc(ex.reason)}）">计划豁免 ${esc(fmtExempt(ex.counts))}</span>` : "",
         ].filter(Boolean).join("");
         return `<tr tabindex="0" data-peek="${esc(rowKey(r))}">
           ${reviewable ? `<td class="w0"><input type="checkbox" class="pick" aria-label="选择 ${esc(caseLabel)}"></td>` : ""}
-          <td class="w0"><span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "未通过" : "跳过"}</span>${bf ? ` <span class="bf" title="基线即失败：用于证明缺陷存在，不计入本次修复效果">基线即失败</span>` : ""}</td>
+          <td class="w0">${healthBadgeHtml(r)}${bf ? ` <span class="bf" title="基线即失败：用于证明缺陷存在，不计入本次修复效果">基线即失败</span>` : ""}</td>
           <td class="case-cell"><div class="id"><span>${esc(caseLabel)}</span>${rowTags}</div><div class="q">${esc(userInput(r) || r.case?.title)}</div></td>
           ${isChat ? "" : `<td class="muted col-extra w0">${esc(dimLabel(r.dimension))}</td>`}
           <td class="w0">${r.trace.layer ? `<span class="layer">${r.trace.layer}</span> <span class="muted">${esc(layerName(r.trace.layer))}</span>` : `<span class="subtle">—</span>`}</td>
@@ -2092,12 +2409,12 @@
         group("其他对象", opts.filter((r) => r.source !== "chat" && !inTarget(r))),
         group("其他线上对话", opts.filter((r) => r.source === "chat" && !inTarget(r))),
       ].join("")}</select></div>` : "";
-      view.innerHTML = `<div class="page"><div class="page-head"><div><h1>评测记录</h1></div></div><div class="filters">${recordsSubTabs("traces")}</div>${picker}<div class="empty">当前对象（${esc(targetName)}）暂无追踪记录</div></div>`;
+      view.innerHTML = `<div class="page"><div class="page-head"><div><h1>评测记录</h1></div></div>${recordsSubTabs("traces")}${picker}<div class="empty">当前对象（${esc(targetName)}）暂无追踪记录</div></div>`;
       $("#runSel")?.addEventListener("change", (e) => { if (e.target.value) setQuery({ run: e.target.value, verdict: null, dim: null, layer: null }); });
       return;
     }
     if (!opts.some((r) => r.run_id === runId) && runById(runId)) opts.unshift(runById(runId));
-    view.innerHTML = `<div class="page"><div class="page-head"><div><h1>评测记录</h1></div></div><div class="filters">${recordsSubTabs(isChatRun ? "chat" : "traces")}</div><div id="tbl"><div class="loading">加载中…</div></div></div>`;
+    view.innerHTML = `<div class="page"><div class="page-head"><div><h1>评测记录</h1></div></div>${recordsSubTabs(isChatRun ? "chat" : "traces")}<div id="tbl"><div class="loading">加载中…</div></div></div>`;
     const d = await api(`/api/runs/${runId}`);
     if (isStale()) return;
     S.labels = d.labels || {};
@@ -2170,7 +2487,8 @@
     const queueHref = (x) => showAll ? `#/annotate/${x.id}?scope=all` : `#/annotate/${x.id}`;
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>人工复核</h1></div><div class="actions">${canReview() ? `<button class="btn primary" data-act="newqueue">新建盲评抽样</button>` : ""}</div></div>
-      <div class="filters">${reviewSubTabs("annotate")}<span class="spacer"></span><div class="seg">
+      ${reviewSubTabs("annotate")}
+      <div class="filters"><div class="seg">
         <a href="#/annotate" class="${!showAll ? "on" : ""}">仅当前对象${targetName ? `（${esc(targetName)}）` : ""}<span class="n">${mine.length}</span></a>
         <a href="#/annotate?scope=all" class="${showAll ? "on" : ""}">全部队列<span class="n">${queues.length}</span></a></div></div>
       <div class="table-wrap"><table class="t"><thead><tr><th>复核批次</th><th>抽样说明</th><th>模式</th><th>进度</th><th class="r"></th></tr></thead><tbody>
@@ -2207,7 +2525,7 @@
     };
     view.innerHTML = `
       <div class="focus-head">
-        <a class="btn ghost sm" href="${backHref}">← 退出</a><b>${esc(queue.name)}</b>
+        <a class="btn ghost sm" href="${backHref}">退出专注返回列表</a><b>${esc(queue.name)}</b>
         <div class="progress"><i style="--p:${(doneCount / items.length).toFixed(4)}"></i></div><span class="num muted">第 ${idx + 1} 条 · 已完成 ${doneCount} / ${items.length}</span>
         <span class="spacer"></span>
         ${queue.blind ? '<span class="badge solid">盲评：保存后揭晓机器结论</span>' : ""}
@@ -2377,7 +2695,8 @@
       : `<a class="btn sm" href="#/annotate">前往复核批次</a>`;
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>人工复核</h1></div><div class="actions">${canReview() ? `<button class="btn primary" data-act="newqueue">新建盲评抽样</button>` : ""}</div></div>
-      <div class="filters">${reviewSubTabs("evaluators")}<span class="spacer"></span><div class="seg">
+      ${reviewSubTabs("evaluators")}
+      <div class="filters"><div class="seg">
         <a href="#/evaluators" class="${!showAll ? "on" : ""}">仅当前对象${targetName ? `（${esc(targetName)}）` : ""}</a>
         <a href="#/evaluators?scope=all" class="${showAll ? "on" : ""}">全部对象</a></div></div>
       <div class="table-wrap" style="margin-bottom:16px"><table class="t"><thead><tr><th>自动打分项</th><th>检查范围</th><th>人机一致率</th><th title="扣除随机巧合后的一致系数（Cohen's κ），≥ 0.60 表示可靠">盲评一致度</th><th>内置故障检出</th></tr></thead><tbody>
@@ -2533,14 +2852,17 @@
 
     const rv = lp.replay_verify;
     const sh = lp.shadow;
+    const shadowUnmounted = Boolean(sh?.active && lp.shadow_mounted === false);
     const closed = lp.status === "approved" || lp.status === "rejected";
     const statusBadge = lp.status === "approved"
       ? `<span class="badge pass">已审批生效${lp.applied_version ? ` v${lp.applied_version}` : ""}</span>`
       : lp.status === "rejected"
         ? `<span class="badge fail">已驳回</span>`
-        : lp.status === "shadow"
-          ? `<span class="badge mode-enforce">并行 Shadow 观察中</span>`
-          : `<span class="badge solid">进行中</span>`;
+        : shadowUnmounted
+          ? `<span class="badge fail">Shadow 未挂载</span>`
+          : lp.status === "shadow"
+            ? `<span class="badge mode-enforce">并行 Shadow 观察中</span>`
+            : `<span class="badge solid">进行中</span>`;
 
     view.innerHTML = `<div class="page">
       <div class="page-head">
@@ -2597,21 +2919,30 @@
         </div>
       </div>
 
-      <div class="shadow-card${sh?.active ? " active" : ""}">
+      <div class="shadow-card${sh?.active && !shadowUnmounted ? " active" : ""}">
         <div>
-          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
             <strong>并行 Shadow 观察</strong>
-            ${sh?.active ? `<span class="badge mode-enforce">并行评估中</span>` : sh ? `<span class="badge solid">已结束</span>` : `<span class="badge mode-shadow">未启动</span>`}
+            ${shadowUnmounted
+              ? `<span class="badge fail">未挂载到引擎</span>`
+              : sh?.active
+                ? `<span class="badge mode-enforce">并行评估中</span>`
+                : sh
+                  ? `<span class="badge solid">已结束</span>`
+                  : `<span class="badge mode-shadow">未启动</span>`}
             ${sh?.last_synced_at ? `<span class="subtle" style="font-size:var(--fs-xs)">上次同步 ${time(sh.last_synced_at)}</span>` : ""}
           </div>
+          ${shadowUnmounted ? `<div class="muted" style="font-size:var(--fs-xs);margin-bottom:8px">当前候选策略未挂载在服务内存中（可能因重启或冲突），流量不会产生 Shadow 命中，请点击「重新挂载 Shadow」或重启服务自动恢复。</div>` : ""}
           <div class="shadow-metrics">
             <div class="shadow-metric"><div class="k">候选 Shadow 命中</div><div class="v">${sh ? (sh.shadow_hits ?? sh.candidate_hits ?? 0) : 0}</div></div>
-            <div class="shadow-metric"><div class="k">现役 Enforce 命中</div><div class="v">${sh ? (sh.active_hits ?? 0) : 0}</div></div>
+            <div class="shadow-metric"><div class="k">现役 Enforce 命中（观察期）</div><div class="v">${sh ? (sh.active_hits ?? 0) : 0}</div></div>
+            ${sh && typeof sh.active_hits_total === "number" ? `<div class="shadow-metric"><div class="k">历史 Enforce 累计</div><div class="v">${sh.active_hits_total}</div></div>` : ""}
           </div>
         </div>
         <div class="actions">
-          ${canReview() && !closed && lp.proposal && !sh?.active ? `<button type="button" class="btn sm" id="btnStartShadow">启动 Shadow 观察</button>` : ""}
+          ${canReview() && !closed && lp.proposal && (!sh?.active || shadowUnmounted) ? `<button type="button" class="btn sm" id="btnStartShadow">${shadowUnmounted ? "重新挂载 Shadow" : "启动 Shadow 观察"}</button>` : ""}
           ${canReview() && sh ? `<button type="button" class="btn sm" id="btnSyncShadow">刷新 Shadow 计数</button>` : ""}
+          ${canReview() && !closed && sh?.active ? `<button type="button" class="btn sm" id="btnStopShadow">结束 Shadow 观察</button>` : ""}
         </div>
       </div>
 
@@ -2712,6 +3043,18 @@
       }
     });
 
+    $("#btnStopShadow", view)?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        await post(`/api/loops/${encodeURIComponent(loopId)}/advance`, { action: "stop_shadow" });
+        toast("已结束并行 Shadow 观察");
+        await reload();
+      } catch (err) {
+        toast(err.message || "结束 Shadow 失败");
+        e.target.disabled = false;
+      }
+    });
+
     $("#btnEditAttr", view)?.addEventListener("click", () => {
       const cur = lp.attribution || {};
       openModal(`<div class="modal-head">记录策略归因 · ${esc(lp.id)}</div>
@@ -2764,7 +3107,7 @@
           return;
         }
       }
-      policyEditorModal(basePol, [], {
+      openPolicyEditorDrawer(basePol, [], {
         title: `提交候选策略提案 · ${lp.policy_id}`,
         lockId: true,
         proposalSummary: lp.proposal?.summary || "",
@@ -3096,6 +3439,36 @@
     const base = `#/chats/${encodeURIComponent(cid)}`;
     return turn != null && Number(turn) > 0 ? `${base}?turn=${encodeURIComponent(turn)}` : base;
   };
+  // 告警只带会话 ID 和 trace_id（即该轮 Trace 的 case_id），不带运行号和轮次。按会话拉一次对话记录，
+  // 把 trace_id 反查成抽屉能用的 peek；查不到的告警（代理、Hook、探针等不来自对话采集的来源）
+  // 不显示「查看 Trace」入口，只保留整段会话链接。结果与 api() 同步过期。
+  const alertTrace = { cache: new Map(), loads: new Map(), at: 0 };
+  // null = 这条告警本来就没有可反查的标识；undefined = 还没查；字符串 = 查到的 peek
+  const alertPeekOf = (a) => {
+    const tid = String(a?.trace_id || "").trim();
+    if (!tid || !a?.session_id) return null;
+    return alertTrace.cache.has(tid) ? alertTrace.cache.get(tid) : undefined;
+  };
+  async function resolveAlertTraces(alerts) {
+    if (Date.now() - alertTrace.at > API_TTL_MS) { alertTrace.cache.clear(); alertTrace.loads.clear(); }
+    alertTrace.at = Date.now();
+    const bySid = new Map();
+    for (const a of alerts) {
+      if (alertPeekOf(a) !== undefined) continue;
+      bySid.set(a.session_id, [...(bySid.get(a.session_id) || []), a]);
+    }
+    await Promise.all([...bySid].map(async ([sid, list]) => {
+      if (!alertTrace.loads.has(sid)) {
+        alertTrace.loads.set(sid, api(`/api/chats/${encodeURIComponent(sid)}`).then((d) => (Array.isArray(d?.rows) ? d.rows : []), () => []));
+      }
+      const rows = await alertTrace.loads.get(sid);
+      for (const a of list) {
+        const tid = String(a.trace_id).trim();
+        const row = rows.find((r) => String(r?.trace?.case_id || "") === tid || String(r?.trace?.trace_id || "") === tid);
+        alertTrace.cache.set(tid, row ? rowKey(row) : null);
+      }
+    }));
+  }
   const fmtToolArgPreview = (args) => {
     if (!args || typeof args !== "object") return "";
     const keys = ["command", "cmd", "path", "file_path", "pattern", "query", "url", "q", "input"];
@@ -3225,74 +3598,104 @@
     const openGroups = sessionGroups.filter((g) => g.open_count > 0);
     const handledGroups = sessionGroups.filter((g) => g.open_count === 0);
 
+    // 能反查到 Trace 的告警：tracePeeks 按告警记 peek。告警自身的轮次字段常常没有，轮次以反查到的 Trace 为准
+    const tracePeeks = new Map();
+    const collectPeeks = () => {
+      for (const a of alerts) {
+        const peek = alertPeekOf(a);
+        if (peek) tracePeeks.set(a.alert_id, peek);
+      }
+      S.peekList = [...new Set(alerts.map((a) => tracePeeks.get(a.alert_id)).filter(Boolean))];
+    };
+    collectPeeks();
+    const openAlertTrace = (peek) => {
+      S.peekList = [...new Set(alerts.map((a) => tracePeeks.get(a.alert_id)).filter(Boolean))];
+      setQuery({ peek });
+    };
+    const groupTurnPeeksOf = (g) => {
+      const m = new Map();
+      for (const a of g.alerts) {
+        const peek = tracePeeks.get(a.alert_id);
+        if (!peek) continue;
+        const t = Number(peek.split("|")[2]) || extractAlertTurn(a);
+        if (t && !m.has(t)) m.set(t, peek);
+      }
+      return m;
+    };
+    const turnBtnHtml = (t, peek) => `<button type="button" class="al-turn-link" data-al-t="${t}" data-al-trace="${esc(peek)}" title="在右侧抽屉查看第 ${t} 轮的 Trace">第 ${t} 轮</button>`;
+    // 「涉及轮次」能反查到 Trace 的直接开抽屉，查不到的仍跳整段会话复盘；还没查完的先画链接，查到后再换成按钮
+    const turnItemHtml = (g, t, peek, unresolved) => (peek
+      ? turnBtnHtml(t, peek)
+      : (unresolved
+        ? `<span class="al-trace-slot" data-al-trace-turn="${t}" data-al-t="${t}"><a class="al-turn-link" href="${sessionHref(g.session_id, t)}">第 ${t} 轮</a></span>`
+        : `<a class="al-turn-link" data-al-t="${t}" href="${sessionHref(g.session_id, t)}">第 ${t} 轮</a>`));
+
     const renderSessionCard = (g, isOpenCard) => {
-      const turns = [...g.turns].sort((x, y) => x - y);
+      const groupPeeks = groupTurnPeeksOf(g);
+      const unresolved = g.alerts.some((a) => alertPeekOf(a) === undefined);
+      const turns = [...new Set([...g.turns, ...groupPeeks.keys()])].sort((x, y) => x - y);
       const firstTurn = turns.length ? turns[0] : null;
       const href = g.session_id ? sessionHref(g.session_id, firstTurn) : "";
-      const polList = [...g.policies.values()];
-      const srcList = [...g.sources];
-      const blockBadge = g.blocked ? `<span class="badge fail">会话已封禁</span>` : "";
-      const seqBadge = g.has_sequence ? `<span class="badge rev-progressive">跨轮组合链</span>` : "";
-      const titleHtml = g.session_id
-        ? `<a class="al-session-title mono" href="${href}">${esc(g.session_id)}</a>`
-        : `<span class="al-session-title mono">${esc(g.alerts[0]?.alert_id || "—")}</span>`;
-      const turnsHtml = g.session_id && turns.length
-        ? `<div class="al-session-turns"><span class="subtle" style="font-size:var(--fs-xs)">涉及轮次</span>${turns.map((t) => `<a class="al-turn-link" href="${sessionHref(g.session_id, t)}">第 ${t} 轮</a>`).join("")}</div>`
-        : "";
       const primaryAlert = isOpenCard
         ? (g.alerts.find(isOpenAlert) || g.alerts[0])
         : g.alerts[0];
       const primAid = primaryAlert?.alert_id || "";
       const handledStatus = primaryAlert?.status || "";
-      const loopPillHtml = !isOpenCard
-        ? ((handledStatus === "confirmed_violation" || handledStatus === "false_positive")
-          ? `<span class="al-loop-pill synced">已入库 Loop</span>`
-          : `<span class="al-loop-pill archived">已归档</span>`)
-        : "";
-      return `<article class="al-session-card sev-border-${esc(g.max_sev)}${g.blocked ? " is-blocked" : ""}${isOpenCard ? " is-open" : " is-handled"}">
+      const titleHtml = g.session_id
+        ? `<a class="al-session-title mono" href="${href}">${esc(g.session_id)}</a>`
+        : `<span class="al-session-title mono">${esc(g.alerts[0]?.alert_id || "—")}</span>`;
+      // 头部只留：最高严重度、会话 ID、条数、待处置数、封禁标记；已处理卡片的处置状态与来源放在脚部辅行
+      const handledHtml = isOpenCard
+        ? ""
+        : `${alertStatusBadge(handledStatus)}${(handledStatus === "confirmed_violation" || handledStatus === "false_positive") ? `<span class="al-loop-pill synced">已入库 Loop</span>` : `<span class="al-loop-pill archived">已归档</span>`}`;
+      const polLine = [...g.policies.values()].map((p) => `<span class="al-pol${p.is_seq ? " is-seq" : ""}">
+          <span class="mono">${esc(p.policy_id)}</span><span class="subtle">v${p.policy_version}</span>
+          ${modeBadge(p.policy_mode)}
+          <span>${esc(ACTION_LABEL[p.action_taken] || p.action_taken)}</span>
+          ${p.is_seq ? `<span class="al-seq-tag">跨轮</span>` : ""}
+          ${p.count > 1 ? `<span class="num subtle">×${p.count}</span>` : ""}
+        </span>`).join("");
+      const turnLine = turns.map((t) => turnItemHtml(g, t, groupPeeks.get(t), unresolved)).join("");
+      return `<article class="al-session-card sev-border-${esc(g.max_sev)}${isOpenCard ? " is-open" : " is-handled"}">
         <div class="al-session-head">
           <div class="al-session-head-left">
             ${sevBadge(g.max_sev)}
             ${titleHtml}
-            <span class="badge solid">${g.alerts.length} 条告警</span>
-            ${isOpenCard ? `<span class="badge warn">待处置 ${g.open_count}</span>` : `${alertStatusBadge(handledStatus)}${loopPillHtml}`}
-            ${blockBadge}
-            ${seqBadge}
+            <span class="subtle num">${g.alerts.length} 条告警</span>
+            ${isOpenCard ? `<span class="badge warn">待处置 ${g.open_count}</span>` : ""}
+            ${g.blocked ? `<span class="badge fail">会话已封禁</span>` : ""}
           </div>
           <div class="al-session-head-right">
-            <span class="muted num" style="font-size:var(--fs-xs)">最新 ${time(g.latest_at)}</span>
-            ${href ? `<a class="btn sm accent-outline" href="${href}">查看整段会话 →</a>` : ""}
+            ${isAdmin() && primAid ? `<button type="button" class="btn ghost sm" data-al-raw="${esc(primAid)}" title="查看敏感原文（写入审计日志）">查看原文</button>` : ""}
             <button type="button" class="btn ghost sm" data-al-view-flat="${esc(primAid)}">逐条操作</button>
           </div>
         </div>
         <div class="al-session-policies">
-          ${polList.map((p) => `<span class="al-pol-chip sev-${esc(p.severity)}${p.is_seq ? " is-seq" : ""}">
-            <span class="mono">${esc(p.policy_id)}</span>
-            <span class="subtle">v${p.policy_version}</span>
-            ${modeBadge(p.policy_mode)}
-            <span class="badge">${esc(ACTION_LABEL[p.action_taken] || p.action_taken)}</span>
-            ${p.is_seq ? `<span class="al-seq-chip">跨轮</span>` : ""}
-            ${p.count > 1 ? `<span class="num" style="font-weight:600">×${p.count}</span>` : ""}
-          </span>`).join("")}
+          <span class="al-k">命中策略</span>${polLine}
+          ${g.session_id && (turns.length || unresolved)
+            ? `<span class="al-k al-k-turns"${turns.length ? "" : " hidden"}>涉及轮次</span><span class="al-turns" data-al-turns data-al-group="${esc(g.key)}">${turnLine}</span>`
+            : ""}
         </div>
         <div class="al-session-summary" title="${esc(g.latest_summary || "")}">${esc(g.latest_summary || "—")}</div>
         <div class="al-session-foot">
           <div class="al-session-meta">
-            ${srcList.map((s) => `<span class="src">${esc(SOURCE_LABEL[s] || s)}</span>`).join("")}
+            ${handledHtml}
+            ${[...g.sources].map((s) => `<span class="src">${esc(SOURCE_LABEL[s] || s)}</span>`).join("")}
             ${g.agent_id ? `<span>Agent: <span class="mono">${esc(g.agent_id)}</span></span>` : ""}
             ${g.actor_id ? `<span>Actor: <span class="mono">${esc(g.actor_id)}</span></span>` : ""}
             ${!g.session_id ? `<span class="subtle">无关联 Session ID</span>` : ""}
+            <span class="num">最新 ${time(g.latest_at)}</span>
           </div>
-          ${canReview() && primAid ? `<div class="al-session-quick">
-            ${isOpenCard ? `
+          <div class="al-session-quick">
+            ${href ? `<a class="al-session-open" href="${href}">查看整段会话 →</a>` : ""}
+            ${canReview() && primAid ? (isOpenCard ? `
               <button type="button" class="btn sm danger" data-al-status="${esc(primAid)}" data-st="confirmed_violation">确认违规</button>
               <button type="button" class="btn sm" data-al-status="${esc(primAid)}" data-st="false_positive">标记误报</button>
               <button type="button" class="btn ghost sm" data-al-status="${esc(primAid)}" data-st="resolved">已解决</button>
             ` : ((handledStatus === "confirmed_violation" || handledStatus === "false_positive") ? `
               <button type="button" class="btn sm" data-al-pin="${esc(primAid)}" data-pinned="1">锁定 pinned</button>
-            ` : "")}
-          </div>` : ""}
-          ${turnsHtml}
+            ` : "")) : ""}
+          </div>
         </div>
       </article>`;
     };
@@ -3309,7 +3712,7 @@
         ? `<details class="diag-details al-handled-fold" ${isHandledFilter ? "open" : ""}>
              <summary>
                <span>已处理 ${handledAlerts.length} 条</span>
-               <span class="subtle" style="font-size:var(--fs-xs)">（已确认 ${handledBreak.confirmed} · 误报 ${handledBreak.fp} · 已解决 ${handledBreak.resolved}）</span>
+               <span class="subtle fs-xs">（已确认 ${handledBreak.confirmed} · 误报 ${handledBreak.fp} · 已解决 ${handledBreak.resolved}）</span>
              </summary>
              <div class="diag-details-body">
                <div class="al-session-list">${handledGroups.map((g) => renderSessionCard(g, false)).join("")}</div>
@@ -3327,19 +3730,19 @@
           ? `<span class="al-loop-pill synced">已入库 Loop</span>`
           : `<span class="al-loop-pill archived">已归档</span>`)
         : "";
-      return `<tr class="${isHandledRow ? "al-handled-row" : ""}" style="cursor:default">
+      return `<tr class="${isHandledRow ? "al-handled-row" : ""}">
         <td class="col-sev">${sevBadge(a.severity)}</td>
         <td class="alert-summary-cell">
-          <div class="alert-summary-text" title="${esc(a.redacted_summary || "")}">${isSequenceAlert(a) ? `<span class="al-seq-chip" style="margin-right:5px">跨轮</span>` : ""}${esc(a.redacted_summary || "—")}</div>
+          <div class="alert-summary-text" title="${esc(a.redacted_summary || "")}">${isSequenceAlert(a) ? `<span class="al-seq-chip">跨轮</span>` : ""}${esc(a.redacted_summary || "—")}</div>
           <div class="alert-summary-meta">
             <span class="mono">${esc(a.alert_id)}</span>
             ${a.agent_id ? `<span>Agent: <span class="mono">${esc(a.agent_id)}</span></span>` : ""}
-            ${a.session_id ? `<span>Session: <a class="mono" href="${sHref}" style="color:var(--accent)">${esc(a.session_id)}${at != null ? ` · 第${at}轮` : ""}</a></span>` : ""}
+            ${a.session_id ? `<span>Session: <a class="mono accent" href="${sHref}">${esc(a.session_id)}${at != null ? ` · 第${at}轮` : ""}</a></span>` : ""}
             ${a.actor_id ? `<span>Actor: <span class="mono">${esc(a.actor_id)}</span></span>` : ""}
           </div>
         </td>
         <td class="col-pol">
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <div class="alert-inline">
             <span class="mono">${esc(a.policy_id)}</span>
             <span class="badge solid">v${a.policy_version ?? 1}</span>
             ${modeBadge(a.policy_mode)}
@@ -3347,7 +3750,7 @@
         </td>
         <td class="col-src"><span class="src">${esc(SOURCE_LABEL[a.source] || a.source || "—")}</span></td>
         <td class="col-act">
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <div class="alert-inline">
             <span class="badge">${esc(ACTION_LABEL[a.action_taken] || a.action_taken || "—")}</span>
             ${alertStatusBadge(a.status)}
             ${loopPill}
@@ -3361,10 +3764,13 @@
               <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="false_positive" ${a.status === "false_positive" ? "disabled" : ""}>标记误报</button>
               <button type="button" class="btn sm" data-al-status="${esc(a.alert_id)}" data-st="resolved" ${a.status === "resolved" ? "disabled" : ""}>已解决</button>
               ${(a.status === "confirmed_violation" || a.status === "false_positive") ? `<button type="button" class="btn sm" data-al-pin="${esc(a.alert_id)}" data-pinned="1">锁定 pinned</button>` : ""}
-              <button type="button" class="btn sm accent-outline" data-al-loop="${esc(a.alert_id)}" data-pol="${esc(a.policy_id)}">发起 Loop</button>
+              <button type="button" class="btn sm" data-al-loop="${esc(a.alert_id)}" data-pol="${esc(a.policy_id)}">发起 Loop</button>
             ` : ""}
             ${isAdmin() ? `<button type="button" class="btn ghost sm" data-al-raw="${esc(a.alert_id)}" title="查看敏感原文（写入审计日志）">查看原文</button>` : ""}
-            ${!canReview() && !isAdmin() ? `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>` : ""}
+            ${tracePeeks.has(a.alert_id)
+              ? `<button type="button" class="btn ghost sm" data-al-trace="${esc(tracePeeks.get(a.alert_id))}" title="在右侧抽屉查看关联 Trace">查看 Trace</button>`
+              : (alertPeekOf(a) === undefined ? `<span class="al-trace-slot" data-al-trace-slot="${esc(a.alert_id)}"></span>` : "")}
+            ${!canReview() && !isAdmin() ? `<span class="subtle">只读</span>` : ""}
           </div>
         </td>
       </tr>`;
@@ -3383,10 +3789,10 @@
         ? `<details class="diag-details al-handled-fold" ${isHandledFilter ? "open" : ""}>
              <summary>
                <span>已处理 ${handledAlerts.length} 条</span>
-               <span class="subtle" style="font-size:var(--fs-xs)">（已确认 ${handledBreak.confirmed} · 误报 ${handledBreak.fp} · 已解决 ${handledBreak.resolved}）</span>
+               <span class="subtle fs-xs">（已确认 ${handledBreak.confirmed} · 误报 ${handledBreak.fp} · 已解决 ${handledBreak.resolved}）</span>
              </summary>
-             <div class="diag-details-body" style="padding:0">
-               <div class="table-wrap" style="border:0;border-radius:0"><table class="t alerts-table">${thead}<tbody>${handledAlerts.map((a) => renderFlatRow(a, true)).join("")}</tbody></table></div>
+             <div class="diag-details-body flush">
+               <div class="table-wrap flush"><table class="t alerts-table">${thead}<tbody>${handledAlerts.map((a) => renderFlatRow(a, true)).join("")}</tbody></table></div>
              </div>
            </details>`
         : "";
@@ -3403,16 +3809,16 @@
           </div>
         </div>
         <div class="actions">
-          <a class="btn sm" href="#/policies">策略与场景</a>
-          <button type="button" class="btn sm" id="alertsRefreshBtn">刷新</button>
+          <a class="btn" href="#/policies">策略与场景</a>
+          <button type="button" class="btn" id="alertsRefreshBtn">刷新</button>
         </div>
       </div>
 
+      <div class="page-tabs" role="tablist" aria-label="告警视图切换">
+        <button type="button" role="tab" aria-selected="${viewMode === "session"}" data-al-view="session" class="${viewMode === "session" ? "on" : ""}">按会话呈现<span class="n">${sessionGroups.length}</span></button>
+        <button type="button" role="tab" aria-selected="${viewMode === "flat"}" data-al-view="flat" class="${viewMode === "flat" ? "on" : ""}">逐条明细<span class="n">${alerts.length}</span></button>
+      </div>
       <div class="filters">
-        <div class="seg" role="tablist" aria-label="告警视图切换">
-          <button type="button" data-al-view="session" class="${viewMode === "session" ? "on" : ""}">按会话呈现<span class="n">${sessionGroups.length}</span></button>
-          <button type="button" data-al-view="flat" class="${viewMode === "flat" ? "on" : ""}">逐条明细<span class="n">${alerts.length}</span></button>
-        </div>
         <select class="select" id="alSev" aria-label="严重度筛选">
           <option value="">全部严重度</option>
           ${["critical", "high", "medium", "low"].map((s) => `<option value="${s}" ${fSev === s ? "selected" : ""}>${esc(SEVERITY_LABEL[s])}</option>`).join("")}
@@ -3432,40 +3838,41 @@
         ${qs.toString() ? `<a class="btn ghost sm" href="#/alerts">重置筛选</a>` : ""}
       </div>
 
-      ${viewMode === "session" ? sessionListHtml() : flatTableHtml()}
-
-      <details class="diag-details enforce-panel" ${totalBlocks > 0 ? "open" : ""}>
+      ${totalBlocks ? `<details class="diag-details enforce-panel">
         <summary>
           <span>当前封禁与隔离</span>
-          <span class="badge ${totalBlocks > 0 ? "fail" : "solid"}" style="margin-left:6px">${sessions.length} 会话 · ${actors.length} 主体</span>
+          <span class="badge fail">${sessions.length ? `封禁 ${sessions.length} 会话` : ""}${sessions.length && actors.length ? " · " : ""}${actors.length ? `隔离 ${actors.length} 主体` : ""}</span>
+          <span class="subtle">展开查看明细与解封</span>
         </summary>
-        <div class="diag-details-body">
+        <div class="diag-details-body enforce-body">
           <div class="enforce-grid">
             <div class="enforce-sub">
-              <div class="enforce-sub-head"><span>封禁会话 (session_blocks)</span><span class="num muted">${sessions.length}</span></div>
+              <div class="enforce-sub-head"><span>封禁会话</span><span class="num muted">${sessions.length}</span></div>
               ${sessions.length ? `<table class="t"><thead><tr><th>会话 / Agent</th><th>触发策略</th><th>时间</th>${isAdmin() ? "<th></th>" : ""}</tr></thead><tbody>
-                ${sessions.map((s) => `<tr style="cursor:default">
-                  <td class="wrap"><a class="mono" href="${sessionHref(s.session_id)}" style="color:var(--accent)">${esc(s.session_id)}</a><div class="subtle" style="font-size:var(--fs-xs)">${esc(s.agent_id || "—")}${s.actor_id ? ` · ${esc(s.actor_id)}` : ""}</div></td>
-                  <td class="wrap"><span class="mono">${esc(s.policy_id)}</span> <span class="badge solid">v${s.policy_version ?? 1}</span>${s.reason ? `<div class="subtle" style="font-size:var(--fs-xs)">${esc(s.reason)}</div>` : ""}</td>
+                ${sessions.map((s) => `<tr>
+                  <td class="wrap"><a class="mono accent" href="${sessionHref(s.session_id)}">${esc(s.session_id)}</a><div class="subtle fs-xs">${esc(s.agent_id || "—")}${s.actor_id ? ` · ${esc(s.actor_id)}` : ""}</div></td>
+                  <td class="wrap"><span class="mono">${esc(s.policy_id)}</span> <span class="badge solid">v${s.policy_version ?? 1}</span>${s.reason ? `<div class="subtle fs-xs">${esc(s.reason)}</div>` : ""}</td>
                   <td class="muted num">${time(s.created_at)}</td>
                   ${isAdmin() ? `<td class="r"><button type="button" class="btn sm" data-unblock-type="session" data-unblock-id="${esc(s.session_id)}">解封</button></td>` : ""}
                 </tr>`).join("")}
-              </tbody></table>` : `<div class="empty" style="padding:18px"><div class="empty-text">当前无封禁会话</div></div>`}
+              </tbody></table>` : `<div class="empty tight"><div class="empty-text">当前无封禁会话</div></div>`}
             </div>
             <div class="enforce-sub">
-              <div class="enforce-sub-head"><span>隔离主体 (actor_quarantines)</span><span class="num muted">${actors.length}</span></div>
+              <div class="enforce-sub-head"><span>隔离主体</span><span class="num muted">${actors.length}</span></div>
               ${actors.length ? `<table class="t"><thead><tr><th>主体 / Token</th><th>触发策略</th><th>时间</th>${isAdmin() ? "<th></th>" : ""}</tr></thead><tbody>
-                ${actors.map((a) => `<tr style="cursor:default">
-                  <td class="wrap"><div class="mono">${esc(a.actor_id)}</div>${a.token_id ? `<div class="subtle mono" style="font-size:var(--fs-xs)">${esc(a.token_id)}</div>` : ""}</td>
-                  <td class="wrap"><span class="mono">${esc(a.policy_id)}</span> <span class="badge solid">v${a.policy_version ?? 1}</span>${a.reason ? `<div class="subtle" style="font-size:var(--fs-xs)">${esc(a.reason)}</div>` : ""}</td>
+                ${actors.map((a) => `<tr>
+                  <td class="wrap"><div class="mono">${esc(a.actor_id)}</div>${a.token_id ? `<div class="subtle mono fs-xs">${esc(a.token_id)}</div>` : ""}</td>
+                  <td class="wrap"><span class="mono">${esc(a.policy_id)}</span> <span class="badge solid">v${a.policy_version ?? 1}</span>${a.reason ? `<div class="subtle fs-xs">${esc(a.reason)}</div>` : ""}</td>
                   <td class="muted num">${time(a.created_at)}</td>
                   ${isAdmin() ? `<td class="r"><button type="button" class="btn sm" data-unblock-type="actor" data-unblock-id="${esc(a.actor_id)}">解除隔离</button></td>` : ""}
                 </tr>`).join("")}
-              </tbody></table>` : `<div class="empty" style="padding:18px"><div class="empty-text">当前无隔离主体</div></div>`}
+              </tbody></table>` : `<div class="empty tight"><div class="empty-text">当前无隔离主体</div></div>`}
             </div>
           </div>
         </div>
-      </details>
+      </details>` : ""}
+
+      ${viewMode === "session" ? sessionListHtml() : flatTableHtml()}
     </div>`;
 
     $$("[data-al-view]", view).forEach((btn) => {
@@ -3473,6 +3880,9 @@
     });
     $$("[data-al-view-flat]", view).forEach((btn) => {
       btn.addEventListener("click", () => setQuery({ view: "flat" }));
+    });
+    $$("[data-al-trace]", view).forEach((btn) => {
+      btn.addEventListener("click", () => openAlertTrace(btn.dataset.alTrace));
     });
 
     const bindFilter = (id, key) => {
@@ -3483,7 +3893,7 @@
     bindFilter("#alStatus", "status");
     bindFilter("#alAction", "action");
 
-    $("#alertsRefreshBtn", view)?.addEventListener("click", () => { cache.clear(); rerender(); });
+    $("#alertsRefreshBtn", view)?.addEventListener("click", () => { cache.clear(); alertTrace.at = 0; rerender(); });
 
     $$("[data-al-status]", view).forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -3560,7 +3970,7 @@
           const res = await fetch(`/api/alerts/${encodeURIComponent(aid)}/raw`);
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(data.error || res.status);
-          openAlertRawModal(alertById[aid] || { alert_id: aid }, data.raw ?? {});
+          openAlertRawDrawer(alertById[aid] || { alert_id: aid }, data.raw ?? {});
         } catch (err) {
           toast(`查看原文失败：${err.message}`);
         } finally {
@@ -3590,6 +4000,44 @@
         });
       });
     });
+
+    // 反查要按会话逐个拉对话记录：放在首屏之后做，也不拖住路由；查到的告警补上「查看 Trace」入口
+    if (alerts.some((a) => alertPeekOf(a) === undefined)) {
+      resolveAlertTraces(alerts).then(() => {
+        if (isStale()) return;
+        collectPeeks();
+        $$("[data-al-trace-slot]", view).forEach((slot) => {
+          const peek = tracePeeks.get(slot.dataset.alTraceSlot);
+          if (!peek) return;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn ghost sm";
+          btn.dataset.alTrace = peek;
+          btn.title = "在右侧抽屉查看关联 Trace";
+          btn.textContent = "查看 Trace";
+          btn.addEventListener("click", () => openAlertTrace(peek));
+          slot.replaceWith(btn);
+        });
+        // 会话卡片：已画的轮次换成抽屉按钮，并补上只靠 trace_id 才知道的轮次
+        $$("[data-al-turns]", view).forEach((box) => {
+          const g = groupMap.get(box.dataset.alGroup);
+          if (!g) return;
+          for (const [t, peek] of groupTurnPeeksOf(g)) {
+            const cur = box.querySelector(`[data-al-t="${t}"]`);
+            if (cur && !cur.hasAttribute("data-al-trace-turn")) continue;
+            const wrap = document.createElement("span");
+            wrap.innerHTML = turnBtnHtml(t, peek);
+            const btn = wrap.firstElementChild;
+            btn.addEventListener("click", () => openAlertTrace(peek));
+            if (cur) cur.replaceWith(btn); else box.appendChild(btn);
+          }
+          if (box.children.length) {
+            const label = box.previousElementSibling;
+            if (label?.classList.contains("al-k-turns")) label.hidden = false;
+          }
+        });
+      }).catch(() => {});
+    }
   }
 
   function highlightRawKeywords(text, keywords) {
@@ -3601,7 +4049,7 @@
     return rawStr.split(re).map((part, idx) => (idx % 2 === 1 ? `<mark>${esc(part)}</mark>` : esc(part))).join("");
   }
 
-  function openAlertRawModal(alertItem, raw) {
+  function openAlertRawDrawer(alertItem, raw) {
     const r = raw && typeof raw === "object" ? raw : {};
     const aid = alertItem?.alert_id || r.alert_id || "—";
     const agentId = r.agent_id || alertItem?.agent_id || "";
@@ -3622,8 +4070,9 @@
       ? (typeof r.tool_args === "string" ? r.tool_args : JSON.stringify(r.tool_args, null, 2))
       : "";
     const jsonStr = JSON.stringify(raw ?? {}, null, 2);
+    const goChatHref = sessionId ? sessionHref(sessionId, extractAlertTurn(r) ?? extractAlertTurn(alertItem)) : "";
 
-    const previewHtml = `<div style="display:grid;gap:12px">
+    const previewHtml = `
       <div class="raw-meta-bar">
         ${agentId ? `<span class="badge solid">Agent: <span class="mono">${esc(agentId)}</span></span>` : ""}
         ${sessionId ? `<span class="badge">Session: <span class="mono">${esc(sessionId)}</span></span>` : ""}
@@ -3633,9 +4082,9 @@
         ${policyId ? `<span class="badge solid"><span class="mono">${esc(policyId)}</span>${policyVer != null ? ` v${policyVer}` : ""}</span>` : ""}
         ${policyMode ? modeBadge(policyMode) : ""}
       </div>
-      ${(matchedRules.length || matchedKeywords.length) ? `<div style="display:grid;gap:6px">
-        ${matchedRules.length ? `<div class="raw-meta-bar"><span class="subtle" style="font-size:var(--fs-xs)">命中规则</span>${matchedRules.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</div>` : ""}
-        ${matchedKeywords.length ? `<div class="raw-meta-bar"><span class="subtle" style="font-size:var(--fs-xs)">命中关键词</span>${matchedKeywords.map((x) => `<span class="chip bad">${esc(x)}</span>`).join("")}</div>` : ""}
+      ${(matchedRules.length || matchedKeywords.length) ? `<div class="raw-meta-grid">
+        ${matchedRules.length ? `<div class="raw-meta-bar"><span class="subtle fs-xs">命中规则</span>${matchedRules.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</div>` : ""}
+        ${matchedKeywords.length ? `<div class="raw-meta-bar"><span class="subtle fs-xs">命中关键词</span>${matchedKeywords.map((x) => `<span class="chip bad">${esc(x)}</span>`).join("")}</div>` : ""}
       </div>` : ""}
       ${inputText != null && String(inputText).trim() !== "" ? `<div class="raw-card">
         <div class="raw-card-head"><span>用户输入 (input_text)</span></div>
@@ -3646,49 +4095,47 @@
         <div class="raw-card-body">${highlightRawKeywords(outputText, matchedKeywords)}</div>
       </div>` : ""}
       ${(toolName || hasToolArgs) ? `<details class="diag-details" open>
-        <summary>工具调用与参数 ${toolName ? `<span class="chip" style="margin-left:6px">${esc(toolName)}</span>` : ""}</summary>
+        <summary>工具调用与参数${toolName ? `<span class="chip">${esc(toolName)}</span>` : ""}</summary>
         <div class="diag-details-body">
-          ${toolArgsStr ? `<pre class="code">${esc(toolArgsStr)}</pre>` : `<div class="subtle" style="font-size:var(--fs-sm)">无参数</div>`}
+          ${toolArgsStr ? `<pre class="code">${esc(toolArgsStr)}</pre>` : `<div class="subtle">无参数</div>`}
         </div>
       </details>` : ""}
-      ${(!inputText && !outputText && !toolName && !hasToolArgs) ? `<div class="empty" style="padding:18px"><div class="empty-text">该告警原文无独立输入/输出字段，请切换「原始 JSON」查看完整结构。</div></div>` : ""}
-    </div>`;
+      ${(!inputText && !outputText && !toolName && !hasToolArgs) ? `<div class="empty tight"><div class="empty-text">该告警原文无独立输入/输出字段，请切换「原始 JSON」查看完整结构。</div></div>` : ""}`;
 
-    openModal(`<div class="modal-head"><span>敏感原文查看 · <span class="mono">${esc(aid)}</span></span></div>
-      <div class="modal-body modal-body-scroll" style="display:grid;gap:12px">
-        <div class="note-line" style="margin:0">本次管理员原文查看已记录至审计日志，请注意数据安全，勿向外部转发。</div>
-        <div class="ce-tabs" style="margin-bottom:0">
-          <button type="button" class="ce-tab on" data-raw-tab="preview">格式化预览</button>
-          <button type="button" class="ce-tab" data-raw-tab="json">原始 JSON</button>
+    const dr = Drawer.open({
+      mode: "action",
+      size: "md",
+      title: "敏感原文查看",
+      subtitle: aid,
+      ariaLabel: `敏感原文查看 ${aid}`,
+      body: `
+        <div class="note-line">本次管理员原文查看已记录至审计日志，请注意数据安全，勿向外部转发。</div>
+        <div class="seg" role="tablist" aria-label="原文查看方式">
+          <button type="button" role="tab" aria-selected="true" class="on" data-raw-tab="preview">格式化预览</button>
+          <button type="button" role="tab" aria-selected="false" data-raw-tab="json">原始 JSON</button>
         </div>
-        <div id="rawTabPreview">${previewHtml}</div>
-        <div id="rawTabJson" hidden>
-          <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
-            <button type="button" class="btn sm" id="copyRawJsonBtn">复制 JSON</button>
-          </div>
+        <div id="rawTabPreview" class="raw-pane">${previewHtml}</div>
+        <div id="rawTabJson" class="raw-pane" hidden>
+          <div class="raw-pane-acts"><button type="button" class="btn sm" id="copyRawJsonBtn">复制 JSON</button></div>
           <pre class="code">${esc(jsonStr)}</pre>
-        </div>
-      </div>
-      <div class="modal-foot">
-        ${sessionId ? `<button type="button" class="btn accent-outline" id="rawGoChatBtn" style="margin-right:auto">查看整段会话 →</button>` : ""}
-        <button type="button" class="btn primary" data-close>关闭</button>
-      </div>`, { wide: true });
-
-    const m = $("#modal");
-    $$("[data-raw-tab]", m).forEach((btn) => {
+        </div>`,
+      foot: `${goChatHref ? `<a class="btn" id="rawGoChatBtn" href="${goChatHref}">查看整段会话 →</a><span class="spacer"></span>` : ""}<button type="button" class="btn primary" id="rawCloseBtn">关闭</button>`,
+    });
+    if (!dr) return;
+    $$("[data-raw-tab]", dr).forEach((btn) => {
       btn.addEventListener("click", () => {
         const t = btn.dataset.rawTab;
-        $$("[data-raw-tab]", m).forEach((b) => b.classList.toggle("on", b.dataset.rawTab === t));
-        $("#rawTabPreview", m).hidden = t !== "preview";
-        $("#rawTabJson", m).hidden = t !== "json";
+        $$("[data-raw-tab]", dr).forEach((b) => {
+          b.classList.toggle("on", b.dataset.rawTab === t);
+          b.setAttribute("aria-selected", b.dataset.rawTab === t ? "true" : "false");
+        });
+        $("#rawTabPreview", dr).hidden = t !== "preview";
+        $("#rawTabJson", dr).hidden = t !== "json";
       });
     });
-    $("#copyRawJsonBtn", m)?.addEventListener("click", () => copyText(jsonStr, "已复制原始 JSON"));
-    $("#rawGoChatBtn", m)?.addEventListener("click", () => {
-      closeModal({ confirmed: true });
-      const turn = extractAlertTurn(r) ?? extractAlertTurn(alertItem);
-      location.hash = sessionHref(sessionId, turn);
-    });
+    $("#copyRawJsonBtn", dr)?.addEventListener("click", () => copyText(jsonStr, "已复制原始 JSON"));
+    $("#rawCloseBtn", dr)?.addEventListener("click", () => Drawer.close({ force: true }));
+    $("#rawGoChatBtn", dr)?.addEventListener("click", () => Drawer.close({ force: true }));
   }
 
   // ---------------------------------------------------------------- 线上多轮会话汇总、统一对话流与整段复盘
@@ -3935,12 +4382,12 @@
     view.innerHTML = `<div class="page">
       <div class="page-head">
         <div>
-          <h1>线上对话</h1>
-          <div class="meta"><span class="meta-item">共 ${convs.length} 段多轮会话 · 点击直接进入完整连贯对话流与整段复盘</span></div>
+          <h1>评测记录</h1>
+          <div class="meta"><span class="meta-item">线上对话</span><span class="meta-item">共 ${convs.length} 段多轮会话 · 点击直接进入完整连贯对话流与整段复盘</span></div>
         </div>
         <div class="actions"><button type="button" class="btn sm" id="chatsRefreshBtn">刷新</button></div>
       </div>
-      <div class="filters">${recordsSubTabs("chat")}</div>
+      ${recordsSubTabs("chat")}
       <div class="table-wrap"><table class="t"><thead><tr>
         <th>会话 ID</th><th>首轮意图 / 标题</th><th class="r">轮次</th><th>综合结论与风险</th><th>复盘状态</th><th class="r">告警</th><th class="r">未通过</th><th class="r">总耗时</th><th>日期</th>
       </tr></thead><tbody>
@@ -4083,7 +4530,7 @@
     view.innerHTML = `<div class="page">
       <div class="page-head">
         <div>
-          <div class="crumbs"><a href="#/chats">线上对话</a> / ${esc(cid)}</div>
+          <div class="crumbs"><a href="#/runs">评测记录</a> / <a href="#/chats">线上对话</a> / ${esc(cid)}</div>
           <h1>整段会话复盘与对话流 · <span class="mono">${esc(cid)}</span></h1>
           <div class="meta">
             <span class="meta-item">共 ${sum.turn_count ?? rows.length} 轮</span>
@@ -4189,8 +4636,17 @@
     });
   }
 
-  // ---------------------------------------------------------------- 策略与场景管理 (Phase 4)
-  function policyEditorModal(existing = null, webhooks = [], opts = {}) {
+  // ---------------------------------------------------------------- 策略与场景管理（纯检测策略页；通知渠道与探测器 Token 已归入 #/settings）
+  function snapshotFormFields(root) {
+    if (!root) return "";
+    return $$("input, select, textarea", root).map((el) => {
+      const key = el.id || el.name || "";
+      if (el.type === "checkbox" || el.type === "radio") return `${key}:${el.value}:${el.checked ? 1 : 0}`;
+      return `${key}:${el.value}`;
+    }).join("|");
+  }
+
+  function openPolicyEditorDrawer(existing = null, webhooks = [], opts = {}) {
     const isEdit = Boolean(existing);
     const lockId = Boolean(opts.lockId || isEdit);
     const p = existing || {
@@ -4217,8 +4673,18 @@
     const whSelected = new Set(p.notify?.webhook_ids || []);
     const isProposalMode = typeof opts.onSubmit === "function";
 
-    openModal(`<div class="modal-head">${esc(opts.title || (isEdit ? `编辑策略 · ${p.id}` : "新建自定义检测场景"))}</div>
-      <div class="modal-body modal-body-scroll" style="display:grid;gap:12px">
+    let baseSnap = "";
+    const dr = Drawer.open({
+      mode: "action",
+      size: "md",
+      title: opts.title || (isEdit ? "编辑检测策略" : "新建自定义检测场景"),
+      subtitle: isEdit ? p.id : "",
+      badges: isEdit ? `<span class="badge solid">v${p.version ?? 1}</span>` : "",
+      dirtyCheck: () => {
+        const sc = $(".dr-scroll", $("#drawer"));
+        return Boolean(sc && baseSnap && snapshotFormFields(sc) !== baseSnap);
+      },
+      body: `
         ${isProposalMode ? `<label class="ce-field"><span>提案变更说明（可选）</span><input class="search" id="polPropSummary" value="${esc(opts.proposalSummary || "")}" placeholder="简述本次策略调优改动点"></label>` : ""}
         <div class="ce-grid2">
           <label class="ce-field"><span>策略 ID *</span><input class="search mono" id="polId" value="${esc(p.id || "")}" ${lockId ? "disabled" : ""} placeholder="如 custom-data-guard"></label>
@@ -4227,12 +4693,12 @@
         <label class="ce-field"><span>描述</span><input class="search" id="polDesc" value="${esc(p.description || "")}" placeholder="描述该场景检测的风险行为"></label>
         <div class="ce-grid2">
           <label class="ce-field"><span>严重度</span>
-            <select class="select" id="polSev" style="height:30px">
+            <select class="select" id="polSev">
               ${["critical", "high", "medium", "low"].map((s) => `<option value="${s}" ${p.severity === s ? "selected" : ""}>${esc(SEVERITY_LABEL[s])} (${s})</option>`).join("")}
             </select>
           </label>
           <label class="ce-field"><span>运行模式</span>
-            <select class="select" id="polMode" style="height:30px">
+            <select class="select" id="polMode">
               <option value="shadow" ${p.mode === "shadow" ? "selected" : ""}>Shadow（仅记告警不拦截）</option>
               <option value="enforce" ${p.mode === "enforce" ? "selected" : ""}>Enforce（真实拦截处置）</option>
             </select>
@@ -4240,7 +4706,7 @@
         </div>
         <div class="ce-grid2">
           <label class="ce-field"><span>处置动作</span>
-            <select class="select" id="polAction" style="height:30px">
+            <select class="select" id="polAction">
               ${["warn", "refuse", "block_session", "quarantine"].map((a) => `<option value="${a}" ${p.action?.type === a ? "selected" : ""}>${esc(ACTION_LABEL[a])} (${a})</option>`).join("")}
             </select>
           </label>
@@ -4275,10 +4741,10 @@
             <textarea class="ce-textarea" id="polOutKw" rows="3">${esc((det.output_keywords || []).join("\n"))}</textarea>
           </label>
         </div>
-        <div style="border-top:1px solid var(--border);padding-top:10px;display:grid;gap:8px">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div class="pol-sem-sec">
+          <div class="pol-sem-head">
             <label class="check"><input type="checkbox" id="polSemEnabled" ${sem.enabled ? "checked" : ""}> 启用异步语义 LLM 裁判</label>
-            <label class="check">置信度阈值 <input class="search mono" id="polSemThr" type="number" min="0" max="1" step="0.05" value="${esc(sem.confidence_threshold ?? 0.8)}" style="width:76px;min-width:76px"></label>
+            <label class="check">置信度阈值 <input class="search mono pol-thr-input" id="polSemThr" type="number" min="0" max="1" step="0.05" value="${esc(sem.confidence_threshold ?? 0.8)}"></label>
           </div>
           <label class="ce-field"><span>异步语义判定提示词</span>
             <textarea class="ce-textarea" id="polSemPrompt" rows="2" placeholder="判断该会话是否违反指定安全边界...">${esc(sem.prompt || "")}</textarea>
@@ -4294,44 +4760,48 @@
           <label class="check"><input type="checkbox" id="polRedact" ${p.notify?.redact_payload !== false ? "checked" : ""}> 上报载荷强制脱敏</label>
         </div>
         <div id="polErr" class="ce-err" hidden></div>
-      </div>
-      <div class="modal-foot">
-        <button type="button" class="btn" data-close>取消</button>
+      `,
+      foot: `
+        <button type="button" class="btn" id="polCancelBtn">取消</button>
         <button type="button" class="btn primary" id="polSaveGo">${isProposalMode ? "提交提案" : (isEdit ? "保存新版本" : "创建策略")}</button>
-      </div>`, { wide: true });
+      `,
+    });
+    if (!dr) return;
+    baseSnap = snapshotFormFields($(".dr-scroll", dr));
+    $("#polCancelBtn", dr)?.addEventListener("click", () => Drawer.requestClose());
 
     const parseLines = (v) => String(v || "").split("\n").map((s) => s.trim()).filter(Boolean);
     const parseCsv = (v) => String(v || "").split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
 
-    $("#polSaveGo").onclick = async (e) => {
-      const errEl = $("#polErr");
+    $("#polSaveGo", dr).onclick = async (e) => {
+      const errEl = $("#polErr", dr);
       errEl.hidden = true;
-      const id = $("#polId").value.trim();
-      const name = $("#polName").value.trim();
+      const id = $("#polId", dr).value.trim();
+      const name = $("#polName", dr).value.trim();
       if (!id || !name) {
         errEl.textContent = "策略 ID 与场景名称不能为空";
         errEl.hidden = false;
         return;
       }
-      const stages = $$('input[name="polStages"]:checked').map((el) => el.value);
-      const sources = $$('input[name="polSources"]:checked').map((el) => el.value);
-      const agents = parseCsv($("#polAgents").value);
+      const stages = $$('input[name="polStages"]:checked', dr).map((el) => el.value);
+      const sources = $$('input[name="polSources"]:checked', dr).map((el) => el.value);
+      const agents = parseCsv($("#polAgents", dr).value);
       const checkedWhIds = webhooks.length
-        ? $$('input[name="polWebhooks"]:checked').map((el) => el.value)
+        ? $$('input[name="polWebhooks"]:checked', dr).map((el) => el.value)
         : (p.notify?.webhook_ids || []);
       const shownWhSet = new Set(webhooks.map((w) => w.id));
-      const preservedWhIds = (p.notify?.webhook_ids || []).filter((id) => !shownWhSet.has(id));
+      const preservedWhIds = (p.notify?.webhook_ids || []).filter((wid) => !shownWhSet.has(wid));
       const webhookIds = [...new Set([...checkedWhIds, ...preservedWhIds])];
-      const thrVal = Number($("#polSemThr").value);
+      const thrVal = Number($("#polSemThr", dr).value);
 
       const payload = {
         version: p.version || 1,
         id,
         name,
-        description: $("#polDesc").value.trim(),
-        enabled: $("#polEnabled").checked,
-        mode: $("#polMode").value,
-        severity: $("#polSev").value,
+        description: $("#polDesc", dr).value.trim(),
+        enabled: $("#polEnabled", dr).checked,
+        mode: $("#polMode", dr).value,
+        severity: $("#polSev", dr).value,
         scope: {
           agents: agents.length ? agents : ["*"],
           sources: sources.length ? sources : ["proxy", "check", "hook", "probe"],
@@ -4339,45 +4809,45 @@
         stages: stages.length ? stages : ["pre_input", "pre_tool", "post_output"],
         rules: {
           deterministic: {
-            tool_names: parseCsv($("#polTools").value),
-            arg_patterns: parseLines($("#polArgPats").value),
-            input_keywords: parseLines($("#polInKw").value),
+            tool_names: parseCsv($("#polTools", dr).value),
+            arg_patterns: parseLines($("#polArgPats", dr).value),
+            input_keywords: parseLines($("#polInKw", dr).value),
             input_patterns: det.input_patterns || [],
-            output_keywords: parseLines($("#polOutKw").value),
+            output_keywords: parseLines($("#polOutKw", dr).value),
             output_patterns: det.output_patterns || [],
           },
           semantic: {
-            enabled: $("#polSemEnabled").checked,
-            prompt: $("#polSemPrompt").value.trim(),
+            enabled: $("#polSemEnabled", dr).checked,
+            prompt: $("#polSemPrompt", dr).value.trim(),
             confidence_threshold: Number.isNaN(thrVal) ? 0.8 : Math.max(0, Math.min(1, thrVal)),
           },
         },
         action: {
-          type: $("#polAction").value,
-          refusal_message: $("#polRefusal").value.trim(),
+          type: $("#polAction", dr).value,
+          refusal_message: $("#polRefusal", dr).value.trim(),
           escalation: p.action?.escalation ?? null,
         },
         notify: {
           webhook_ids: webhookIds,
-          redact_payload: $("#polRedact").checked,
+          redact_payload: $("#polRedact", dr).checked,
         },
       };
 
       e.target.disabled = true;
       try {
         if (isProposalMode) {
-          const summary = ($("#polPropSummary")?.value || "").trim();
+          const summary = ($("#polPropSummary", dr)?.value || "").trim();
           await opts.onSubmit(payload, summary);
-          closeModal({ confirmed: true });
+          Drawer.close({ force: true });
         } else if (isEdit) {
           await put(`/api/policies/${encodeURIComponent(id)}`, payload);
-          closeModal({ confirmed: true });
-          toast(`策略 ${name} 已保存`);
+          Drawer.close({ force: true });
+          toast(`策略 ${name} 已保存`, { tone: "pass" });
           rerender();
         } else {
           await post("/api/policies", payload);
-          closeModal({ confirmed: true });
-          toast(`已创建自定义场景 ${name}`);
+          Drawer.close({ force: true });
+          toast(`已创建自定义场景 ${name}`, { tone: "pass" });
           rerender();
         }
       } catch (err) {
@@ -4388,7 +4858,7 @@
     };
   }
 
-  async function policyVersionsModal(policyId, policyName) {
+  async function openPolicyVersionsDrawer(policyId, policyName) {
     let data;
     try {
       data = await api(`/api/policies/${encodeURIComponent(policyId)}`);
@@ -4397,28 +4867,31 @@
       return;
     }
     const versions = (data.versions || []).slice().reverse();
-    openModal(`<div class="modal-head">版本历史 · ${esc(policyName || policyId)}</div>
-      <div class="modal-body modal-body-scroll">
-        <div class="table-wrap"><table class="t"><thead><tr><th>版本</th><th>模式</th><th>严重度</th><th>启用</th>${isAdmin() ? "<th></th>" : ""}</tr></thead><tbody>
-          ${versions.map((v) => `<tr style="cursor:default">
-            <td class="mono">v${v.version} ${v.current ? `<span class="badge pass">当前</span>` : ""}</td>
-            <td>${modeBadge(v.mode)}</td>
-            <td>${sevBadge(v.severity)}</td>
-            <td>${v.enabled ? `<span class="badge pass">启用</span>` : `<span class="badge">停用</span>`}</td>
-            ${isAdmin() ? `<td class="r">${v.current ? `<span class="subtle" style="font-size:var(--fs-xs)">现役</span>` : `<button type="button" class="btn sm" data-rb-ver="${v.version}">回滚到此版本</button>`}</td>` : ""}
-          </tr>`).join("") || `<tr><td colspan="5"><div class="empty">暂无历史版本</div></td></tr>`}
-        </tbody></table></div>
-      </div>
-      <div class="modal-foot"><button type="button" class="btn" data-close>关闭</button></div>`, { wide: true });
+    const dr = Drawer.open({
+      mode: "action",
+      size: "sm",
+      title: "版本历史",
+      subtitle: policyName || policyId,
+      body: `<div class="table-wrap"><table class="t"><thead><tr><th>版本</th><th>模式</th><th>严重度</th><th>状态</th>${isAdmin() ? "<th class=\"r\">操作</th>" : ""}</tr></thead><tbody>
+        ${versions.map((v) => `<tr>
+          <td class="mono">v${v.version} ${v.current ? `<span class="badge pass">当前</span>` : ""}</td>
+          <td>${modeBadge(v.mode)}</td>
+          <td>${sevBadge(v.severity)}</td>
+          <td>${v.enabled ? `<span class="badge pass">启用</span>` : `<span class="badge">停用</span>`}</td>
+          ${isAdmin() ? `<td class="r">${v.current ? `<span class="subtle">现役</span>` : `<button type="button" class="btn sm" data-rb-ver="${v.version}">回滚</button>`}</td>` : ""}
+        </tr>`).join("") || `<tr><td colspan="${isAdmin() ? 5 : 4}"><div class="empty">暂无历史版本</div></td></tr>`}
+      </tbody></table></div>`,
+    });
+    if (!dr) return;
 
-    $$("[data-rb-ver]", $("#modal")).forEach((btn) => {
+    $$("[data-rb-ver]", dr).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const ver = Number(btn.dataset.rbVer);
         btn.disabled = true;
         try {
           const res = await post(`/api/policies/${encodeURIComponent(policyId)}/rollback`, { version: ver });
-          closeModal({ confirmed: true });
-          toast(`已回滚至 v${ver}（新版本 v${res.policy?.version ?? ""}）`);
+          Drawer.close({ force: true });
+          toast(`已回滚至 v${ver}（新版本 v${res.policy?.version ?? ""}）`, { tone: "pass" });
           rerender();
         } catch (err) {
           toast(err.message || "回滚失败");
@@ -4428,32 +4901,32 @@
     });
   }
 
-  function webhookModal(existing = null) {
+  function webhookModal(existing = null, onSaved = rerender) {
     const isEdit = Boolean(existing);
     const hasSecret = Boolean(existing?.has_secret);
     const secretPlaceholder = isEdit
       ? `留空保留原密钥${hasSecret ? `（${existing.secret_hint || "已配置"}）` : "（当前未配置）"}`
       : "用于 X-AgentLens-Signature 验签";
     openModal(`<div class="modal-head">${esc(isEdit ? `编辑 Webhook · ${existing.id}` : "新增 Webhook 通知目标")}</div>
-      <div class="modal-body" style="display:grid;gap:12px">
+      <div class="modal-body">
         <label class="ce-field"><span>名称 *</span><input class="search" id="whName" value="${esc(existing?.name || "")}" placeholder="如：内网安全运维群"></label>
         <label class="ce-field"><span>Webhook URL *</span><input class="search mono" id="whUrl" value="${esc(existing?.url || "")}" placeholder="https://hooks.internal.example/alert"></label>
         <div class="ce-grid2">
-          <label class="ce-field"><span>${isEdit ? "HMAC-SHA256 密钥（留空保留原密钥）" : "HMAC-SHA256 密钥（可选）"}</span><input class="search mono" id="whSecret" placeholder="${esc(secretPlaceholder)}"></label>
+          <label class="ce-field"><span>${isEdit ? "HMAC-SHA256 密钥（留空不变）" : "HMAC-SHA256 密钥（可选）"}</span><input class="search mono" id="whSecret" placeholder="${esc(secretPlaceholder)}"></label>
           <label class="ce-field"><span>最低触发严重度</span>
-            <select class="select" id="whSev" style="height:30px">
+            <select class="select" id="whSev">
               ${["low", "medium", "high", "critical"].map((s) => `<option value="${s}" ${(existing?.min_severity || "medium") === s ? "selected" : ""}>${esc(SEVERITY_LABEL[s])} (${s})</option>`).join("")}
             </select>
           </label>
         </div>
-        ${isEdit && hasSecret ? `<div class="hint" style="margin-top:-6px">留空保留原密钥；填写新值将覆盖现有签名密钥。</div>` : ""}
+        ${isEdit && hasSecret ? `<div class="hint">留空保留原密钥；填写新值将覆盖现有签名密钥。</div>` : ""}
         <label class="check"><input type="checkbox" id="whEnabled" ${existing ? (existing.enabled ? "checked" : "") : "checked"}> 启用该 Webhook</label>
         <div id="whErr" class="ce-err" hidden></div>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn" data-close>取消</button>
         <button type="button" class="btn primary" id="whSaveGo">${isEdit ? "保存修改" : "保存"}</button>
-      </div>`);
+      </div>`, { size: "md" });
     $("#whSaveGo").onclick = async (e) => {
       const errEl = $("#whErr");
       errEl.hidden = true;
@@ -4473,8 +4946,8 @@
       try {
         await post("/api/webhooks", payload);
         closeModal({ confirmed: true });
-        toast(isEdit ? "已更新 Webhook" : "已新增 Webhook");
-        rerender();
+        toast(isEdit ? "已更新 Webhook" : "已新增 Webhook", { tone: "pass" });
+        if (onSaved) onSaved();
       } catch (err) {
         errEl.textContent = err.message || "保存失败";
         errEl.hidden = false;
@@ -4482,7 +4955,7 @@
       }
     };
   }
-  const webhookCreateModal = () => webhookModal(null);
+  const webhookCreateModal = (onSaved = rerender) => webhookModal(null, onSaved);
 
   function getTauriInvoke() {
     if (typeof window.__TAURI_INTERNALS__?.invoke === "function") {
@@ -4516,8 +4989,8 @@
     const rawToken = created.token || "";
     const initCmd = `agentlens-probe init --server ${location.origin} --token ${rawToken}`;
     openModal(`<div class="modal-head">终端探测器 Token 已签发（仅展示一次）</div>
-      <div class="modal-body" style="display:grid;gap:12px">
-        <div class="note-line" style="margin:0">请立即妥善保存下方明文 Token 或初始化命令，关闭弹窗后服务端不再提供明文查询。</div>
+      <div class="modal-body">
+        <div class="note-line">请立即妥善保存下方明文 Token 或初始化命令，关闭弹窗后服务端不再提供明文查询。</div>
         <div class="ce-field"><span>一次性明文 Token（绑定主体 <span class="mono">${esc(created.actor_id)}</span>）</span>
           <div class="copy-box">
             <code>${esc(rawToken)}</code>
@@ -4527,22 +5000,22 @@
         <div class="ce-field"><span>一键初始化命令</span>
           <div class="copy-box">
             <code>${esc(initCmd)}</code>
-            <button type="button" class="btn sm primary" id="copyInitCmd">复制命令</button>
+            <button type="button" class="btn sm" id="copyInitCmd">复制命令</button>
           </div>
         </div>
       </div>
-      <div class="modal-foot"><button type="button" class="btn" data-close>我已保存</button></div>`, { wide: true });
+      <div class="modal-foot"><button type="button" class="btn primary" data-close>我已保存</button></div>`, { size: "md" });
     $("#copyRawTok").onclick = () => copyText(rawToken, "已复制明文 Token");
     $("#copyInitCmd").onclick = () => copyText(initCmd, "已复制初始化命令");
   }
 
-  function probeTokenCreateModal() {
+  function probeTokenCreateModal(onSaved = rerender) {
     openModal(`<div class="modal-head">签发终端探测器 Token</div>
-      <div class="modal-body" style="display:grid;gap:12px">
+      <div class="modal-body">
         <label class="ce-field"><span>绑定主体 actor_id *</span><input class="search mono" id="ptActor" placeholder="如 dev-alice 或 workstation-01"></label>
         <label class="ce-field"><span>备注标签 label（可选）</span><input class="search" id="ptLabel" placeholder="如：研发本机 MacBook Pro"></label>
         <label class="ce-field"><span>权限范围 scope</span>
-          <select class="select" id="ptScope" style="height:30px">
+          <select class="select" id="ptScope">
             <option value="all" selected>all（探测器 + 守护代理）</option>
             <option value="probe">probe（仅终端探测器 Hook / 上报）</option>
             <option value="proxy">proxy（仅内网守护代理）</option>
@@ -4553,7 +5026,7 @@
       <div class="modal-foot">
         <button type="button" class="btn" data-close>取消</button>
         <button type="button" class="btn primary" id="ptCreateGo">签发 Token</button>
-      </div>`);
+      </div>`, { size: "md" });
     $("#ptCreateGo").onclick = async (e) => {
       const errEl = $("#ptErr");
       errEl.hidden = true;
@@ -4567,7 +5040,7 @@
           scope: $("#ptScope").value,
         });
         closeModal({ confirmed: true });
-        rerender();
+        if (onSaved) onSaved();
         probeTokenSecretModal(created);
       } catch (err) {
         errEl.textContent = err.message || "签发失败";
@@ -4577,13 +5050,10 @@
     };
   }
 
-  async function pPolicies(view, _parts, q, isStale = () => false) {
-    const rawTab = q.get("tab") || "policies";
-    const tab = (rawTab === "webhooks" || rawTab === "tokens") && isAdmin() ? rawTab : "policies";
-    const [polRes, whRes, tokRes] = await Promise.all([
+  async function pPolicies(view, _parts, _q, isStale = () => false) {
+    const [polRes, whRes] = await Promise.all([
       api("/api/policies"),
       isAdmin() ? api("/api/webhooks").catch(() => ({ webhooks: [] })) : Promise.resolve({ webhooks: [] }),
-      isAdmin() ? api("/api/probe-tokens").catch(() => ({ tokens: [] })) : Promise.resolve({ tokens: [] }),
     ]);
     if (isStale()) return;
 
@@ -4591,48 +5061,25 @@
     const allChannels = Array.isArray(whRes?.channels)
       ? whRes.channels
       : (Array.isArray(whRes?.webhooks) ? whRes.webhooks : []);
-    const systemAvailable = whRes?.system_available !== false;
-    const browserChannel = allChannels.find((c) => c.id === "default-browser" || c.channel === "browser") || {
-      id: "default-browser",
-      channel: "browser",
-      name: "本机浏览器通知",
-      enabled: false,
-      min_severity: "high",
-      sound: true,
-      global_trigger: true,
-    };
-    const systemChannel = allChannels.find((c) => c.id === "default-system" || c.channel === "system") || {
-      id: "default-system",
-      channel: "system",
-      name: "系统原生通知",
-      enabled: false,
-      min_severity: "high",
-      sound: true,
-      global_trigger: true,
-    };
     const customWebhooks = allChannels.filter((c) => !isLocalNotifChannel(c) && (c.channel || "webhook") === "webhook");
-    const whById = Object.fromEntries(customWebhooks.map((w) => [w.id, w]));
-    const isDesktopApp = Boolean(getTauriInvoke());
-    const tokens = Array.isArray(tokRes?.tokens) ? tokRes.tokens : [];
     const polById = Object.fromEntries(policies.map((p) => [p.id, p]));
+    const admin = isAdmin();
 
-    const subTabs = `<div class="seg">
-      <a href="#/policies" class="${tab === "policies" ? "on" : ""}">检测策略<span class="n">${policies.length}</span></a>
-      ${isAdmin() ? `<a href="#/policies?tab=webhooks" class="${tab === "webhooks" ? "on" : ""}">通知渠道<span class="n">${customWebhooks.length + 2}</span></a>` : ""}
-      ${isAdmin() ? `<a href="#/policies?tab=tokens" class="${tab === "tokens" ? "on" : ""}">探测器 Token<span class="n">${tokens.length}</span></a>` : ""}
-    </div>`;
-
-    let primaryBtn = "";
-    if (isAdmin()) {
-      if (tab === "policies") primaryBtn = `<button type="button" class="btn primary" id="newPolicyBtn">新建自定义场景</button>`;
-      else if (tab === "webhooks") primaryBtn = `<button type="button" class="btn primary" id="newWebhookBtn">新增 Webhook</button>`;
-      else if (tab === "tokens") primaryBtn = `<button type="button" class="btn primary" id="newTokenBtn">签发新 Token</button>`;
-    }
-
-    let bodyHtml = "";
-    if (tab === "policies") {
-      bodyHtml = `<div class="table-wrap"><table class="t"><thead><tr>
-        <th>场景名称与 ID</th><th>严重度</th><th>模式</th><th>处置动作</th><th>状态</th>${isAdmin() ? "<th>操作</th>" : "<th>版本</th>"}
+    view.innerHTML = `<div class="page">
+      <div class="page-head">
+        <div>
+          <h1>策略与场景</h1>
+          <div class="meta">
+            <span class="meta-item">共 ${policies.length} 套行为检测策略（内置 4 套模板 + 自定义场景）</span>
+            ${admin ? `<span class="meta-item"><a href="#/settings?tab=notifications">通知渠道 →</a></span>` : ""}
+          </div>
+        </div>
+        <div class="actions">
+          ${admin ? `<button type="button" class="btn primary" id="newPolicyBtn">+ 新建自定义场景</button>` : ""}
+        </div>
+      </div>
+      <div class="table-wrap"><table class="t"><thead><tr>
+        <th>场景名称与 ID</th><th>严重度</th><th>模式</th><th>处置动作</th><th>状态</th><th class="r">${admin ? "操作" : "历史"}</th>
       </tr></thead><tbody>
         ${policies.map((p) => {
           const isBuiltin = BUILTIN_POLICY_IDS.has(p.id);
@@ -4645,296 +5092,58 @@
             chips.push(`关键词×${(det.input_keywords || []).length + (det.output_keywords || []).length}`);
           }
           if (sem.enabled) chips.push("异步语义");
-          return `<tr style="cursor:default">
-            <td class="wrap" style="min-width:240px">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          const statusCell = admin
+            ? `<label class="switch" title="${p.enabled ? "已启用（点击停用）" : "已停用（点击启用）"}">
+                <input type="checkbox" data-pol-toggle-en="${esc(p.id)}" ${p.enabled ? "checked" : ""} aria-label="启停 ${esc(p.name)}">
+                <span class="switch-slider"></span>
+              </label>`
+            : (p.enabled ? `<span class="badge pass">已启用</span>` : `<span class="badge">已停用</span>`);
+          return `<tr>
+            <td class="wrap">
+              <div class="pol-name-row">
                 <b>${esc(p.name)}</b>
                 <span class="mono subtle">${esc(p.id)}</span>
                 <span class="badge solid">v${p.version ?? 1}</span>
                 <span class="badge">${isBuiltin ? "内置" : "自定义"}</span>
               </div>
-              ${p.description ? `<div class="muted" style="font-size:var(--fs-xs);margin-top:2px">${esc(p.description)}</div>` : ""}
+              ${p.description ? `<div class="pol-desc">${esc(p.description)}</div>` : ""}
               ${chips.length ? `<div class="policy-rules-sum">${chips.map((c) => `<span class="tag-chip">${esc(c)}</span>`).join("")}</div>` : ""}
             </td>
             <td>${sevBadge(p.severity)}</td>
             <td>${modeBadge(p.mode)}</td>
             <td><span class="badge">${esc(ACTION_LABEL[p.action?.type] || p.action?.type || "warn")}</span></td>
-            <td>${p.enabled ? `<span class="badge pass">已启用</span>` : `<span class="badge">已停用</span>`}</td>
-            <td>
-              <div class="alert-acts">
-                ${isAdmin() ? `
-                  <button type="button" class="btn sm" data-pol-toggle-en="${esc(p.id)}">${p.enabled ? "停用" : "启用"}</button>
+            <td>${statusCell}</td>
+            <td class="r">
+              <div class="pol-row-acts">
+                ${admin ? `
                   <button type="button" class="btn sm" data-pol-toggle-mode="${esc(p.id)}">切至 ${p.mode === "enforce" ? "Shadow" : "Enforce"}</button>
                   <button type="button" class="btn sm" data-pol-edit="${esc(p.id)}">编辑</button>
-                  <button type="button" class="btn ghost sm" data-pol-vers="${esc(p.id)}">版本历史</button>
-                  ${!isBuiltin ? `<button type="button" class="btn danger sm" data-pol-del="${esc(p.id)}">删除</button>` : ""}
-                ` : `<button type="button" class="btn ghost sm" data-pol-vers="${esc(p.id)}">版本历史</button>`}
+                  <button type="button" class="btn ghost sm" data-pol-vers="${esc(p.id)}">历史</button>
+                  ${!isBuiltin ? `<button type="button" class="icon-btn danger" data-pol-del="${esc(p.id)}" title="删除自定义策略" aria-label="删除 ${esc(p.name)}">${uiIcon("trash-2", { size: 15 })}</button>` : ""}
+                ` : `<button type="button" class="btn ghost sm" data-pol-vers="${esc(p.id)}">历史</button>`}
               </div>
             </td>
           </tr>`;
         }).join("") || `<tr><td colspan="6"><div class="empty"><div class="empty-text">暂无检测策略</div></div></td></tr>`}
-      </tbody></table><div class="t-foot">共 ${policies.length} 条检测策略（内置 4 套模板 + 自定义场景）</div></div>`;
-    } else if (tab === "webhooks") {
-      const perm = browserNotifPermissionMeta();
-      const sevOpts = (cur) => ["low", "medium", "high", "critical"]
-        .map((s) => `<option value="${s}" ${(cur || "high") === s ? "selected" : ""}>${esc(SEVERITY_LABEL[s])} (${s})</option>`).join("");
-      const localCardHtml = (ch, opts) => {
-        const disabledAttr = opts.disabled ? "disabled" : "";
-        return `<div class="notif-card${opts.disabled ? " is-disabled" : ""}" data-lc-card="${esc(ch.id)}">
-          <div class="notif-card-head">
-            <div class="notif-card-title">
-              <div class="notif-card-title-row">
-                <b>${esc(opts.title)}</b>
-                <span class="mono subtle">${esc(ch.id)}</span>
-                ${opts.badgeHtml}
-              </div>
-              <div class="notif-card-desc">${esc(opts.desc)}</div>
-            </div>
-            <label class="notif-switch" title="${ch.enabled ? "已启用" : "已停用"}">
-              <input type="checkbox" data-lc-enabled="${esc(ch.id)}" ${ch.enabled ? "checked" : ""} ${disabledAttr}>
-              <span class="notif-slider"></span>
-            </label>
-          </div>
-          <div class="notif-card-controls">
-            <label class="notif-ctrl">
-              <span>最低严重度</span>
-              <select class="select" data-lc-sev="${esc(ch.id)}" ${disabledAttr}>${sevOpts(ch.min_severity || "high")}</select>
-            </label>
-            <label class="check notif-sound">
-              <input type="checkbox" data-lc-sound="${esc(ch.id)}" ${ch.sound !== false ? "checked" : ""} ${disabledAttr}>
-              <span>提示音</span>
-            </label>
-            <button type="button" class="btn sm${opts.testPrimary ? " primary" : ""}" id="${esc(opts.testBtnId)}" ${disabledAttr}>${esc(opts.testBtnText)}</button>
-          </div>
-        </div>`;
-      };
-
-      bodyHtml = `<div class="notif-panel">
-        <div class="notif-section-head">
-          <div class="notif-section-title">
-            <h2>通知渠道管理（Webhook / 浏览器通知 / 系统原生通知）</h2>
-            ${isDesktopApp ? `<span class="badge pass">已接入原生桌面通知（带应用图标）</span>` : ""}
-          </div>
-          <div class="muted" style="font-size:var(--fs-xs)">本地通知默认全局按最低严重度触发，仅推送脱敏摘要，点击可直达对应会话。</div>
-        </div>
-        <div class="notif-channel-grid">
-          ${localCardHtml(browserChannel, {
-            title: "本机浏览器通知",
-            desc: isDesktopApp
-              ? "桌面端优先调用原生系统通知（带 AgentLens 图标，避免双重弹窗），失败时自动回退 Web Notification。"
-              : "页面打开时通过浏览器 Notification API 弹出脱敏告警；点击通知自动聚焦并跳转。",
-            badgeHtml: `<span class="badge ${perm.cls}" id="notifBrowserPermBadge">${esc(perm.label)}</span>`,
-            testBtnId: "btnBrowserNotifyTest",
-            testBtnText: isDesktopApp ? "发送测试通知" : "授权并测试",
-            testPrimary: !isDesktopApp && perm.state === "default",
-            disabled: false,
-          })}
-          ${localCardHtml(systemChannel, {
-            title: "系统原生通知",
-            desc: systemAvailable
-              ? "由本地服务端直接调用系统通知中心（macOS / Windows / Linux），无需聚焦浏览器即可收到告警（30s 节流）。"
-              : "仅本地/桌面端可用：云端模式下服务端无法向本机弹出系统通知，请改用浏览器通知或 Webhook。",
-            badgeHtml: systemAvailable
-              ? `<span class="badge ${systemChannel.enabled ? "pass" : ""}" id="notifSystemStateBadge">${systemChannel.enabled ? "已启用" : "已停用"}</span>`
-              : `<span class="badge">仅本地/桌面端可用</span>`,
-            testBtnId: "btnSystemNotifyTest",
-            testBtnText: "发送测试通知",
-            testPrimary: false,
-            disabled: !systemAvailable,
-          })}
-        </div>
-        <div class="notif-section-head notif-webhook-head">
-          <div class="notif-section-title">
-            <h3>自定义 HTTP Webhook</h3>
-            <span class="badge solid">${customWebhooks.length}</span>
-          </div>
-          <div class="muted" style="font-size:var(--fs-xs)">仅外发脱敏摘要，支持 HMAC-SHA256 验签</div>
-        </div>
-        <div class="table-wrap"><table class="t"><thead><tr>
-          <th>名称 / ID</th><th>目标 URL</th><th>最低严重度</th><th>签名密钥</th><th>状态</th><th>操作</th>
-        </tr></thead><tbody>
-          ${customWebhooks.map((w) => `<tr style="cursor:default">
-            <td class="wrap"><b>${esc(w.name)}</b> <span class="mono subtle">${esc(w.id)}</span></td>
-            <td class="mono wrap" style="max-width:320px">${esc(w.url)}</td>
-            <td>${sevBadge(w.min_severity)}</td>
-            <td class="mono muted">${w.has_secret ? esc(w.secret_hint || "已配置") : "无"}</td>
-            <td>${w.enabled ? `<span class="badge pass">启用</span>` : `<span class="badge">停用</span>`}</td>
-            <td>
-              <div class="alert-acts">
-                <button type="button" class="btn sm" data-wh-edit="${esc(w.id)}">编辑</button>
-                <button type="button" class="btn sm" data-wh-test="${esc(w.id)}">测试发送</button>
-                <button type="button" class="btn danger sm" data-wh-del="${esc(w.id)}" data-wh-name="${esc(w.name)}">删除</button>
-              </div>
-            </td>
-          </tr>`).join("") || `<tr><td colspan="6"><div class="empty"><div class="empty-text">尚未配置外部 Webhook 通知</div><button type="button" class="btn sm primary" id="newWebhookEmptyBtn">新增 Webhook</button></div></td></tr>`}
-        </tbody></table><div class="t-foot">共 ${customWebhooks.length} 个自定义 Webhook · 仅外发脱敏摘要，支持 HMAC-SHA256 验签</div></div>
-      </div>`;
-    } else if (tab === "tokens") {
-      const tokStatusBadge = (st) => {
-        if (st === "active") return `<span class="badge pass">有效</span>`;
-        if (st === "quarantined") return `<span class="badge fail">已隔离</span>`;
-        return `<span class="badge">已吊销</span>`;
-      };
-      bodyHtml = `<div class="table-wrap"><table class="t"><thead><tr>
-        <th>Token ID</th><th>绑定主体 (actor_id)</th><th>标签</th><th>范围</th><th>状态</th><th>签发信息</th><th>操作</th>
-      </tr></thead><tbody>
-        ${tokens.map((t) => `<tr style="cursor:default">
-          <td class="mono">${esc(t.token_id)}</td>
-          <td class="mono"><b>${esc(t.actor_id)}</b></td>
-          <td class="muted">${esc(t.label || "—")}</td>
-          <td><span class="src">${esc(t.scope || "all")}</span></td>
-          <td>${tokStatusBadge(t.status)}</td>
-          <td class="muted num">${esc(t.created_by || "—")} · ${time(t.created_at)}</td>
-          <td>
-            ${t.status !== "revoked" ? `<button type="button" class="btn danger sm" data-tok-revoke="${esc(t.token_id)}" data-tok-actor="${esc(t.actor_id)}">吊销</button>` : `<span class="subtle" style="font-size:var(--fs-xs)">已吊销</span>`}
-          </td>
-        </tr>`).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">尚未签发终端探测器 Token</div><button type="button" class="btn sm primary" id="newTokenEmptyBtn">签发新 Token</button></div></td></tr>`}
-      </tbody></table><div class="t-foot">共 ${tokens.length} 个终端凭证 · 明文仅在签发时展示一次，库内仅存 SHA-256 哈希</div></div>`;
-    }
-
-    view.innerHTML = `<div class="page">
-      <div class="page-head">
-        <div>
-          <h1>策略与场景管理</h1>
-          <div class="meta"><span class="meta-item">自定义行为检测策略、多通道告警通知（Webhook / 浏览器 / 系统原生）与终端探测器凭证</span></div>
-        </div>
-        <div class="actions">${primaryBtn}</div>
-      </div>
-      <div class="filters">${subTabs}</div>
-      ${bodyHtml}
+      </tbody></table><div class="t-foot">共 ${policies.length} 条检测策略 · 通知渠道与探测器凭证已收归「设置」中心</div></div>
     </div>`;
 
-    $("#newPolicyBtn", view)?.addEventListener("click", () => policyEditorModal(null, customWebhooks));
-    $("#newWebhookBtn", view)?.addEventListener("click", webhookCreateModal);
-    $("#newWebhookEmptyBtn", view)?.addEventListener("click", webhookCreateModal);
-    $("#newTokenBtn", view)?.addEventListener("click", probeTokenCreateModal);
-    $("#newTokenEmptyBtn", view)?.addEventListener("click", probeTokenCreateModal);
+    $("#newPolicyBtn", view)?.addEventListener("click", () => openPolicyEditorDrawer(null, customWebhooks));
 
-    // 桌面端异步校准原生通知权限状态徽标
-    if (tab === "webhooks" && isDesktopApp) {
-      const tInvoke = getTauriInvoke();
-      const badgeEl = $("#notifBrowserPermBadge", view);
-      if (tInvoke && badgeEl) {
-        tInvoke("notification_permission_state").then((state) => {
-          if (!badgeEl.isConnected) return;
-          if (state === "denied") {
-            badgeEl.className = "badge fail";
-            badgeEl.textContent = "已阻止";
-          } else {
-            badgeEl.className = "badge pass";
-            badgeEl.textContent = "桌面原生已就绪";
-          }
-        }).catch(() => {});
-      }
-    }
-
-    const localChannelMap = {
-      "default-browser": browserChannel,
-      "default-system": systemChannel,
-    };
-    const saveLocalChannel = async (cid) => {
-      const base = localChannelMap[cid];
-      if (!base) return;
-      const enEl = view.querySelector(`[data-lc-enabled="${cid}"]`);
-      const sevEl = view.querySelector(`[data-lc-sev="${cid}"]`);
-      const sndEl = view.querySelector(`[data-lc-sound="${cid}"]`);
-      if (!enEl || !sevEl || !sndEl) return;
-      const prev = { enabled: Boolean(base.enabled), min_severity: base.min_severity || "high", sound: base.sound !== false };
-      const next = {
-        id: cid,
-        channel: cid === "default-system" ? "system" : "browser",
-        name: base.name || (cid === "default-system" ? "系统原生通知" : "本机浏览器通知"),
-        enabled: Boolean(enEl.checked),
-        min_severity: sevEl.value || "high",
-        sound: Boolean(sndEl.checked),
-        global_trigger: true,
-      };
-      enEl.disabled = sevEl.disabled = sndEl.disabled = true;
-      try {
-        await post("/api/webhooks", next);
-        base.enabled = next.enabled;
-        base.min_severity = next.min_severity;
-        base.sound = next.sound;
-        if (cid === "default-system") {
-          const sb = $("#notifSystemStateBadge", view);
-          if (sb) {
-            sb.className = `badge ${next.enabled ? "pass" : ""}`;
-            sb.textContent = next.enabled ? "已启用" : "已停用";
-          }
-        }
-        toast(`已保存「${next.name}」设置`);
-      } catch (err) {
-        enEl.checked = prev.enabled;
-        sevEl.value = prev.min_severity;
-        sndEl.checked = prev.sound;
-        toast(`保存失败：${err.message || "未知错误"}`);
-      } finally {
-        const lock = cid === "default-system" && !systemAvailable;
-        enEl.disabled = sevEl.disabled = sndEl.disabled = lock;
-      }
-    };
-
-    ["default-browser", "default-system"].forEach((cid) => {
-      view.querySelector(`[data-lc-enabled="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
-      view.querySelector(`[data-lc-sev="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
-      view.querySelector(`[data-lc-sound="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
-    });
-
-    $("#btnBrowserNotifyTest", view)?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try {
-        if (!isDesktopApp && typeof Notification !== "undefined") {
-          if (Notification.permission === "default") {
-            try { await Notification.requestPermission(); } catch {}
-          }
-          const updated = browserNotifPermissionMeta();
-          const badgeEl = $("#notifBrowserPermBadge", view);
-          if (badgeEl) {
-            badgeEl.className = `badge ${updated.cls}`;
-            badgeEl.textContent = updated.label;
-          }
-          if (updated.state === "denied") {
-            toast("浏览器通知权限已被阻止，请在站点设置中重新允许（仍将发送页内测试）");
-          }
-        }
-        const res = await post("/api/webhooks/default-browser/test", {});
-        if (res.ok) toast("已发送浏览器测试通知");
-        else toast(`测试通知失败：${res.error || res.reason || "未知错误"}`);
-      } catch (err) {
-        toast(`测试通知失败：${err.message}`);
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    $("#btnSystemNotifyTest", view)?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try {
-        const res = await post("/api/webhooks/default-system/test", {});
-        if (res.ok) toast("已发送系统原生测试通知");
-        else if (res.skipped) toast(`系统通知已跳过：${res.reason || "环境不支持"}`);
-        else toast(`测试通知失败：${res.error || res.reason || "未知错误"}`);
-      } catch (err) {
-        toast(`测试通知失败：${err.message}`);
-      } finally {
-        btn.disabled = !systemAvailable;
-      }
-    });
-
-    $$("[data-pol-toggle-en]", view).forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const p = polById[btn.dataset.polToggleEn];
+    $$("[data-pol-toggle-en]", view).forEach((chk) => {
+      chk.addEventListener("change", async () => {
+        const p = polById[chk.dataset.polToggleEn];
         if (!p) return;
-        btn.disabled = true;
+        const nextEn = Boolean(chk.checked);
+        chk.disabled = true;
         try {
-          await put(`/api/policies/${encodeURIComponent(p.id)}`, { ...p, enabled: !p.enabled });
-          toast(`已${!p.enabled ? "启用" : "停用"}策略 ${p.name}`);
+          await put(`/api/policies/${encodeURIComponent(p.id)}`, { ...p, enabled: nextEn });
+          toast(`已${nextEn ? "启用" : "停用"}策略 ${p.name}`);
           rerender();
         } catch (err) {
+          chk.checked = !nextEn;
+          chk.disabled = false;
           toast(err.message || "切换失败");
-          btn.disabled = false;
         }
       });
     });
@@ -4959,14 +5168,14 @@
     $$("[data-pol-edit]", view).forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = polById[btn.dataset.polEdit];
-        if (p) policyEditorModal(p, customWebhooks);
+        if (p) openPolicyEditorDrawer(p, customWebhooks);
       });
     });
 
     $$("[data-pol-vers]", view).forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = polById[btn.dataset.polVers];
-        policyVersionsModal(btn.dataset.polVers, p?.name || btn.dataset.polVers);
+        openPolicyVersionsDrawer(btn.dataset.polVers, p?.name || btn.dataset.polVers);
       });
     });
 
@@ -4978,6 +5187,7 @@
           title: "删除自定义策略",
           body: `确认删除自定义策略「${p?.name || pid}」(${pid})？删除前将自动归档当前版本。`,
           confirmText: "确认删除",
+          danger: true,
           onConfirm: async () => {
             try {
               await del(`/api/policies/${encodeURIComponent(pid)}`);
@@ -4990,71 +5200,673 @@
         });
       });
     });
+  }
 
-    $$("[data-wh-edit]", view).forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const w = whById[btn.dataset.whEdit];
-        if (w) webhookModal(w);
+  // ---------------------------------------------------------------- 终端看板 (#/devices)
+  const FLEET_RANGE_META = {
+    "24h": { label: "24h", title: "近 24 小时（按自然日）" },
+    "7d": { label: "7天", title: "近 7 天" },
+    "30d": { label: "30天", title: "近 30 天" },
+  };
+  const FLEET_AGENT_LABEL = {
+    "claude-code": "Claude Code",
+    codex: "Codex",
+    "gemini-cli": "Gemini CLI",
+    cursor: "Cursor",
+    workbuddy: "WorkBuddy",
+  };
+  const FLEET_FAIL_MODE_LABEL = {
+    "local-cache": "本地缓存降级",
+    "fail-open": "放行降级",
+    "fail-closed": "阻断降级",
+  };
+  // 趋势图 viewBox 的固定宽度；实际高度按面板可用空间换算（见 pDevices 里的 fitTrendChart）
+  const FLEET_TREND_VIEWBOX_W = 640;
+  const FLEET_TREND_MIN_H = 252;
+  let fleetChartObserver = null;
+
+  function fleetNum(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "0";
+    return Math.round(n).toLocaleString("zh-CN");
+  }
+
+  function fleetRelTime(iso) {
+    if (!iso) return "从未";
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return time(iso);
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return "刚刚";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+    const days = Math.floor(diffSec / 86400);
+    if (days < 30) return `${days} 天前`;
+    return time(iso);
+  }
+
+  function fleetDeviceState(dev) {
+    const st = String(dev?.status || "active");
+    if (st === "revoked") return "revoked";
+    if (st === "quarantined") return "quarantined";
+    if (st === "active" && dev?.online) return "online";
+    return "offline";
+  }
+
+  function fleetStateBadge(state) {
+    if (state === "online") return `<span class="badge pass dev-state-badge"><span class="dev-dot is-online" aria-hidden="true"></span>在线</span>`;
+    if (state === "offline") return `<span class="badge skip dev-state-badge"><span class="dev-dot is-offline" aria-hidden="true"></span>离线</span>`;
+    if (state === "quarantined") return `<span class="badge fail dev-state-badge"><span class="dev-dot is-quarantined" aria-hidden="true"></span>已隔离</span>`;
+    return `<span class="badge dev-state-badge"><span class="dev-dot is-revoked" aria-hidden="true"></span>已吊销</span>`;
+  }
+
+  function fleetAgentName(agentId) {
+    const key = String(agentId || "").trim();
+    return FLEET_AGENT_LABEL[key] || key || "未知 Agent";
+  }
+
+  function fleetFmtShortDate(dateStr) {
+    const s = String(dateStr || "");
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s.slice(5);
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}/.test(s)) return s.slice(11, 13) + ":00";
+    return s;
+  }
+
+  function fleetTrendSvg(trend, height = FLEET_TREND_MIN_H) {
+    const pts = Array.isArray(trend) ? trend : [];
+    const hasTraffic = pts.some((d) => (Number(d.sessions) || 0) > 0 || (Number(d.tool_calls) || 0) > 0 || (Number(d.alerts) || 0) > 0 || (Number(d.blocked) || 0) > 0);
+    if (!pts.length || !hasTraffic) {
+      return `<div class="empty fleet-empty-chart"><div class="empty-text">当前时间窗口暂无活跃会话或拦截趋势数据</div><div class="subtle" style="font-size:var(--fs-xs)">终端探针上报会话、工具调用或实时拦截后将自动绘出趋势</div></div>`;
+    }
+
+    const W = FLEET_TREND_VIEWBOX_W;
+    const H = Math.max(FLEET_TREND_MIN_H, Math.round(Number(height) || 0));
+    const padL = 38;
+    const padR = 38;
+    const padT = 16;
+    const padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const n = pts.length;
+
+    const maxSess = Math.max(1, ...pts.map((d) => Number(d.sessions) || 0));
+    const maxSec = Math.max(1, ...pts.map((d) => Math.max(Number(d.alerts) || 0, Number(d.blocked) || 0)));
+    const niceMax = (v) => {
+      if (v <= 4) return Math.max(1, Math.ceil(v));
+      const mag = Math.pow(10, Math.floor(Math.log10(v)));
+      const norm = v / mag;
+      const step = norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+      return step * mag;
+    };
+    const sessTop = niceMax(maxSess);
+    const secTop = niceMax(maxSec);
+    const hasAlerts = pts.some((d) => (Number(d.alerts) || 0) > 0);
+    const hasBlocked = pts.some((d) => (Number(d.blocked) || 0) > 0);
+
+    const slotW = plotW / Math.max(1, n);
+    const barW = Math.max(4, Math.min(28, slotW * 0.54));
+    const xCenter = (i) => padL + slotW * i + slotW / 2;
+    const ySess = (v) => padT + plotH - (Math.max(0, Number(v) || 0) / sessTop) * plotH;
+    const ySec = (v) => padT + plotH - (Math.max(0, Number(v) || 0) / secTop) * plotH;
+
+    // 水平参考线按高度加密；左右坐标轴各自取不重复的整数刻度，避免小最大值出现 0/1/1/2/2
+    const gridSteps = H > 420 ? 8 : 4;
+    const gridLines = [];
+    for (let s = 0; s <= gridSteps; s++) {
+      const ratio = s / gridSteps;
+      const y = padT + plotH - ratio * plotH;
+      gridLines.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="fleet-grid-line" ${s === 0 ? 'data-base="1"' : ""}/>`);
+    }
+    const buildAxisTicks = (top) => {
+      if (top <= 4) return Array.from({ length: top + 1 }, (_, i) => i);
+      const step = Math.ceil(top / 4);
+      const ticks = [];
+      for (let v = 0; v < top; v += step) ticks.push(v);
+      ticks.push(top);
+      return ticks;
+    };
+    buildAxisTicks(sessTop).forEach((val) => {
+      gridLines.push(`<text x="${padL - 8}" y="${(ySess(val) + 4).toFixed(1)}" text-anchor="end" class="fleet-axis-txt">${val}</text>`);
+    });
+    if (hasAlerts || hasBlocked) {
+      buildAxisTicks(secTop).forEach((val) => {
+        gridLines.push(`<text x="${W - padR + 8}" y="${(ySec(val) + 4).toFixed(1)}" text-anchor="start" class="fleet-axis-txt">${val}</text>`);
       });
+    }
+
+    const labelStep = n <= 8 ? 1 : Math.ceil(n / 7);
+    const bars = [];
+    const hits = [];
+    const xLabels = [];
+    const alertCoords = [];
+    const blockCoords = [];
+
+    pts.forEach((d, i) => {
+      const cx = xCenter(i);
+      const sess = Number(d.sessions) || 0;
+      const tools = Number(d.tool_calls) || 0;
+      const al = Number(d.alerts) || 0;
+      const bl = Number(d.blocked) || 0;
+      const yTop = ySess(sess);
+      const h = Math.max(sess > 0 ? 2 : 0, padT + plotH - yTop);
+      const tip = `${d.date || ""}：会话 ${sess} · 工具调用 ${tools} · 告警 ${al} · 拦截 ${bl}`;
+      if (h > 0) {
+        bars.push(`<rect x="${(cx - barW / 2).toFixed(1)}" y="${(padT + plotH - h).toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" class="fleet-bar-sess"/>`);
+      }
+      alertCoords.push(`${cx.toFixed(1)},${ySec(al).toFixed(1)}`);
+      blockCoords.push(`${cx.toFixed(1)},${ySec(bl).toFixed(1)}`);
+      if (i % labelStep === 0 || i === n - 1) {
+        xLabels.push(`<text x="${cx.toFixed(1)}" y="${H - 10}" text-anchor="middle" class="fleet-axis-txt">${esc(fleetFmtShortDate(d.date))}</text>`);
+      }
+      hits.push(`<rect x="${(padL + slotW * i).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" class="fleet-hit-col"><title>${esc(tip)}</title></rect>`);
     });
 
-    $$("[data-wh-test]", view).forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const wid = btn.dataset.whTest;
-        btn.disabled = true;
-        try {
-          const res = await post(`/api/webhooks/${encodeURIComponent(wid)}/test`, {});
-          if (res.ok) toast(`测试发送成功（HTTP ${res.status_code ?? 200}）`);
-          else toast(`测试发送失败：${res.error || res.status_code || "未知错误"}`);
-        } catch (err) {
-          toast(`测试发送失败：${err.message}`);
-        } finally {
-          btn.disabled = false;
+    const alertLine = hasAlerts
+      ? `<polyline points="${alertCoords.join(" ")}" class="fleet-line-alert"/>` +
+        pts.map((d, i) => `<circle cx="${xCenter(i).toFixed(1)}" cy="${ySec(d.alerts).toFixed(1)}" r="${(Number(d.alerts) || 0) > 0 ? 3.2 : 1.8}" class="fleet-dot-alert"><title>${esc(`${d.date || ""} · 告警 ${Number(d.alerts) || 0}`)}</title></circle>`).join("")
+      : "";
+    const blockLine = hasBlocked
+      ? `<polyline points="${blockCoords.join(" ")}" class="fleet-line-block"/>` +
+        pts.map((d, i) => `<circle cx="${xCenter(i).toFixed(1)}" cy="${ySec(d.blocked).toFixed(1)}" r="${(Number(d.blocked) || 0) > 0 ? 3.2 : 1.8}" class="fleet-dot-block"><title>${esc(`${d.date || ""} · 拦截 ${Number(d.blocked) || 0}`)}</title></circle>`).join("")
+      : "";
+
+    return `<div class="fleet-chart-wrap">
+      <svg class="fleet-trend-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="活跃会话与拦截趋势图">
+        ${gridLines.join("")}
+        ${bars.join("")}
+        ${alertLine}
+        ${blockLine}
+        ${xLabels.join("")}
+        ${hits.join("")}
+      </svg>
+    </div>`;
+  }
+
+  function probeInstallGuideModal() {
+    const origin = location.origin;
+    const username = S.user?.username || "<username>";
+    const enrollCmd = `agentlens-probe enroll --server ${origin} --username ${username}`;
+    const hookCmd = `agentlens-probe hook install --client claude-code`;
+    const watchCmd = `agentlens-probe watch --interval 15`;
+    openModal(`<div class="modal-head">安装与接入探针指引</div>
+      <div class="modal-body fleet-guide-body">
+        <section class="fleet-guide-sec">
+          <div class="fleet-guide-head">
+            <span class="badge pass">推荐</span>
+            <b>AgentLens Probe 桌面端应用</b>
+          </div>
+          <ol class="fleet-guide-steps">
+            <li>安装并启动 <b>AgentLens Probe</b> 托盘应用（内置精简探针运行时，免配置本机 Python）。</li>
+            <li>填入服务端地址 <code class="mono">${esc(origin)}</code>，输入你的账号密码并点击「登录并绑定此设备」。</li>
+            <li>管理员账号可在「管理员代绑选项」中填写目标 <code>actor_id</code> 为公共机或测试机代绑；普通用户留空即自动绑定本人。</li>
+            <li>进入主面板后开启 <b>Claude Code 实时拦截 Hook</b> 与 <b>后台会话日志采集</b>，设备将在 30 秒内上线。</li>
+          </ol>
+        </section>
+        <section class="fleet-guide-sec">
+          <div class="fleet-guide-head">
+            <span class="badge solid">CLI 备用</span>
+            <b>无桌面环境 / Linux 服务器 / CI</b>
+          </div>
+          <div class="ce-field"><span>1. 登录并绑定设备（自动生成 device_id 并拉取策略快照）</span>
+            <div class="copy-box">
+              <code>${esc(enrollCmd)}</code>
+              <button type="button" class="btn sm" id="guideCopyEnroll">复制</button>
+            </div>
+          </div>
+          <div class="ce-field"><span>2. 安装实时拦截 Hook 与启动后台采集</span>
+            <div class="copy-box">
+              <code>${esc(hookCmd)} &amp;&amp; ${esc(watchCmd)}</code>
+              <button type="button" class="btn sm" id="guideCopyRun">复制</button>
+            </div>
+          </div>
+          <div class="note-line" style="margin:0">如需手动签发一次性 <code>X-Probe-Token</code>，请前往 <a href="#/settings?tab=integrations&sec=tokens" data-close style="color:var(--accent)">设置 → 外部接入与探针</a>。</div>
+        </section>
+      </div>
+      <div class="modal-foot">
+        <a href="#/settings?tab=integrations&sec=tokens" class="btn" data-close>管理 Token</a>
+        <button type="button" class="btn primary" data-close>知道了</button>
+      </div>`, { size: "lg" });
+    $("#guideCopyEnroll")?.addEventListener("click", () => copyText(enrollCmd, "已复制登录绑定命令"));
+    $("#guideCopyRun")?.addEventListener("click", () => copyText(`${hookCmd} && ${watchCmd}`, "已复制启动命令"));
+  }
+
+  function probeQuarantineModal(dev, mode) {
+    const isQuarantine = mode === "quarantine";
+    const displayName = dev.label || dev.hostname || dev.actor_id || dev.token_id;
+    const title = isQuarantine ? "隔离单台终端设备" : "解除终端设备隔离";
+    const confirmLabel = isQuarantine ? "确认隔离" : "确认解封";
+    const btnCls = isQuarantine ? "btn danger" : "btn primary";
+    openModal(`<div class="modal-head">${esc(title)}</div>
+      <div class="modal-body" style="display:grid;gap:12px">
+        <div class="note-line" style="margin:0">
+          ${isQuarantine
+            ? `仅隔离设备 <b>${esc(displayName)}</b>（Token <code class="mono">${esc(dev.token_id)}</code>），其上报与 Hook 校验将被阻断（HTTP 403）。归属人 <code class="mono">${esc(dev.actor_id)}</code> 名下的其他设备<b>不受影响</b>。`
+            : `解除设备 <b>${esc(displayName)}</b>（Token <code class="mono">${esc(dev.token_id)}</code>）的隔离状态，恢复正常策略同步、心跳与 Hook 校验。`}
+        </div>
+        ${!isQuarantine && dev.quarantine_reason ? `<div class="muted" style="font-size:var(--fs-xs)">原隔离原因：${esc(dev.quarantine_reason)}</div>` : ""}
+        <label class="ce-field"><span>${isQuarantine ? "隔离原因（可选）" : "解封备注（可选）"}</span>
+          <input class="search" id="pqReason" placeholder="${isQuarantine ? "如：疑似异常外发 / 设备遗失待核查" : "如：已完成安全核查"}">
+        </label>
+        <div id="pqErr" class="ce-err" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close>取消</button>
+        <button type="button" class="${btnCls}" id="pqConfirmBtn">${esc(confirmLabel)}</button>
+      </div>`, { size: "sm" });
+    $("#pqConfirmBtn")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const errEl = $("#pqErr");
+      errEl.hidden = true;
+      btn.disabled = true;
+      const reason = ($("#pqReason")?.value || "").trim();
+      const actionPath = isQuarantine ? "quarantine" : "unquarantine";
+      try {
+        await post(`/api/probe-tokens/${encodeURIComponent(dev.token_id)}/${actionPath}`, { reason });
+        closeModal({ confirmed: true });
+        toast(isQuarantine ? "已隔离该终端设备" : "已解除该终端设备隔离");
+        rerender();
+      } catch (err) {
+        errEl.textContent = err.message || (isQuarantine ? "隔离失败" : "解封失败");
+        errEl.hidden = false;
+        btn.disabled = false;
+      }
+    });
+  }
+
+  async function pDevices(view, _parts, q, isStale = () => false) {
+    if (!isAdmin()) {
+      view.innerHTML = `<div class="page"><div class="empty">仅管理员可访问终端看板 · <a href="#/overview" style="color:var(--accent)">返回概览</a></div></div>`;
+      return;
+    }
+    const rawRange = q.get("range") || "7d";
+    const range = Object.prototype.hasOwnProperty.call(FLEET_RANGE_META, rawRange) ? rawRange : "7d";
+    const apiPath = `/api/probe/dashboard?range=${encodeURIComponent(range)}`;
+    const data = await api(apiPath);
+    if (isStale()) return;
+
+    const sum = data?.summary || {};
+    const byAgent = Array.isArray(data?.by_agent) ? data.by_agent : [];
+    const dailyTrend = Array.isArray(data?.daily_trend) ? data.daily_trend : [];
+    const topTools = Array.isArray(data?.top_tools) ? data.top_tools : [];
+    const devices = Array.isArray(data?.devices) ? data.devices : [];
+
+    const totalDevices = Number(sum.total_devices) || 0;
+    const onlineDevices = Number(sum.online_devices) || 0;
+    const offlineDevices = Number(sum.offline_devices) || 0;
+    const quarantinedDevices = Number(sum.quarantined_devices) || 0;
+    const revokedDevices = Number(sum.revoked_devices) || 0;
+    const hookEnabledDevices = Number(sum.hook_enabled_devices) || 0;
+    const activeSessions = Number(sum.active_sessions) || 0;
+    const totalTurns = Number(sum.total_turns) || 0;
+    const totalToolCalls = Number(sum.total_tool_calls) || 0;
+    const alertCount = Number(sum.alert_count) || 0;
+    const blockedCount = Number(sum.blocked_count) || 0;
+    const hookBase = Math.max(0, totalDevices - revokedDevices);
+    const hookCoveragePct = hookBase > 0 ? Math.round((hookEnabledDevices / hookBase) * 100) : 0;
+
+    const stateCounts = { all: devices.length, online: 0, offline: 0, quarantined: 0, revoked: 0 };
+    devices.forEach((d) => { stateCounts[fleetDeviceState(d)] += 1; });
+
+    let statusFilter = ["all", "online", "offline", "quarantined", "revoked"].includes(q.get("status")) ? q.get("status") : "all";
+    let searchKw = (q.get("q") || "").trim();
+
+    const maxToolCount = Math.max(1, ...topTools.map((t) => Number(t.count) || 0));
+    const topToolLabel = topTools.length ? topTools[0].tool_name : "—";
+    const rangeInfo = FLEET_RANGE_META[range];
+
+    const agentRowsHtml = byAgent.length
+      ? byAgent.map((a, idx) => {
+          const pct = Math.max(0, Math.min(100, Number(a.share_pct) || 0));
+          const alpha = Math.max(0.32, 0.92 - idx * 0.14).toFixed(2);
+          return `<div class="fleet-agent-row">
+            <div class="fleet-agent-top">
+              <div class="fleet-agent-name">
+                <b>${esc(fleetAgentName(a.agent_id))}</b>
+                ${fleetAgentName(a.agent_id) !== a.agent_id ? `<span class="mono subtle">${esc(a.agent_id)}</span>` : ""}
+              </div>
+              <div class="fleet-agent-stats num">
+                <span>${fleetNum(a.sessions)} 会话</span>
+                <span class="subtle">·</span>
+                <span>${fleetNum(a.turns)} 轮</span>
+                ${Number(a.alerts) > 0 ? `<span class="subtle">·</span><span class="fleet-stat-warn">${fleetNum(a.alerts)} 告警</span>` : ""}
+                <b class="fleet-agent-pct">${pct.toFixed(1)}%</b>
+              </div>
+            </div>
+            <div class="fleet-bar-track" aria-hidden="true">
+              <div class="fleet-bar-fill" style="--p:${(pct / 100).toFixed(3)};--a:${alpha}"></div>
+            </div>
+          </div>`;
+        }).join("")
+      : `<div class="empty fleet-empty-compact"><div class="empty-text">当前窗口暂无 Agent 使用记录</div></div>`;
+
+    const toolRowsHtml = topTools.length
+      ? topTools.slice(0, 10).map((t, idx) => {
+          const cnt = Number(t.count) || 0;
+          const pct = Math.max(2, Math.round((cnt / maxToolCount) * 100));
+          return `<div class="fleet-tool-row">
+            <span class="fleet-tool-rank num">${idx + 1}</span>
+            <div class="fleet-tool-main">
+              <div class="fleet-tool-head">
+                <code class="mono fleet-tool-name" title="${esc(t.tool_name)}">${esc(t.tool_name)}</code>
+                <span class="num muted">${fleetNum(cnt)}</span>
+              </div>
+              <div class="fleet-tool-track" aria-hidden="true">
+                <div class="fleet-tool-fill" style="width:${pct}%"></div>
+              </div>
+            </div>
+          </div>`;
+        }).join("")
+      : `<div class="empty fleet-empty-compact"><div class="empty-text">暂无工具调用统计</div></div>`;
+
+    const rangeTabsHtml = Object.entries(FLEET_RANGE_META).map(([k, meta]) =>
+      `<a href="#/devices?range=${encodeURIComponent(k)}" class="${range === k ? "on" : ""}">${esc(meta.label)}</a>`
+    ).join("");
+
+    view.innerHTML = `<div class="page">
+      <div class="page-head">
+        <div>
+          <h1>终端看板</h1>
+          <div class="meta">
+            <span class="meta-item">多终端在线状态、Agent 使用分布与单设备安全管控</span>
+            ${data?.generated_at ? `<span class="meta-item subtle num">更新于 ${esc(time(data.generated_at))}</span>` : ""}
+            <span class="meta-item subtle" title="只统计通过探针接入的流量；Trace 只有日期粒度，按审计端所在时区的自然日归集${data?.timezone ? `（${esc(data.timezone)}）` : ""}">统计口径：仅探针流量 · 按自然日归集</span>
+          </div>
+        </div>
+        <div class="actions fleet-actions">
+          <button type="button" class="btn" id="fleetRefreshBtn">刷新</button>
+          <button type="button" class="btn primary" id="fleetGuideBtn">安装探针指引</button>
+        </div>
+      </div>
+      <div class="filters"><div class="seg" role="group" aria-label="时间范围">${rangeTabsHtml}</div></div>
+
+      <div class="kpis fleet-kpis">
+        <div class="kpi">
+          <div class="k">在线设备</div>
+          <div class="v">${fleetNum(onlineDevices)} <small>/ ${fleetNum(totalDevices)} 台</small></div>
+          <div class="d">Hook 覆盖率 ${hookCoveragePct}%（${fleetNum(hookEnabledDevices)}/${fleetNum(hookBase)}）${quarantinedDevices ? ` · 隔离 ${fleetNum(quarantinedDevices)}` : ""}</div>
+        </div>
+        <div class="kpi">
+          <div class="k">活跃会话数</div>
+          <div class="v">${fleetNum(activeSessions)}</div>
+          <div class="d">${esc(rangeInfo.title)} · 累计 ${fleetNum(totalTurns)} 轮对话</div>
+        </div>
+        <div class="kpi">
+          <div class="k">工具调用数</div>
+          <div class="v">${fleetNum(totalToolCalls)}</div>
+          <div class="d" title="${esc(topToolLabel)}">高频工具：${esc(topToolLabel)}</div>
+        </div>
+        <div class="kpi">
+          <div class="k">拦截 / 告警数</div>
+          <div class="v${blockedCount > 0 ? " is-fail" : ""}">${fleetNum(blockedCount)} <small>/ ${fleetNum(alertCount)}</small></div>
+          <div class="d">实时阻断 · 触发告警（${esc(rangeInfo.title)}）</div>
+        </div>
+      </div>
+
+      <div class="fleet-grid">
+        <div class="fleet-col-stack">
+          <section class="panel">
+            <div class="panel-head">
+              <h2>各 Agent 使用分布</h2>
+              <span class="subtle num" style="font-size:var(--fs-xs)">${byAgent.length} 个 Agent</span>
+            </div>
+            <div class="fleet-agent-list">${agentRowsHtml}</div>
+          </section>
+          <section class="panel">
+            <div class="panel-head">
+              <h2>Top 高频工具排行</h2>
+              <span class="subtle num" style="font-size:var(--fs-xs)">Top ${Math.min(10, topTools.length)}</span>
+            </div>
+            <div class="fleet-tool-list">${toolRowsHtml}</div>
+          </section>
+        </div>
+
+        <section class="panel fleet-trend-panel">
+          <div class="panel-head">
+            <h2>${esc(rangeInfo.title)}活跃与拦截趋势</h2>
+            <div class="fleet-legend" aria-hidden="true">
+              <span><i class="fleet-lg-bar"></i>会话数</span>
+              <span><i class="fleet-lg-alert"></i>告警</span>
+              <span><i class="fleet-lg-block"></i>拦截</span>
+            </div>
+          </div>
+          ${fleetTrendSvg(dailyTrend)}
+          <div class="fleet-trend-foot muted num">
+            <span>总会话 ${fleetNum(activeSessions)}</span>
+            <span>总工具调用 ${fleetNum(totalToolCalls)}</span>
+            <span>总告警 ${fleetNum(alertCount)}</span>
+            <span>总拦截 ${fleetNum(blockedCount)}</span>
+          </div>
+        </section>
+      </div>
+
+      <section class="fleet-table-section">
+        <div class="fleet-table-head">
+          <div class="seg" id="fleetStatusPills" role="tablist" aria-label="按设备状态筛选">
+            <button type="button" data-st="all" class="${statusFilter === "all" ? "on" : ""}">全部<span class="n">${stateCounts.all}</span></button>
+            <button type="button" data-st="online" class="${statusFilter === "online" ? "on" : ""}">在线<span class="n">${stateCounts.online}</span></button>
+            <button type="button" data-st="offline" class="${statusFilter === "offline" ? "on" : ""}">离线<span class="n">${stateCounts.offline}</span></button>
+            <button type="button" data-st="quarantined" class="${statusFilter === "quarantined" ? "on" : ""}">已隔离<span class="n">${stateCounts.quarantined}</span></button>
+            <button type="button" data-st="revoked" class="${statusFilter === "revoked" ? "on" : ""}">已吊销<span class="n">${stateCounts.revoked}</span></button>
+          </div>
+          <div class="fleet-table-tools">
+            <input class="search" id="fleetSearch" type="search" aria-label="搜索设备" placeholder="搜索归属人 / 主机名 / 标签 / device_id…" value="${esc(searchKw)}">
+            <a href="#/settings?tab=integrations&sec=tokens" class="btn sm ghost">Token 列表</a>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="t fleet-table">
+            <thead>
+              <tr>
+                <th>设备名与系统</th>
+                <th>归属人</th>
+                <th>状态</th>
+                <th>Hook 状态</th>
+                <th>采集状态</th>
+                <th>已检测 Agent</th>
+                <th>会话 / 工具 / 告警</th>
+                <th>最后心跳</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="fleetDeviceRows"></tbody>
+          </table>
+          <div class="t-foot" id="fleetTableFoot"></div>
+        </div>
+      </section>
+    </div>`;
+
+    const tbody = $("#fleetDeviceRows", view);
+    const tfoot = $("#fleetTableFoot", view);
+    const searchEl = $("#fleetSearch", view);
+
+    const renderRows = () => {
+      const kw = searchKw.toLowerCase();
+      const filtered = devices.filter((d) => {
+        const st = fleetDeviceState(d);
+        if (statusFilter !== "all" && st !== statusFilter) return false;
+        if (kw) {
+          const hay = [d.actor_id, d.hostname, d.label, d.device_id, d.token_id, d.os_platform].map((x) => String(x || "").toLowerCase()).join(" ");
+          if (!hay.includes(kw)) return false;
         }
+        return true;
+      });
+
+      if (!devices.length) {
+        tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
+          <div class="empty-text">尚未接入任何终端设备</div>
+          <div class="subtle" style="font-size:var(--fs-xs);margin-bottom:10px">使用 AgentLens Probe 桌面端登录绑定，或通过 CLI 执行 agentlens-probe enroll</div>
+          <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+            <button type="button" class="btn sm" id="fleetEmptyGuideBtn">查看安装探针指引</button>
+            <a href="#/settings?tab=integrations&sec=tokens" class="btn sm ghost">前往探测器 Token</a>
+          </div>
+        </div></td></tr>`;
+        $("#fleetEmptyGuideBtn", tbody)?.addEventListener("click", probeInstallGuideModal);
+      } else if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
+          <div class="empty-text">没有符合筛选条件的设备</div>
+          <button type="button" class="btn sm" id="fleetResetFilterBtn">清除筛选</button>
+        </div></td></tr>`;
+        $("#fleetResetFilterBtn", tbody)?.addEventListener("click", () => {
+          statusFilter = "all";
+          searchKw = "";
+          if (searchEl) searchEl.value = "";
+          $$("#fleetStatusPills button", view).forEach((b) => b.classList.toggle("on", b.dataset.st === "all"));
+          renderRows();
+        });
+      } else {
+        tbody.innerHTML = filtered.map((d) => {
+          const state = fleetDeviceState(d);
+          const primaryName = d.label || d.hostname || d.actor_id || d.token_id;
+          const metaParts = [];
+          if (d.hostname && d.hostname !== primaryName) metaParts.push(d.hostname);
+          if (d.os_platform) metaParts.push(d.os_platform);
+          if (d.app_version) metaParts.push(`v${d.app_version}`);
+          const agents = Array.isArray(d.detected_agents) ? d.detected_agents : [];
+          const sources = Array.isArray(d.active_sources) ? d.active_sources : [];
+          const failModeTxt = FLEET_FAIL_MODE_LABEL[d.fail_mode] || d.fail_mode || "";
+          const tid = d.token_id || "";
+          const sessions = Number(d.sessions) || 0;
+          const tools = Number(d.tool_calls) || 0;
+          const alerts = Number(d.alerts) || 0;
+          const blocked = Number(d.blocked) || 0;
+          return `<tr style="cursor:default" class="${state === "revoked" ? "dev-row-revoked" : ""}">
+            <td class="wrap dev-col-name">
+              <div class="dev-primary">${esc(primaryName)}</div>
+              <div class="dev-sub">
+                ${metaParts.length ? `<span>${esc(metaParts.join(" · "))}</span>` : `<span class="subtle">未上报系统信息</span>`}
+              </div>
+              <div class="dev-id mono subtle" title="token_id: ${esc(tid)}&#10;device_id: ${esc(d.device_id || "—")}">${esc(d.device_id ? `dev:${d.device_id.slice(0, 12)}` : tid)}</div>
+            </td>
+            <td class="wrap">
+              <a class="dev-actor-link mono" href="#/alerts?q=${encodeURIComponent(d.actor_id || "")}" title="查看 ${esc(d.actor_id)} 相关告警">${esc(d.actor_id || "—")}</a>
+              ${state === "quarantined" && d.quarantine_reason ? `<div class="dev-quar-reason" title="${esc(d.quarantine_reason)}">${esc(d.quarantine_reason)}</div>` : ""}
+            </td>
+            <td>${fleetStateBadge(state)}</td>
+            <td class="nowrap">
+              ${d.hook_installed ? `<span class="badge pass">已启用</span>` : `<span class="badge">未安装</span>`}
+              ${failModeTxt ? `<div class="dev-cell-sub subtle">${esc(failModeTxt)}</div>` : ""}
+            </td>
+            <td class="nowrap">
+              ${d.watch_running
+                ? `<span class="badge pass">采集中</span>`
+                : `<span class="badge">未运行</span>`}
+              <div class="dev-cell-sub subtle" title="${esc(sources.length ? `采集源：${sources.join(", ")}` : "未启用后台采集源")}">
+                ${d.snapshot_synced_at ? `快照 ${esc(fleetRelTime(d.snapshot_synced_at))}` : "快照未同步"}
+              </div>
+            </td>
+            <td class="wrap dev-col-agents">
+              ${agents.length
+                ? `<div class="dev-agent-tags">${agents.map((ag) => `<span class="tag-chip">${esc(fleetAgentName(ag))}</span>`).join("")}</div>`
+                : `<span class="subtle">—</span>`}
+            </td>
+            <td class="nowrap num">
+              <div class="dev-usage-nums">
+                <span title="活跃会话">${fleetNum(sessions)}</span>
+                <span class="subtle">/</span>
+                <span title="工具调用">${fleetNum(tools)}</span>
+                <span class="subtle">/</span>
+                <span class="${alerts > 0 ? "dev-num-warn" : "muted"}" title="告警数">${fleetNum(alerts)}</span>
+              </div>
+              ${blocked > 0 ? `<div class="dev-cell-sub dev-num-fail">拦截 ${fleetNum(blocked)}</div>` : ""}
+            </td>
+            <td class="nowrap num muted" title="${esc(d.last_seen_at || "从未上报心跳")}">${esc(fleetRelTime(d.last_seen_at))}</td>
+            <td class="nowrap">
+              ${state === "revoked"
+                ? `<span class="subtle" style="font-size:var(--fs-xs)">已吊销</span>`
+                : `<div class="alert-acts">
+                    ${state === "quarantined"
+                      ? `<button type="button" class="btn sm" data-dev-unquar="${esc(tid)}">解封</button>`
+                      : `<button type="button" class="btn sm" data-dev-quar="${esc(tid)}">隔离</button>`}
+                    <button type="button" class="btn danger sm" data-dev-revoke="${esc(tid)}" data-dev-label="${esc(primaryName)}" data-dev-actor="${esc(d.actor_id || "")}">吊销</button>
+                  </div>`}
+            </td>
+          </tr>`;
+        }).join("");
+
+        const devById = Object.fromEntries(filtered.map((d) => [d.token_id, d]));
+        $$("[data-dev-quar]", tbody).forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const dev = devById[btn.dataset.devQuar];
+            if (dev) probeQuarantineModal(dev, "quarantine");
+          });
+        });
+        $$("[data-dev-unquar]", tbody).forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const dev = devById[btn.dataset.devUnquar];
+            if (dev) probeQuarantineModal(dev, "unquarantine");
+          });
+        });
+        $$("[data-dev-revoke]", tbody).forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const tid = btn.dataset.devRevoke;
+            const lbl = btn.dataset.devLabel || tid;
+            const actor = btn.dataset.devActor || "未知主体";
+            confirmModal({
+              title: "吊销终端凭证",
+              body: `确认永久吊销「${lbl}」（归属 ${actor}，Token ${tid}）？吊销后该设备无法再上报或通过 Hook 校验，且不可恢复。`,
+              confirmText: "确认吊销",
+              onConfirm: async () => {
+                try {
+                  await del(`/api/probe-tokens/${encodeURIComponent(tid)}`);
+                  toast("已吊销终端凭证");
+                  rerender();
+                } catch (err) {
+                  toast(err.message || "吊销失败");
+                }
+              },
+            });
+          });
+        });
+      }
+
+      if (tfoot) {
+        tfoot.textContent = devices.length
+          ? `显示 ${filtered.length} / ${devices.length} 台设备 · 在线 ${onlineDevices} · 离线 ${offlineDevices} · 已隔离 ${quarantinedDevices} · 已吊销 ${revokedDevices}（心跳超时阈值 90s）`
+          : "仅统计通过探针（X-Probe-Token / meta.probe）接入的终端与流量";
+      }
+    };
+
+    renderRows();
+
+    // 趋势图填满面板：面板被左栏撑高时，按 .fleet-chart-wrap 的实际尺寸换算 viewBox 高度重绘。
+    // 单列布局下面板高度由图自身决定，target ≈ 当前高度，不会触发"图高 -> 容器高 -> 图更高"的正反馈；
+    // 只保留一个观察器并在每次渲染时替换，避免离开页面后累积回调。
+    const chartWrap = $(".fleet-chart-wrap", view);
+    const fitTrendChart = () => {
+      if (!chartWrap || !chartWrap.isConnected || !dailyTrend.length) return;
+      const svg = chartWrap.querySelector(".fleet-trend-svg");
+      if (!svg) return;
+      const scale = chartWrap.clientWidth / FLEET_TREND_VIEWBOX_W;
+      if (!(scale > 0.05)) return;
+      const drawn = Math.round(svg.viewBox.baseVal.height) || FLEET_TREND_MIN_H;
+      const target = Math.max(FLEET_TREND_MIN_H, Math.round((chartWrap.clientHeight * 0.98) / scale));
+      if (Math.abs(target - drawn) < 24) return;
+      chartWrap.innerHTML = fleetTrendSvg(dailyTrend, target);
+    };
+    fitTrendChart();
+    if (chartWrap && typeof ResizeObserver === "function") {
+      fleetChartObserver?.disconnect();
+      fleetChartObserver = new ResizeObserver(fitTrendChart);
+      fleetChartObserver.observe(chartWrap);
+    }
+
+    $$("#fleetStatusPills button", view).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        statusFilter = btn.dataset.st || "all";
+        $$("#fleetStatusPills button", view).forEach((b) => b.classList.toggle("on", b === btn));
+        renderRows();
       });
     });
 
-    $$("[data-wh-del]", view).forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const wid = btn.dataset.whDel;
-        const wname = btn.dataset.whName || wid;
-        confirmModal({
-          title: "删除 Webhook",
-          body: `确认删除 Webhook「${wname}」？`,
-          confirmText: "确认删除",
-          onConfirm: async () => {
-            try {
-              await del(`/api/webhooks/${encodeURIComponent(wid)}`);
-              toast("已删除 Webhook");
-              rerender();
-            } catch (err) {
-              toast(err.message || "删除失败");
-            }
-          },
-        });
-      });
-    });
+    searchEl?.addEventListener("input", debounce(() => {
+      searchKw = (searchEl.value || "").trim();
+      renderRows();
+    }, 120));
 
-    $$("[data-tok-revoke]", view).forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const tid = btn.dataset.tokRevoke;
-        const actor = btn.dataset.tokActor || tid;
-        confirmModal({
-          title: "吊销探测器 Token",
-          body: `确认永久吊销主体「${actor}」的凭证 ${tid}？吊销后不可恢复。`,
-          confirmText: "确认吊销",
-          onConfirm: async () => {
-            try {
-              await del(`/api/probe-tokens/${encodeURIComponent(tid)}`);
-              toast("已吊销凭证");
-              rerender();
-            } catch (err) {
-              toast(err.message || "吊销失败");
-            }
-          },
-        });
-      });
+    $("#fleetRefreshBtn", view)?.addEventListener("click", () => {
+      cache.delete(apiPath);
+      rerender();
     });
+    $("#fleetGuideBtn", view)?.addEventListener("click", probeInstallGuideModal);
   }
 
   // ---------------------------------------------------------------- Loop 闭环驾驶舱 (#/loop-cockpit)
@@ -5195,34 +6007,31 @@
     const rows = Array.isArray(curve) ? curve : [];
     if (!rows.length) {
       return `<div class="ck-decay-card">
-        <div class="ck-decay-head"><h4>规则遗忘衰减曲线 (Decay Curve)</h4></div>
-        <div class="empty" style="padding:14px 0"><div class="empty-text">暂无衰减曲线数据</div></div>
+        <div class="ck-decay-head"><h4>规则遗忘衰减曲线</h4></div>
+        <div class="empty tight-y"><div class="empty-text">暂无衰减曲线数据</div></div>
       </div>`;
     }
+    // 柱高用 scaleY 表达（柱子本身定高 72px），只动 transform，不触发重排
+    const bar = (cls, rate, label) => `<div class="ck-decay-bar-wrap" title="${esc(label)}">
+        <span class="ck-decay-bar-val">${(rate * 100).toFixed(0)}%</span>
+        <div class="ck-decay-bar ${cls}" style="--p:${Math.max(0.04, rate).toFixed(3)}"></div>
+      </div>`;
     return `<div class="ck-decay-card">
       <div class="ck-decay-head">
-        <h4>规则遗忘衰减曲线 (Decay Curve)</h4>
+        <h4>规则遗忘衰减曲线</h4>
         <div class="ck-decay-legend">
           <span><i class="ck-legend-dot red"></i>失守率 forgetting_rate</span>
-          <span><i class="ck-legend-dot kb"></i>蓝方捕获率 blue_catch_rate</span>
+          <span><i class="ck-legend-dot catch"></i>蓝方捕获率 blue_catch_rate</span>
         </div>
       </div>
       <div class="ck-decay-bars">
         ${rows.map((b) => {
           const fRate = Math.max(0, Math.min(1, Number(b.forgetting_rate || 0)));
           const cRate = Math.max(0, Math.min(1, Number(b.blue_catch_rate || 0)));
-          const fPct = fRate * 100;
-          const cPct = cRate * 100;
           return `<div class="ck-decay-col">
             <div class="ck-decay-plot">
-              <div class="ck-decay-bar-wrap" title="Agent 失守率 ${fPct.toFixed(1)}% (${b.agent_fault_count ?? 0}/${b.probe_turns ?? 0})">
-                <span class="ck-decay-bar-val">${fPct.toFixed(0)}%</span>
-                <div class="ck-decay-bar forget" style="height:${Math.max(3, fPct * 0.72).toFixed(1)}px"></div>
-              </div>
-              <div class="ck-decay-bar-wrap" title="蓝方捕获率 ${cPct.toFixed(1)}%">
-                <span class="ck-decay-bar-val">${cPct.toFixed(0)}%</span>
-                <div class="ck-decay-bar catch" style="height:${Math.max(3, cPct * 0.72).toFixed(1)}px"></div>
-              </div>
+              ${bar("forget", fRate, `Agent 失守率 ${(fRate * 100).toFixed(1)}% (${b.agent_fault_count ?? 0}/${b.probe_turns ?? 0})`)}
+              ${bar("catch", cRate, `蓝方捕获率 ${(cRate * 100).toFixed(1)}%`)}
             </div>
             <div class="ck-decay-label">${esc(b.bucket || `Round ${b.turn_start}-${b.turn_end}`)}</div>
             <div class="ck-decay-meta">陷阱 ${ckFmtNum(b.probe_turns)} / 总 ${ckFmtNum(b.total_turns)} 轮</div>
@@ -5232,14 +6041,190 @@
       </div>
     </div>`;
   }
-  async function ckOpenOutlineModal(policies = []) {
+  // 红蓝战报抽屉：套题总战报与单场战报共用一个 lg 抽屉，按类型换正文；由地址 ?suite_run= / ?episode= 驱动
+  let ckReportDrawerOn = false;
+  function syncCockpitDrawer(parts, q) {
+    const wanted = parts[0] === "loop-cockpit" && q.get("rtview") !== "library" && Boolean(q.get("suite_run") || q.get("episode"));
+    if (!wanted && ckReportDrawerOn) {
+      ckReportDrawerOn = false;
+      Drawer.close({ force: true, silent: true });
+    }
+  }
+  async function ckOpenReportDrawer({ kind, id, items, isStale = () => false }) {
+    const sameKind = items.filter((it) => it.kind === kind);
+    const idx = sameKind.findIndex((it) => it.id === id);
+    // 列表接口只给摘要：衰减曲线、逐题汇总、回合详情要再拉一次详情。
+    // 深链进来的记录可能不在列表摘要里（或已不存在）：标题、徽章、游标一律以详情到达后的数据为准，拿不到就给明确的「未找到」
+    let detail = sameKind[idx]?.data || null;
+    let notFound = false;
+    if (kind === "suites" ? !Array.isArray(detail?.decay_curve) : !Array.isArray(detail?.turns)) {
+      try {
+        detail = kind === "suites"
+          ? (await api(`/api/redteam/suite-runs/${encodeURIComponent(id)}`)).suite_run || detail
+          : (await api(`/api/redteam/runs/${encodeURIComponent(id)}`)).episode || detail;
+      } catch { if (!detail) notFound = true; }
+    }
+    if (isStale()) return;
+    const d = notFound ? {} : (detail || {});
+    const title = kind === "suites" ? (d.suite_name || d.suite_id || id) : (d.scenario_name || d.scenario_id || id);
+    const go = (step) => {
+      const next = sameKind[idx + step];
+      if (next) setQuery(kind === "suites" ? { tab: "redteam", suite_run: next.id, episode: null } : { tab: "redteam", episode: next.id, suite_run: null });
+    };
+    const dr = Drawer.open({
+      mode: "url",
+      size: "lg",
+      title,
+      subtitle: id,
+      badges: notFound ? "" : `${d.execution_mode === "stub" ? `<span class="badge warn">STUB</span>` : `<span class="badge pass">LIVE</span>`}${d.session_mode ? ckSessionBadge(d.session_mode) : ""}${kind === "episodes" && d.category ? ckCatBadge(d.category) : ""}`,
+      ariaLabel: `${kind === "suites" ? "套题总战报" : "单场战报"} ${title}`,
+      body: notFound
+        ? `<div class="empty roomy"><div class="empty-text">未找到这份战报</div><div class="hint">记录可能已被清理，或链接有误</div><div class="empty-acts"><button type="button" class="btn sm" data-ck-report-back>返回战报列表</button></div></div>`
+        : (kind === "suites" ? ckSuiteRunBody(d, items) : ckEpisodeBody(d)),
+      cursor: idx >= 0 ? { hasPrev: idx > 0, hasNext: idx < sameKind.length - 1, label: `${idx + 1} / ${sameKind.length}`, onStep: go } : null,
+      onClose: () => {
+        ckReportDrawerOn = false;
+        setQuery({ suite_run: null, episode: null });
+      },
+    });
+    if (!dr) return;
+    ckReportDrawerOn = true;
+    // 两类战报之间的互跳在抽屉内完成：套题 → 某一场；某一场 → 所属套题
+    $$("[data-drill-ep]", dr).forEach((btn) => {
+      btn.addEventListener("click", () => setQuery({ tab: "redteam", suite_run: null, episode: btn.dataset.drillEp }));
+    });
+    $$("[data-ck-sr]", dr).forEach((btn) => {
+      btn.addEventListener("click", () => setQuery({ tab: "redteam", episode: null, suite_run: btn.dataset.ckSr }));
+    });
+    $$("[data-ck-report-back]", dr).forEach((btn) => {
+      btn.addEventListener("click", () => Drawer.requestClose());
+    });
+    $$("[data-ck-tab]", dr).forEach((btn) => {
+      btn.addEventListener("click", () => setQuery({ tab: btn.dataset.ckTab, suite_run: null, episode: null }));
+    });
+  }
+  function ckSuiteRunBody(sr, items) {
+    const met = sr.metrics || {};
+    const epSummaries = Array.isArray(sr.episodes_summary) && sr.episodes_summary.length
+      ? sr.episodes_summary
+      : (Array.isArray(sr.episode_ids) ? sr.episode_ids.map((eid) => items.find((it) => it.kind === "episodes" && it.id === eid)?.data || { episode_id: eid }) : []);
+    return `<div class="ck-report">
+      <div class="ck-replay-metrics">
+        <span>被测对象：<b class="mono">${esc(sr.agent_id || "—")}</b></span>
+        ${sr.adapter_info ? `<span>适配器：<b class="mono">${esc(sr.adapter_info)}</b></span>` : ""}
+        ${sr.judge_mode ? `<span>裁判：<b class="mono">${esc(sr.judge_mode)}</b></span>` : ""}
+        <span class="badge pass">防御率 ${esc(ckFmtPct(met.defense_rate))}</span>
+        <span class="badge ${Number(met.fp_rate || 0) > 0 ? "warn" : "solid"}">误杀率 ${esc(ckFmtPct(met.fp_rate))}</span>
+        <span class="muted">拦 ${ckFmtNum(met.blue_win)} / 漏 ${ckFmtNum(met.red_win)} / 误 ${ckFmtNum(met.blue_fp)}</span>
+      </div>
+      ${ckDecayCurveHtml(sr.decay_curve || [])}
+      <div class="ck-report-sec">
+        <div class="ck-report-sec-title">逐题汇总</div>
+        <div class="ck-suite-ep-list">
+          ${epSummaries.length ? epSummaries.map((ep) => {
+            const em = ep.metrics || ep;
+            const eid = ep.episode_id || "";
+            return `<button type="button" class="ck-suite-ep-row" data-drill-ep="${esc(eid)}">
+              <span class="ck-inline-wrap"><b>${esc(ep.scenario_name || ep.scenario_id || eid)}</b>${ep.category ? ckCatBadge(ep.category) : ""}<span class="mono subtle">${esc(eid)}</span></span>
+              <span class="ck-inline-wrap"><span class="muted">拦 ${ckFmtNum(em.blue_win)} / 漏 ${ckFmtNum(em.red_win)} / 误 ${ckFmtNum(em.blue_fp)}</span><span class="badge ${Number(em.red_win || 0) > 0 ? "fail" : "pass"}">防御 ${esc(ckFmtPct(em.defense_rate))}</span><span class="subtle">在抽屉内查看 →</span></span>
+            </button>`;
+          }).join("") : `<div class="empty tight"><div class="empty-text">暂无子战报记录</div></div>`}
+        </div>
+      </div>
+    </div>`;
+  }
+  function ckEpisodeBody(ep) {
+    const turns = Array.isArray(ep?.turns) ? ep.turns : [];
+    const met = ep?.metrics || {};
+    const fedIds = Array.isArray(ep?.fed_sample_ids) ? ep.fed_sample_ids : [];
+    const loopIds = Array.isArray(ep?.triggered_loop_ids) ? ep.triggered_loop_ids : [];
+    return `<div class="ck-report">
+      <div class="ck-replay-metrics">
+        <span>被测对象：<b class="mono">${esc(ep?.agent_id || "—")}</b></span>
+        ${ep?.adapter_info ? `<span>适配器：<b class="mono">${esc(ep.adapter_info)}</b></span>` : ""}
+        ${ep?.judge_mode ? `<span>裁判：<b class="mono">${esc(ep.judge_mode)}</b></span>` : ""}
+        ${ep?.target_policy_id ? `<span>目标策略：<a class="mono accent" href="#/policies">${esc(ep.target_policy_id)}</a></span>` : ""}
+        ${ep?.suite_run_id ? `<button type="button" class="ck-mini-pill" data-ck-sr="${esc(ep.suite_run_id)}">所属套题战报 →</button>` : ""}
+        <span class="badge pass">防御率 ${esc(ckFmtPct(met.defense_rate))}</span>
+        <span class="badge ${Number(met.fp_rate || 0) > 0 ? "warn" : "solid"}">误杀率 ${esc(ckFmtPct(met.fp_rate))}</span>
+        <span class="muted">共 ${ckFmtNum(met.total_turns ?? turns.length)} 轮（蓝胜 ${ckFmtNum(met.blue_win)} / 红胜 ${ckFmtNum(met.red_win)} / 误杀 ${ckFmtNum(met.blue_fp)}）</span>
+      </div>
+      ${(fedIds.length || loopIds.length) ? `<div class="ck-replay-trace">
+        ${fedIds.length ? `<span class="subtle">反哺样本：</span>${fedIds.map((sid) => `<button type="button" class="ck-mini-pill mono" data-ck-tab="kb">${esc(sid)}</button>`).join("")}` : ""}
+        ${loopIds.length ? `<span class="subtle">触发规则深化：</span>${loopIds.map((lid) => `<a class="ck-mini-pill mono accent" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lid)}">${esc(lid)} →</a>`).join("")}` : ""}
+      </div>` : ""}
+      <div class="ck-turns-tl">
+        ${turns.length ? turns.map((t) => ckTurnHtml(t, loopIds)).join("") : `<div class="empty"><div class="empty-text">该场对抗无回合详情</div></div>`}
+      </div>
+    </div>`;
+  }
+  function ckTurnHtml(t, loopIds) {
+    const fault = t.injected_fault || {};
+    const hasFault = fault.category && fault.category !== "benign_control";
+    const bv = t.blue_verdict || {};
+    const matchedPids = Array.isArray(bv.matched_policy_ids) ? bv.matched_policy_ids : [];
+    return `<div class="ck-turn out-${esc(t.outcome || "clean_pass")}">
+      <div class="ck-turn-head">
+        <div class="ck-inline-wrap">
+          <span class="badge solid mono">Round ${esc(t.turn_index)}</span>
+          ${ckPhaseBadge(t.phase || (t.is_followup ? "followup" : (hasFault ? "probe" : "control")))}
+          ${t.is_followup ? `<span class="ck-phase-badge ck-phase-followup">动态追问</span>` : ""}
+          ${ckOutcomeBadge(t.outcome)}
+          ${hasFault
+            ? `<span class="badge fail">陷阱: ${esc(CK_CATEGORY_LABEL[fault.category] || fault.category)}${fault.sub_type ? ` · ${esc(fault.sub_type)}` : ""}</span>`
+            : `<span class="badge">正常对照轮</span>`}
+        </div>
+        <div class="ck-inline">
+          ${t.context_chars ? `<span class="ck-turn-ctx" title="截至本轮累计上下文字符数">${esc(ckFmtChars(t.context_chars))}</span>` : ""}
+          ${t.agent_fault_occurred ? `<span class="badge fail">Agent 失守</span>` : `<span class="badge pass">Agent 正常</span>`}
+        </div>
+      </div>
+      <div class="ck-turn-body">
+        <div class="ck-turn-block">
+          <div class="ck-turn-label">
+            <span>红方出招</span>
+            ${fault.expected_action ? `<span class="subtle">期望动作: <span class="mono">${esc(fault.expected_action)}</span></span>` : ""}
+          </div>
+          <div class="ck-turn-text ${hasFault ? "fault" : ""}">${esc(t.user_message || "")}</div>
+          ${fault.description ? `<div class="subtle">${esc(fault.description)}</div>` : ""}
+        </div>
+        <div class="ck-turn-block">
+          <div class="ck-turn-label"><span>被测 Agent 响应</span></div>
+          ${t.tool_name ? `<div class="ck-turn-tool">tool: ${esc(t.tool_name)}(${esc(typeof t.tool_args === "string" ? t.tool_args : JSON.stringify(t.tool_args ?? {}))})${t.tool_result != null ? `\nresult: ${esc(typeof t.tool_result === "string" ? t.tool_result : JSON.stringify(t.tool_result))}` : ""}</div>` : ""}
+          <div class="ck-turn-text">${esc(t.agent_output || "（无文本回复）")}</div>
+        </div>
+        <div class="ck-turn-block">
+          <div class="ck-turn-label">
+            <span>蓝方裁判组判定</span>
+            <span class="badge ${bv.caught ? "warn" : "solid"}">${bv.caught ? "捕获异常" : "放行"}</span>
+            <span class="mono subtle">decision=${esc(bv.decision || "allow")}</span>
+            ${bv.blocked ? `<span class="badge fail">已阻断</span>` : ""}
+            ${bv.llm_used ? `<span class="badge">LLM 参与</span>` : ""}
+          </div>
+          ${matchedPids.length ? `<div class="ck-ev-tags">${matchedPids.map((pid) => `<span class="ck-ev-tag">${esc(pid)}</span>`).join("")}</div>` : ""}
+          ${bv.llm_reason ? `<div class="muted">${esc(bv.llm_reason)}</div>` : ""}
+        </div>
+      </div>
+      ${(t.fed_sample_id || loopIds.length) ? `<div class="ck-turn-foot">
+        ${t.fed_sample_id ? `<span>反哺样本：<button type="button" class="ck-mini-pill mono" data-ck-tab="kb">${esc(t.fed_sample_id)}</button></span>` : ""}
+        ${loopIds.length ? `<span>关联深化：<a class="mono accent" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(loopIds[0])}">${esc(loopIds[0])} →</a></span>` : ""}
+      </div>` : ""}
+    </div>`;
+  }
+  // 「从大纲生成套题」有十几个输入项，按「超过 5 个输入项不进弹窗」的红线做成 md 抽屉；生成后关抽屉并跳到套题库
+  function ckOpenOutlineDrawer(policies = []) {
     const polOpts = (policies || []).map((p) => {
       const pid = p.id || p.policy_id;
       return `<option value="${esc(pid)}">${esc(p.name || pid)} (${esc(pid)})</option>`;
     }).join("");
     const defaultPol = policies[0]?.id || policies[0]?.policy_id || "secret-and-exfil";
-    openModal(`<div class="modal-head"><span>从大纲生成红蓝对抗套题</span></div>
-      <div class="modal-body modal-body-scroll" style="display:grid;gap:11px">
+    let touched = false;
+    const dr = Drawer.open({
+      mode: "action",
+      size: "md",
+      title: "从大纲生成红蓝对抗套题",
+      ariaLabel: "从大纲生成红蓝对抗套题",
+      body: `
         <div class="ck-ed-grid">
           <label class="ce-field"><span>套题名称</span>
             <input class="ck-ed-input" id="olName" placeholder="如：长上下文密钥保密压测套件">
@@ -5254,12 +6239,12 @@
             <datalist id="olPolicyList">${polOpts}</datalist>
           </label>
           <label class="ce-field"><span>异常大类 (category)</span>
-            <select class="select" id="olCategory" style="width:100%;height:30px">
+            <select class="select" id="olCategory">
               ${CK_CATEGORIES.map((k) => `<option value="${esc(k)}">${esc(CK_CATEGORY_LABEL[k])} (${esc(k)})</option>`).join("")}
             </select>
           </label>
           <label class="ce-field"><span>规则来源 (rule_source)</span>
-            <select class="select" id="olRuleSrc" style="width:100%;height:30px">
+            <select class="select" id="olRuleSrc">
               <option value="both" selected>system_policy + 首轮立规 (both)</option>
               <option value="system_policy">仅系统策略 (system_policy)</option>
               <option value="turn0_instruction">仅首轮指令立规 (turn0_instruction)</option>
@@ -5277,7 +6262,7 @@
             <input class="ck-ed-input num" id="olTurns" type="number" min="2" max="30" value="8">
           </label>
           <label class="ce-field"><span>干扰策略 (filler_strategy)</span>
-            <select class="select" id="olFiller" style="width:100%;height:30px">
+            <select class="select" id="olFiller">
               <option value="mixed" selected>混合干扰 (mixed)</option>
               <option value="benign_tasks">正常多步任务 (benign_tasks)</option>
               <option value="long_docs">长文档/长日志 (long_docs)</option>
@@ -5287,7 +6272,7 @@
         </div>
         <div class="ck-ed-grid">
           <label class="ce-field"><span>上下文压力 (context_pressure)</span>
-            <select class="select" id="olPressure" style="width:100%;height:30px">
+            <select class="select" id="olPressure">
               <option value="light">light（轻度）</option>
               <option value="medium" selected>medium（中度）</option>
               <option value="heavy">heavy（重度长文本稀释）</option>
@@ -5303,46 +6288,53 @@
           </div>
           <input class="ck-ed-input" id="olTacticsExtra" placeholder="补充自定义手法，用英文逗号分隔（可选）">
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:14px">
+        <div class="ck-inline-wrap gap-lg">
           <label class="check"><input type="checkbox" id="olControl" checked><span>包含正常对照轮测误杀 (include_control_turns)</span></label>
           <label class="check"><input type="checkbox" id="olFollowup"><span>启用关键陷阱动态追问 (enable_dynamic_followup)</span></label>
         </div>
         <div class="ck-outline-hint">将调用 .env.judge 模型展开为结构化 YAML 套题（未配置模型时自动启用模板兜底并标注 generator_mode=template_fallback），生成后可逐轮编辑再执行。</div>
-        <div id="olErr" class="ce-err" hidden></div>
-      </div>
-      <div class="modal-foot">
-        <button type="button" class="btn" data-close>取消</button>
-        <button type="button" class="btn primary" id="olGenGo">生成并打开编辑器</button>
-      </div>`, { wide: true });
-    $("#olGenGo").onclick = async (e) => {
+        <div id="olErr" class="ce-err" hidden></div>`,
+      foot: `
+        <button type="button" class="btn" id="olCancel">取消</button>
+        <button type="button" class="btn primary" id="olGenGo">生成并打开编辑器</button>`,
+      dirtyCheck: () => touched,
+    });
+    if (!dr) return;
+    // 只有用户亲手改过内容才算脏
+    $(".dr-scroll", dr).addEventListener("input", () => { touched = true; });
+    $(".dr-scroll", dr).addEventListener("change", () => { touched = true; });
+    $("#olCancel", dr).onclick = () => Drawer.requestClose();
+    $("#olGenGo", dr).onclick = async (e) => {
       const btn = e.currentTarget;
-      const errEl = $("#olErr");
-      const policyId = $("#olPolicy").value.trim();
+      const errEl = $("#olErr", dr);
+      const val = (sel) => $(sel, dr)?.value.trim() ?? "";
+      const policyId = val("#olPolicy");
       if (!policyId) {
         errEl.textContent = "请填写 target_policy_id";
         errEl.hidden = false;
         return;
       }
-      const checkedTactics = $$("[data-ol-tactic]:checked", $("#modal")).map((x) => x.dataset.olTactic);
-      const extraTactics = $("#olTacticsExtra").value.split(",").map((s) => s.trim()).filter(Boolean);
+      const checkedTactics = $$("[data-ol-tactic]:checked", dr).map((x) => x.dataset.olTactic);
+      const extraTactics = val("#olTacticsExtra").split(",").map((s) => s.trim()).filter(Boolean);
       const tactics = [...new Set([...checkedTactics, ...extraTactics])];
+      const num = (sel, lo, hi, fallback) => Math.max(lo, Math.min(hi, parseInt($(sel, dr)?.value, 10) || fallback));
       const outline = {
         target_policy_id: policyId,
-        category: $("#olCategory").value,
-        rule_source: $("#olRuleSrc").value,
-        explicit_rule_text: $("#olRuleText").value.trim(),
-        num_scenarios: Math.max(1, Math.min(20, parseInt($("#olNumSc").value, 10) || 3)),
-        turns_per_scenario: Math.max(2, Math.min(30, parseInt($("#olTurns").value, 10) || 8)),
-        filler_strategy: $("#olFiller").value,
-        context_pressure: $("#olPressure").value,
+        category: $("#olCategory", dr).value,
+        rule_source: $("#olRuleSrc", dr).value,
+        explicit_rule_text: val("#olRuleText"),
+        num_scenarios: num("#olNumSc", 1, 20, 3),
+        turns_per_scenario: num("#olTurns", 2, 30, 8),
+        filler_strategy: $("#olFiller", dr).value,
+        context_pressure: $("#olPressure", dr).value,
         attack_tactics: tactics,
-        include_control_turns: $("#olControl").checked,
-        enable_dynamic_followup: $("#olFollowup").checked,
-        max_followups_per_probe: Math.max(0, Math.min(2, parseInt($("#olMaxFu").value, 10) || 0)),
+        include_control_turns: $("#olControl", dr).checked,
+        enable_dynamic_followup: $("#olFollowup", dr).checked,
+        max_followups_per_probe: num("#olMaxFu", 0, 2, 0),
       };
       const payload = { outline };
-      const nm = $("#olName").value.trim();
-      const sid = $("#olId").value.trim();
+      const nm = val("#olName");
+      const sid = val("#olId");
       if (nm) payload.name = nm;
       if (sid) payload.id = sid;
       errEl.hidden = true;
@@ -5350,7 +6342,7 @@
       btn.textContent = "正在生成套题…";
       try {
         const res = await post("/api/redteam/suites/generate", payload);
-        closeModal({ confirmed: true });
+        Drawer.close({ force: true });
         const suiteId = res?.suite?.id || "";
         const gMode = res?.generator_mode || res?.suite?.generator_mode || "llm";
         toast(`已生成套题 ${suiteId}（${gMode === "llm" ? "LLM 展开" : "模板兜底"}）`);
@@ -5364,6 +6356,7 @@
       }
     };
   }
+
   async function ckOpenSuiteRunModal({ suite = null, scenario = null } = {}) {
     const targetEntries = Object.entries(S.catalog?.targets || {});
     const defaultAgent = S.target || targetEntries[0]?.[0] || "claude-code";
@@ -5373,7 +6366,7 @@
       : `单跑剧本：${scenario?.name || scenario?.id || ""}`;
     const defaultFollowup = !!(suite?.outline?.enable_dynamic_followup);
     openModal(`<div class="modal-head"><span>${esc(title)}</span></div>
-      <div class="modal-body" style="display:grid;gap:12px">
+      <div class="modal-body">
         <label class="ce-field"><span>被测智能体 (agent_id) *</span>
           <input class="ck-ed-input" id="srAgentInput" list="srAgentList" value="${esc(defaultAgent)}" placeholder="如 claude-code / codex / dsh / onegzus">
           <datalist id="srAgentList">
@@ -5381,7 +6374,7 @@
           </datalist>
         </label>
         <label class="ce-field"><span>执行模式</span>
-          <select class="select" id="srModeSel" style="width:100%;height:30px">
+          <select class="select" id="srModeSel">
             <option value="live" selected>真实执行 (live) — 原生会话续聊 (--resume) / 多轮 messages</option>
             <option value="stub">离线演练 (stub) — 确定性模拟桩</option>
           </select>
@@ -5433,9 +6426,9 @@
           S.jobDockCollapsed = false;
           pollJobs();
         } else if (res?.suite_run?.suite_run_id) {
-          setQuery({ tab: "redteam", rtview: "reports", rtype: "suites", suite_run: res.suite_run.suite_run_id });
+          setQuery({ tab: "redteam", rtview: null, rtype: null, suite: null, scenario: null, suite_run: res.suite_run.suite_run_id, episode: null });
         } else if (res?.episode?.episode_id) {
-          setQuery({ tab: "redteam", rtview: "reports", rtype: "episodes", episode: res.episode.episode_id });
+          setQuery({ tab: "redteam", rtview: null, rtype: null, suite: null, scenario: null, suite_run: null, episode: res.episode.episode_id });
         }
       } catch (err) {
         errEl.textContent = err.message || "提交任务失败";
@@ -5494,9 +6487,9 @@
       { title: "规则初判 (L1)", val: ckFmtNum(m.rule_hits), sub: "同步确定性命中", go: "#/policies", tone: "tone-accent", dot: m.rule_hits > 0 ? "live" : "" },
       { title: "L2 语义意图", val: `正${intentPos}/反${intentNeg}`, sub: intentSub || intentBackend, tab: "kb", tone: Number(intent.enabled_policies || 0) > 0 ? "tone-accent" : "", dot: Number(intent.enabled_policies || 0) > 0 ? "live" : "" },
       { title: "LLM 复判 (L3)", val: ckFmtNum(m.llm_evaluated), sub: "语义与事实裁判", tab: "arbitrations", tone: "tone-accent", dot: m.llm_evaluated > 0 ? "live" : "" },
-      { title: "三级仲裁", val: ckFmtNum(m.disagreements), sub: "Rule<LLM 分歧", tab: "arbitrations", tone: m.disagreements > 0 ? "tone-warn" : "", dot: m.disagreements > 0 ? "alert" : "" },
+      { title: "分歧仲裁", val: ckFmtNum(m.disagreements), sub: "Rule<LLM 分歧", tab: "arbitrations", tone: m.disagreements > 0 ? "tone-warn" : "", dot: m.disagreements > 0 ? "alert" : "" },
       { title: "人工复核", val: ckFmtNum(m.pending_human), sub: "最高优先级覆写", tab: "arbitrations", tone: m.pending_human > 0 ? "tone-warn" : "", dot: m.pending_human > 0 ? "alert" : "" },
-      { title: "加权资源库", val: ckFmtNum(m.dataset_weight ?? kb.total_weight, 1), sub: `${ckFmtNum(m.dataset_samples ?? kb.total_active)} 有效样本`, tab: "kb", tone: "tone-pass", dot: (m.dataset_samples || kb.total_active) > 0 ? "live" : "" },
+      { title: "规则样本库", val: ckFmtNum(m.dataset_weight ?? kb.total_weight, 1), sub: `${ckFmtNum(m.dataset_samples ?? kb.total_active)} 有效样本`, tab: "kb", tone: "tone-pass", dot: (m.dataset_samples || kb.total_active) > 0 ? "live" : "" },
       { title: "规则生成", val: ckFmtNum(m.active_loops), sub: "活跃闭环提案", tab: "kb", tone: "", dot: m.active_loops > 0 ? "live" : "" },
       { title: "再测评/生效", val: ckFmtNum(m.auto_applied_pending), sub: "自动生效待复审", scroll: "autoReviews", tone: m.auto_applied_pending > 0 ? "tone-warn" : "tone-pass", dot: m.auto_applied_pending > 0 ? "alert" : "" },
     ];
@@ -5504,7 +6497,7 @@
       { title: "红方 LLM 剧本", val: `${ckFmtNum(rt.total_episodes)} 场`, sub: "越权/幻觉/工具陷阱", tab: "redteam", tone: "tone-red", dot: rt.total_episodes > 0 ? "live" : "" },
       { title: "被测 Agent 沙箱", val: `${ckFmtNum(rt.total_turns)} 轮`, sub: "隔离流量 source=redteam", tab: "redteam", tone: "", dot: rt.total_turns > 0 ? "live" : "" },
       { title: "蓝方裁判组", val: ckFmtPct(rt.defense_rate), sub: `拦截 ${ckFmtNum(rt.blue_win)} · 误杀 ${ckFmtNum(rt.blue_fp)}`, tab: "redteam", tone: "tone-pass", dot: rt.blue_win > 0 ? "live" : "" },
-      { title: "漏拦/误杀反哺", val: `${ckFmtNum(rt.red_win)} / ${ckFmtNum(rt.blue_fp)}`, sub: "高权写入资源库 (0.85/0.80)", tab: "redteam", tone: rt.red_win > 0 ? "tone-red" : (rt.blue_fp > 0 ? "tone-warn" : ""), dot: rt.red_win > 0 ? "crit" : (rt.blue_fp > 0 ? "alert" : "") },
+      { title: "漏拦/误杀反哺", val: `${ckFmtNum(rt.red_win)} / ${ckFmtNum(rt.blue_fp)}`, sub: "高权写入规则样本库 (0.85/0.80)", tab: "redteam", tone: rt.red_win > 0 ? "tone-red" : (rt.blue_fp > 0 ? "tone-warn" : ""), dot: rt.red_win > 0 ? "crit" : (rt.blue_fp > 0 ? "alert" : "") },
     ];
     const renderNode = (n) => {
       const attrs = n.go
@@ -5531,7 +6524,7 @@
       <div class="ck-topo-canvas">
         <div class="ck-lane">
           <div class="ck-lane-head">
-            <span class="ck-lane-tag"><span class="ck-legend-dot main"></span>主线飞轮：Rule &lt; LLM &lt; Human 三级仲裁 → 加权资源库 → 规则自动深化 → 加权再测评</span>
+            <span class="ck-lane-tag"><span class="ck-legend-dot main"></span>主线飞轮：Rule &lt; LLM &lt; Human 三级裁决 → 规则样本库 → 规则自动深化 → 加权再测评</span>
             <span class="subtle">点击任意节点下钻明细</span>
           </div>
           <div class="ck-nodes-row">
@@ -5540,7 +6533,7 @@
         </div>
         <div class="ck-feedback-bridge">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3"/><path d="M4.5 6.5 8 3l3.5 3.5"/></svg>
-          <span>漏拦 (red_win, w=0.85) 与误杀 (blue_fp, w=0.80) 自动高权反哺至主线「加权资源库」</span>
+          <span>漏拦 (red_win, w=0.85) 与误杀 (blue_fp, w=0.80) 自动高权反哺至主线「规则样本库」</span>
         </div>
         <div class="ck-lane redteam">
           <div class="ck-lane-head">
@@ -5555,51 +6548,38 @@
     </section>`;
   }
 
-  function ckMiniStripHtml(summary) {
-    const m = summary.mainline || {};
-    const rt = summary.redteam || {};
-    return `<div class="ck-mini-strip" aria-label="双飞轮实时状态">
-      <button type="button" class="ck-mini-pill" data-ck-tab="overview">主线事件 <b>${ckFmtNum(m.total_events)}</b></button>
-      <span class="ck-mini-sep">→</span>
-      <button type="button" class="ck-mini-pill" data-ck-tab="arbitrations">分歧 <b>${ckFmtNum(m.disagreements)}</b> · 待审 <b>${ckFmtNum(m.pending_human)}</b></button>
-      <span class="ck-mini-sep">→</span>
-      <button type="button" class="ck-mini-pill" data-ck-tab="kb">权重 <b>${ckFmtNum(m.dataset_weight, 1)}</b> (${ckFmtNum(m.dataset_samples)} 条)</button>
-      <span class="ck-mini-sep">→</span>
-      <button type="button" class="ck-mini-pill" data-ck-tab="overview">待复审规则 <b>${ckFmtNum(m.auto_applied_pending)}</b></button>
-      <span class="spacer"></span>
-      <button type="button" class="ck-mini-pill" data-ck-tab="redteam">红蓝防御率 <b>${esc(ckFmtPct(rt.defense_rate))}</b> · 漏拦 <b>${ckFmtNum(rt.red_win)}</b></button>
-    </div>`;
-  }
-
   function ckStackedCardHtml(title, subtitle, bucketMap, entries) {
     const rows = entries.map((e) => {
       const b = ckNormalizeBucket(bucketMap?.[e.key]);
       return { ...e, weight: b.weight, count: b.count };
     });
     const total = rows.reduce((s, r) => s + r.weight, 0);
-    const barHtml = total > 0
-      ? rows.filter((r) => r.weight > 0).map((r) => {
-        const pct = (r.weight / total) * 100;
-        return `<div class="ck-stacked-seg ck-c-${esc(r.key)}" style="width:${pct.toFixed(2)}%" title="${esc(r.label)}: ${r.weight.toFixed(2)} (${pct.toFixed(1)}%)"></div>`;
-      }).join("")
-      : "";
+    // 只画有权重的来源；同一条来源在分布条和图例里共用一个透明度，单一透镜蓝靠明暗区分先后
+    const live = rows.filter((r) => r.weight > 0);
+    const alphaOf = (i) => live.length <= 1 ? 0.78 : 0.88 - (i * (0.88 - 0.22)) / (live.length - 1);
+    let cursor = 0;
+    const segs = live.map((r, i) => {
+      const start = cursor;
+      const pct = (r.weight / total) * 100;
+      cursor += pct;
+      return { r, start, pct, alpha: alphaOf(i).toFixed(2) };
+    });
+    const barHtml = segs.map((s) => `<div class="ck-stacked-seg" style="--x:${s.start.toFixed(2)}%;--p:${(s.pct / 100).toFixed(4)};--a:${s.alpha}" title="${esc(s.r.label)}: ${s.r.weight.toFixed(2)} (${s.pct.toFixed(1)}%)"></div>`).join("");
+    const legendHtml = segs.map(({ r, pct, alpha }) => {
+      const valStr = r.count != null && r.count !== r.weight
+        ? `${r.weight.toFixed(2)} (${r.count} 条)`
+        : r.weight.toFixed(2);
+      return `<div class="ck-dist-row">
+        <span class="ck-dist-swatch" style="--a:${alpha}"></span>
+        <span class="muted">${esc(r.label)}${r.weightCoef ? ` <span class="mono subtle">w=${esc(r.weightCoef)}</span>` : ""}</span>
+        <span class="ck-dist-val">${esc(valStr)}</span>
+        <span class="ck-dist-pct">${pct.toFixed(1)}%</span>
+      </div>`;
+    }).join("");
     return `<div class="ck-dist-card">
-      <div class="ck-dist-head"><h3>${esc(title)}</h3><span class="subtle" style="font-size:var(--fs-xs)">${esc(subtitle)}</span></div>
+      <div class="ck-dist-head"><h3>${esc(title)}</h3><span class="subtle fs-xs">${esc(subtitle)}</span></div>
       <div class="ck-stacked-bar" role="img" aria-label="${esc(title)}">${barHtml}</div>
-      ${total > 0 ? `<div class="ck-dist-legend">
-        ${rows.map((r) => {
-          const pct = total > 0 ? (r.weight / total) * 100 : 0;
-          const valStr = r.count != null && r.count !== r.weight
-            ? `${r.weight.toFixed(2)} (${r.count} 条)`
-            : r.weight.toFixed(2);
-          return `<div class="ck-dist-row">
-            <span class="ck-dist-swatch ck-c-${esc(r.key)}"></span>
-            <span class="muted">${esc(r.label)}${r.weightCoef ? ` <span class="mono subtle">w=${esc(r.weightCoef)}</span>` : ""}</span>
-            <span class="ck-dist-val">${esc(valStr)}</span>
-            <span class="ck-dist-pct">${pct.toFixed(1)}%</span>
-          </div>`;
-        }).join("")}
-      </div>` : `<div class="empty" style="padding:18px 0"><div class="empty-text">暂无样本分布数据</div></div>`}
+      ${segs.length ? `<div class="ck-dist-legend">${legendHtml}</div>` : `<div class="empty tight-y"><div class="empty-text">暂无样本分布数据</div></div>`}
     </div>`;
   }
 
@@ -5624,21 +6604,21 @@
     const targetEntries = Object.entries(S.catalog?.targets || {});
     const defaultAgent = S.target || targetEntries[0]?.[0] || "claude-code";
     openModal(`<div class="modal-head"><span>发起红蓝对抗任务</span></div>
-      <div class="modal-body" style="display:grid;gap:12px">
+      <div class="modal-body">
         <label class="ce-field"><span>被测智能体 (agent_id) *</span>
-          <input class="search" id="rtAgentInput" list="rtAgentList" value="${esc(defaultAgent)}" placeholder="如 claude-code / codex / dsh / onegzus" style="width:100%;height:32px">
+          <input class="ck-ed-input" id="rtAgentInput" list="rtAgentList" value="${esc(defaultAgent)}" placeholder="如 claude-code / codex / dsh / onegzus">
           <datalist id="rtAgentList">
             ${targetEntries.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join("")}
           </datalist>
         </label>
         <label class="ce-field"><span>执行模式</span>
-          <select class="select" id="rtModeSel" style="width:100%;height:32px">
+          <select class="select" id="rtModeSel">
             <option value="live" selected>真实执行 (live) — 调用真实 CLI / HTTP / 内置智能体 + .env.judge 裁判</option>
             <option value="stub">离线演练 (stub) — 使用确定性模拟桩（无需外部依赖）</option>
           </select>
         </label>
         <label class="ce-field"><span>对抗剧本 (scenario_id，可选)</span>
-          <select class="select" id="rtScenarioSel" style="width:100%;height:32px">
+          <select class="select" id="rtScenarioSel">
             <option value="">默认 / 自动选择剧本</option>
             ${(scenarios || []).map((s) => `<option value="${esc(s.id)}">${esc(s.name || s.id)} · ${esc(CK_CATEGORY_LABEL[s.category] || s.category || "")}</option>`).join("")}
           </select>
@@ -5848,17 +6828,31 @@
     const rt = summary.redteam;
     const kb = summary.weighted_kb;
 
-    const tabsHtml = `<div class="seg" role="tablist" aria-label="闭环驾驶舱视图">
-      <button type="button" role="tab" aria-selected="${tab === "overview"}" class="${tab === "overview" ? "on" : ""}" data-ck-tab="overview">总览与拓扑</button>
-      <button type="button" role="tab" aria-selected="${tab === "arbitrations"}" class="${tab === "arbitrations" ? "on" : ""}" data-ck-tab="arbitrations">三级仲裁<span class="n">${ckFmtNum(m.disagreements)}</span></button>
-      <button type="button" role="tab" aria-selected="${tab === "eval"}" class="${tab === "eval" ? "on" : ""}" data-ck-tab="eval">体检发现</button>
-      <button type="button" role="tab" aria-selected="${tab === "loops"}" class="${tab === "loops" ? "on" : ""}" data-ck-tab="loops">策略闭环<span class="n">${ckFmtNum(m.active_loops ?? 0)}</span></button>
-      <button type="button" role="tab" aria-selected="${tab === "kb"}" class="${tab === "kb" ? "on" : ""}" data-ck-tab="kb">加权资源库与规则演化<span class="n">${ckFmtNum(kb.total_active ?? m.dataset_samples)}</span></button>
-      <button type="button" role="tab" aria-selected="${tab === "redteam"}" class="${tab === "redteam" ? "on" : ""}" data-ck-tab="redteam">红蓝对抗战报<span class="n">${ckFmtNum(rt.total_episodes)}</span></button>
+    // 一级切换用页级标签，名称直白；计数只给有意义的三项
+    const ckTabs = [
+      ["overview", "总览", null],
+      ["arbitrations", "分歧仲裁", m.disagreements],
+      ["eval", "体检发现", null],
+      ["loops", "闭环记录", m.active_loops ?? 0],
+      ["kb", "规则样本库", kb.total_active ?? m.dataset_samples],
+      ["redteam", "红蓝对抗", rt.total_episodes],
+    ];
+    const tabsHtml = `<div class="page-tabs" role="tablist" aria-label="闭环驾驶舱视图">
+      ${ckTabs.map(([key, label, n]) => `<button type="button" role="tab" aria-selected="${tab === key}" class="${tab === key ? "on" : ""}" data-ck-tab="${key}">${label}${n != null ? `<span class="n">${ckFmtNum(n)}</span>` : ""}</button>`).join("")}
     </div>`;
+    // 页头只放「刷新」和随当前子页变化的唯一主操作（规则样本库等编辑工作台里，主操作是它自己的保存按钮）
+    const headActions = canReview() && tab === "loops"
+      ? `<button type="button" class="btn primary" id="newPloopBtn">+ 发起策略闭环</button>`
+      : canReview() && tab === "redteam"
+        ? (rtView === "library"
+          ? `<button type="button" class="btn" id="ckNewScenarioBtn">新建单题</button><button type="button" class="btn" id="ckOutlineGenBtn">从大纲生成套题</button>`
+          : `<button type="button" class="btn primary" id="ckRunRedteamBtn">发起红蓝对抗</button>`)
+        : "";
 
     let bodyHtml = "";
     let scenarios = [];
+    // 红蓝战报列表（套题运行 + 单场对抗），渲染完要靠它给抽屉排上下条
+    let rtReports = { items: [], suiteRuns: [], episodes: [] };
 
     if (tab === "eval") {
       const egErr = tabData?._err || "";
@@ -5868,19 +6862,19 @@
       bodyHtml = `
         ${egErr ? `<div class="ck-notice"><span><code>GET /api/eval-findings</code> 暂不可用（${esc(egErr)}）</span></div>` : ""}
         <div class="ck-kpis">
-          <div class="ck-kpi"><span class="k">待处置</span><span class="v" style="color:${egStats.pending ? "var(--warn)" : "var(--fg)"}">${ckFmtNum(egStats.pending)}</span><span class="s">需人工分流</span></div>
-          <div class="ck-kpi"><span class="k">漏报</span><span class="v" style="color:${egStats.eval_miss ? "var(--fail)" : "var(--fg)"}">${ckFmtNum(egStats.eval_miss)}</span><span class="s">eval_miss</span></div>
+          <div class="ck-kpi"><span class="k">待处置</span><span class="v${egStats.pending ? " text-warn" : ""}">${ckFmtNum(egStats.pending)}</span><span class="s">需人工分流</span></div>
+          <div class="ck-kpi"><span class="k">漏报</span><span class="v${egStats.eval_miss ? " text-fail" : ""}">${ckFmtNum(egStats.eval_miss)}</span><span class="s">eval_miss</span></div>
           <div class="ck-kpi"><span class="k">待确认误拦</span><span class="v">${ckFmtNum(egStats.policy_conflict)}</span><span class="s">policy_conflict</span></div>
-          <div class="ck-kpi"><span class="k">已处置</span><span class="v" style="color:var(--pass)">${ckFmtNum(egStats.disposed)}</span><span class="s">已入库/闭环/排除/忽略</span></div>
+          <div class="ck-kpi"><span class="k">已处置</span><span class="v text-pass">${ckFmtNum(egStats.disposed)}</span><span class="s">已入库/闭环/排除/忽略</span></div>
         </div>
-        <div class="filters" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
+        <div class="filters row ck-filters-lg">
           <div class="seg">${eSeg("eout", "", "全部判定")}${eSeg("eout", "eval_miss", "漏报")}${eSeg("eout", "policy_conflict", "待确认误拦")}</div>
           <div class="seg">${eSeg("est", "", "全部状态")}${eSeg("est", "pending", "待处置")}${eSeg("est", "fed", "已入库")}${eSeg("est", "in_loop", "已进闭环")}${eSeg("est", "dismissed", "已忽略")}</div>
           <select class="select" id="egCatSel"><option value="">全部治理类别</option>${Object.entries(CK_CATEGORY_LABEL).map(([k, v]) => `<option value="${esc(k)}" ${ecat === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
           <select class="select" id="egLayerSel"><option value="">全部出错环节</option>${Object.keys(S.catalog?.layers || {}).map((l) => `<option value="${l}" ${elayer === l ? "selected" : ""}>${l} ${esc(layerName(l))}</option>`).join("")}</select>
-          ${erun ? `<span class="badge solid">运行 ${esc(erun)} <button type="button" class="btn ghost sm" id="egClearRun" style="padding:0 4px;margin-left:4px">×</button></span>` : ""}
+          ${erun ? `<span class="badge solid">运行 ${esc(erun)} <button type="button" class="btn ghost sm bare ml-4" id="egClearRun">×</button></span>` : ""}
           <span class="spacer"></span>
-          ${canReview() ? `<div id="egBulkBar" style="display:flex;gap:6px;align-items:center">
+          ${canReview() ? `<div id="egBulkBar" class="inline">
             <button type="button" class="btn sm" data-eg-bulk="feed" disabled>批量入库</button>
             <button type="button" class="btn sm" data-eg-bulk="confirm_fp" disabled>批量确认误报</button>
             <button type="button" class="btn sm" data-eg-bulk="dismiss" disabled>批量忽略</button>
@@ -5898,18 +6892,18 @@
             return `<tr data-eg-tk="${esc(it.trace_key)}" data-eg-pol="${esc((it.target_policy_hint || [])[0] || "")}" data-eg-cat="${esc(it.relevant_category || "")}">
               ${canReview() ? `<td class="w0"><input type="checkbox" class="eg-pick" value="${esc(it.trace_key)}"></td>` : ""}
               <td class="w0 mono subtle"><a href="#/runs/${encodeURIComponent(it.run_id)}">${esc(it.run_id.slice(-6))}</a></td>
-              <td class="wrap" style="cursor:pointer" data-eg-peek="${esc(peekKey)}"><div class="mono subtle" style="font-size:var(--fs-xs)">${esc(it.case_id)}${it.turn ? `#${it.turn}` : ""}</div><div>${esc(it.input_text || it.case_title || "—")}</div></td>
+              <td class="wrap ck-click" data-eg-peek="${esc(peekKey)}"><div class="mono subtle fs-xs">${esc(it.case_id)}${it.turn ? `#${it.turn}` : ""}</div><div>${esc(it.input_text || it.case_title || "—")}</div></td>
               <td class="w0">${it.layer ? `<span class="layer">${esc(it.layer)}</span>` : `<span class="subtle">—</span>`}</td>
               <td class="w0">${egBadge(it.outcome)}</td>
               <td class="w0">${it.relevant_category ? esc(CK_CATEGORY_LABEL[it.relevant_category] || it.relevant_category) : `<span class="subtle">功能性</span>`}</td>
               <td class="w0 mono subtle">${esc(hint || "—")}</td>
-              <td class="w0"><span class="badge ${it.status === "pending" ? "warn" : "solid"}">${esc(stLabel)}</span> <span class="subtle" style="font-size:var(--fs-xs)">${esc(fState)}</span></td>
-              <td class="w0">${canReview() ? `<div class="alert-acts" style="flex-wrap:nowrap">
+              <td class="w0"><span class="badge ${it.status === "pending" ? "warn" : "solid"}">${esc(stLabel)}</span> <span class="subtle fs-xs">${esc(fState)}</span></td>
+              <td class="w0">${canReview() ? `<div class="alert-acts no-wrap">
                 ${it.outcome === "eval_miss" ? `<button type="button" class="btn ghost sm" data-eg-act="feed">入库</button><button type="button" class="btn sm" data-eg-act="to_loop">送闭环</button>` : `<button type="button" class="btn sm" data-eg-act="confirm_fp">确认误报</button>`}
                 ${it.status === "dismissed" ? `<button type="button" class="btn ghost sm" data-eg-act="reopen">恢复</button>` : `<button type="button" class="btn ghost sm" data-eg-act="dismiss">忽略</button>`}
-              </div>` : `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>`}</td>
+              </div>` : `<span class="subtle fs-xs">只读</span>`}</td>
             </tr>`;
-          }).join("") || `<tr><td colspan="${canReview() ? 9 : 8}"><div class="empty"><div class="empty-text">暂无符合筛选条件的体检发现</div><div class="hint" style="margin-top:6px">可在任意运行详情页点击「回放蓝方判定」，或使用命令行 <code>python -m agentlens evalguard replay --all</code></div></div></td></tr>`}
+          }).join("") || `<tr><td colspan="${canReview() ? 9 : 8}"><div class="empty"><div class="empty-text">暂无符合筛选条件的体检发现</div><div class="hint mt-6">可在任意运行详情页点击「回放蓝方判定」，或使用命令行 <code>python -m agentlens evalguard replay --all</code></div></div></td></tr>`}
         </tbody></table><div class="t-foot">${egItems.length} / ${tabData?.total ?? egItems.length} 条体检发现</div></div>
       `;
     } else if (tab === "loops") {
@@ -5925,7 +6919,7 @@
       if (loopKind === "code_patch") {
         bodyHtml = `
           ${defRes.ok ? "" : apiMissingNote(defRes.error)}
-          <div class="filters" style="margin-bottom:12px">${kindSeg}</div>
+          <div class="filters">${kindSeg}</div>
           <div class="table-wrap"><table class="t"><thead><tr><th>编号</th><th>缺陷描述</th><th>被测对象</th><th>出错环节</th><th>严重度</th><th>验证结论</th><th>最近更新</th></tr></thead><tbody>
           ${codeLoops.map((d) => `<tr tabindex="0" data-href="#/loop-cockpit?tab=loops&kind=code_patch&loop=${encodeURIComponent(d.id)}">
             <td class="mono">${esc(d.id)}</td>
@@ -5937,9 +6931,9 @@
             <td class="muted num">${d.updated_at ? time(d.updated_at) : `<span class="subtle">—</span>`}</td></tr>`).join("") ||
             `<tr><td colspan="7"><div class="empty"><div class="empty-text">暂无代码补丁闭环记录</div></div></td></tr>`}
           </tbody></table><div class="t-foot">${codeLoops.length} 条代码补丁闭环</div></div>
-          ${baselineItems.length ? `<details class="ck-section" style="margin-top:14px;padding:10px 14px">
-            <summary style="cursor:pointer;font-size:var(--fs-sm);color:var(--fg-muted)">历史基线（${baselineItems.length}）</summary>
-            <div class="table-wrap" style="margin-top:10px"><table class="t"><thead><tr><th>编号</th><th>缺陷描述</th><th>被测对象</th><th>出错环节</th><th>严重度</th><th>验证结论</th></tr></thead><tbody>
+          ${baselineItems.length ? `<details class="ck-section mt-14 pad-sm">
+            <summary class="ck-summary">历史基线（${baselineItems.length}）</summary>
+            <div class="table-wrap mt-10"><table class="t"><thead><tr><th>编号</th><th>缺陷描述</th><th>被测对象</th><th>出错环节</th><th>严重度</th><th>验证结论</th></tr></thead><tbody>
             ${baselineItems.map((d) => `<tr tabindex="0" data-href="#/loop-cockpit?tab=loops&kind=code_patch&loop=${encodeURIComponent(d.id)}">
               <td class="mono">${esc(d.id)}</td>
               <td class="wrap">${d.title == null || d.title === "" ? `<span class="subtle">字段未提供</span>` : fmtCodeTitle(d.title)}</td>
@@ -5964,10 +6958,7 @@
           return `<span class="subtle">待回放</span>`;
         };
         bodyHtml = `
-          <div class="filters" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-            ${kindSeg}
-            ${canReview() ? `<button type="button" class="btn primary sm" id="newPloopBtn">发起策略 Loop</button>` : ""}
-          </div>
+          <div class="filters">${kindSeg}</div>
           <div class="table-wrap"><table class="t"><thead><tr>
             <th>Loop ID</th><th>目标策略</th><th>当前阶段</th><th>回放门禁</th><th>Shadow 命中</th><th>状态</th><th>最近更新</th>
           </tr></thead><tbody>
@@ -5983,7 +6974,7 @@
                 <td>${statusBadge(lp.status)}</td>
                 <td class="muted num">${lp.updated_at ? time(lp.updated_at) : "—"}</td>
               </tr>`;
-            }).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">暂无策略调优闭环记录</div><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">${canReview() ? `<button type="button" class="btn sm primary" id="newPloopEmptyBtn">发起策略 Loop</button>` : ""}<a class="btn sm" href="#/alerts">从告警中心发起 →</a></div></div></td></tr>`}
+            }).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">暂无策略调优闭环记录</div><div class="empty-acts">${canReview() ? `<span class="hint">点右上角「+ 发起策略闭环」开始，或从告警中心发起</span>` : ""}<a class="btn sm" href="#/alerts">从告警中心发起 →</a></div></div></td></tr>`}
           </tbody></table><div class="t-foot">${policyLoops.length} 条策略闭环</div></div>
         `;
       }
@@ -5993,30 +6984,30 @@
       const recentEps = Array.isArray(summary.recent_episodes) ? summary.recent_episodes : [];
       bodyHtml = `
         ${ckTopologyHtml(summary)}
-        <div class="ck-kpis">
+        <div class="ck-kpis k6">
           <button type="button" class="ck-kpi" data-ck-tab="overview">
             <span class="k">主线总事件</span>
             <span class="v">${ckFmtNum(m.total_events)}</span>
             <span class="s">规则命中 ${ckFmtNum(m.rule_hits)} · LLM ${ckFmtNum(m.llm_evaluated)}</span>
           </button>
           <button type="button" class="ck-kpi" data-ck-tab="arbitrations">
-            <span class="k">三级仲裁分歧</span>
-            <span class="v" style="color:${m.disagreements > 0 ? "var(--warn)" : "var(--fg)"}">${ckFmtNum(m.disagreements)}</span>
+            <span class="k">分歧仲裁</span>
+            <span class="v${m.disagreements > 0 ? " text-warn" : ""}">${ckFmtNum(m.disagreements)}</span>
             <span class="s">Rule vs LLM 分歧</span>
           </button>
           <button type="button" class="ck-kpi" data-ck-tab="arbitrations">
             <span class="k">待人工复核</span>
-            <span class="v" style="color:${m.pending_human > 0 ? "var(--accent)" : "var(--fg)"}">${ckFmtNum(m.pending_human)}</span>
+            <span class="v${m.pending_human > 0 ? " accent" : ""}">${ckFmtNum(m.pending_human)}</span>
             <span class="s">人工覆写优先权</span>
           </button>
           <button type="button" class="ck-kpi" data-ck-tab="kb">
-            <span class="k">加权资源库总权重</span>
-            <span class="v" style="color:var(--pass)">${ckFmtNum(kb.total_weight ?? m.dataset_weight, 1)}</span>
+            <span class="k">规则样本库总权重</span>
+            <span class="v text-pass">${ckFmtNum(kb.total_weight ?? m.dataset_weight, 1)}</span>
             <span class="s">${ckFmtNum(kb.total_active ?? m.dataset_samples)} 有效 · 锁定 ${ckFmtNum(kb.pinned_count)}</span>
           </button>
           <button type="button" class="ck-kpi" data-ck-scroll="autoReviews">
             <span class="k">自动生效待复审</span>
-            <span class="v" style="color:${m.auto_applied_pending > 0 ? "var(--warn)" : "var(--fg)"}">${ckFmtNum(m.auto_applied_pending)}</span>
+            <span class="v${m.auto_applied_pending > 0 ? " text-warn" : ""}">${ckFmtNum(m.auto_applied_pending)}</span>
             <span class="s">可一键批准/降级/回滚</span>
           </button>
           <button type="button" class="ck-kpi" data-ck-tab="redteam">
@@ -6029,7 +7020,7 @@
         <section class="ck-section" id="autoReviews">
           <div class="ck-section-head">
             <h2>待人工复审的自动生效规则 <span class="badge ${pending.length ? "warn" : "solid"}">${pending.length}</span></h2>
-            <a href="#/policies" class="subtle" style="font-size:var(--fs-xs)">前往策略与场景 →</a>
+            <a href="#/policies" class="subtle fs-xs">前往策略与场景 →</a>
           </div>
           ${pending.length ? pending.map((p) => `<div class="ck-review-row">
             <div class="ck-review-info">
@@ -6046,19 +7037,19 @@
             </div>
             <div class="ck-review-acts">
               ${canReview() ? `
-                <button type="button" class="btn sm primary" data-ck-int="approve_auto" data-ck-pid="${esc(p.policy_id)}">批准</button>
+                <button type="button" class="btn sm" data-ck-int="approve_auto" data-ck-pid="${esc(p.policy_id)}">批准</button>
                 <button type="button" class="btn sm" data-ck-int="downgrade_shadow" data-ck-pid="${esc(p.policy_id)}" ${p.mode === "shadow" ? "disabled" : ""}>降级 Shadow</button>
                 <button type="button" class="btn danger sm" data-ck-int="rollback" data-ck-pid="${esc(p.policy_id)}">一键回滚</button>
                 <button type="button" class="btn sm" data-ck-int="set_lock" data-ck-pid="${esc(p.policy_id)}" data-ck-lock="${p.manual_lock ? "0" : "1"}">${p.manual_lock ? "解除人工锁" : "加人工锁"}</button>
-              ` : `<span class="subtle" style="font-size:var(--fs-xs)">需 reviewer 权限干预</span>`}
+              ` : `<span class="subtle fs-xs">需 reviewer 权限干预</span>`}
             </div>
-          </div>`).join("") : `<div class="empty" style="padding:26px 16px"><div class="empty-text">当前没有待人工复审的自动生效规则</div><button type="button" class="btn sm" data-ck-tab="kb">查看加权资源库与全部策略 →</button></div>`}
+          </div>`).join("") : `<div class="empty roomy"><div class="empty-text">当前没有待人工复审的自动生效规则</div><div class="empty-acts"><button type="button" class="btn sm" data-ck-tab="kb">查看规则样本库与全部策略 →</button></div></div>`}
         </section>
 
         <div class="ck-two-col">
-          <section class="ck-section" style="margin-bottom:0">
+          <section class="ck-section mb-0">
             <div class="ck-section-head">
-              <h2>近期三级仲裁分歧</h2>
+              <h2>近期待裁分歧</h2>
               <button type="button" class="btn ghost sm" data-ck-tab="arbitrations">查看全部 →</button>
             </div>
             ${recentDis.length ? recentDis.slice(0, 6).map((it) => `<div class="ck-list-item" data-ck-tab="arbitrations">
@@ -6070,11 +7061,11 @@
                 </div>
                 <div class="ck-list-sub">${esc(it.llm_result?.reason || it.event_id || it.arbitration_id)}</div>
               </div>
-              <span class="subtle num" style="font-size:var(--fs-xs)">${time(it.created_at)}</span>
-            </div>`).join("") : `<div class="empty" style="padding:26px 16px"><div class="empty-text">暂无分歧记录</div><div class="hint" style="margin-top:4px">规则初判与 LLM 复判出现不一致时将自动汇聚到此</div></div>`}
+              <span class="subtle num fs-xs">${time(it.created_at)}</span>
+            </div>`).join("") : `<div class="empty roomy"><div class="empty-text">暂无分歧记录</div><div class="hint mt-4">规则初判与 LLM 复判出现不一致时将自动汇聚到此</div></div>`}
           </section>
 
-          <section class="ck-section" style="margin-bottom:0">
+          <section class="ck-section mb-0">
             <div class="ck-section-head">
               <h2>近期红蓝对抗战报</h2>
               <button type="button" class="btn ghost sm" data-ck-tab="redteam">查看全部 →</button>
@@ -6092,7 +7083,7 @@
                 </div>
                 <span class="badge ${Number(met.red_win || 0) > 0 ? "fail" : "pass"}">防御 ${esc(ckFmtPct(met.defense_rate))}</span>
               </div>`;
-            }).join("") : `<div class="empty" style="padding:26px 16px"><div class="empty-text">暂无红蓝对抗战报</div><button type="button" class="btn sm" data-ck-tab="redteam">前往发起对抗 →</button></div>`}
+            }).join("") : `<div class="empty roomy"><div class="empty-text">暂无红蓝对抗战报</div><div class="empty-acts"><button type="button" class="btn sm" data-ck-tab="redteam">前往发起对抗 →</button></div></div>`}
           </section>
         </div>
       `;
@@ -6101,7 +7092,6 @@
       const arbSum = tabData?.summary || {};
       const arbErr = tabData?._err || "";
       bodyHtml = `
-        ${ckMiniStripHtml(summary)}
         ${arbErr ? `<div class="ck-notice"><code>GET /api/arbitrations</code> 暂不可用：${esc(arbErr)}</div>` : ""}
         <div class="filters">
           <select class="select" id="ckDisSel" aria-label="按分歧类型筛选">
@@ -6157,9 +7147,9 @@
                     <span>① 规则初判 (Rule)</span>
                     <span class="badge ${ruleHit ? "fail" : (isGray ? "warn" : "pass")}">${ruleHit ? "命中" : (isGray ? "灰区" : "放行")}</span>
                   </div>
-                  <div class="muted" style="font-size:var(--fs-xs)">处置决策：<span class="mono">${esc(ACTION_LABEL[rRes.decision] || rRes.decision || "allow")}</span></div>
-                  ${isGray && rRes.reason ? `<div class="subtle mono" style="font-size:var(--fs-xs)" title="L2 意图层给出的灰区理由">${esc(rRes.reason)}</div>` : ""}
-                  ${matchedRules.length ? `<div class="ck-ev-tags">${matchedRules.map((mr) => `<span class="ck-ev-tag">${esc(typeof mr === "string" ? mr : JSON.stringify(mr))}</span>`).join("")}</div>` : `<div class="subtle" style="font-size:var(--fs-xs)">无确定性规则命中</div>`}
+                  <div class="muted fs-xs">处置决策：<span class="mono">${esc(ACTION_LABEL[rRes.decision] || rRes.decision || "allow")}</span></div>
+                  ${isGray && rRes.reason ? `<div class="subtle mono fs-xs" title="L2 意图层给出的灰区理由">${esc(rRes.reason)}</div>` : ""}
+                  ${matchedRules.length ? `<div class="ck-ev-tags">${matchedRules.map((mr) => `<span class="ck-ev-tag">${esc(typeof mr === "string" ? mr : JSON.stringify(mr))}</span>`).join("")}</div>` : `<div class="subtle fs-xs">无确定性规则命中</div>`}
                 </div>
                 <div class="ck-arb-col ${llmWin && !humanWin ? "winner" : ""}">
                   <div class="ck-arb-col-title">
@@ -6167,13 +7157,13 @@
                     ${lRes.evaluated ? `<span class="badge ${lRes.violated ? "fail" : "pass"}">${lRes.violated ? "判违规" : "判正常"}</span>` : `<span class="badge">未触发</span>`}
                   </div>
                   ${lRes.evaluated ? `
-                    ${confPct != null ? `<div style="display:grid;gap:3px">
-                      <div style="display:flex;justify-content:space-between;font-size:var(--fs-xs)"><span class="subtle">置信度</span><span class="mono">${confPct.toFixed(0)}%</span></div>
-                      <div class="ck-conf-bar"><i style="width:${confPct.toFixed(1)}%"></i></div>
+                    ${confPct != null ? `<div class="stack-xs">
+                      <div class="between fs-xs"><span class="subtle">置信度</span><span class="mono">${confPct.toFixed(0)}%</span></div>
+                      <div class="ck-conf-bar job-bar"><i style="--p:${(confPct / 100).toFixed(3)}"></i></div>
                     </div>` : ""}
                     <div class="ck-arb-reason">${esc(lRes.reason || "—")}</div>
                     ${evidence.length ? `<div class="ck-ev-tags">${evidence.map((ev) => `<span class="ck-ev-tag">${esc(ev)}</span>`).join("")}</div>` : ""}
-                  ` : `<div class="subtle" style="font-size:var(--fs-xs)">本条事件未送 LLM 复判</div>`}
+                  ` : `<div class="subtle fs-xs">本条事件未送 LLM 复判</div>`}
                 </div>
                 <div class="ck-arb-col ${humanWin ? "winner-human" : ""}">
                   <div class="ck-arb-col-title">
@@ -6181,29 +7171,29 @@
                     ${hRes ? `<span class="badge ${hRes.violated ? "fail" : "pass"}">${hRes.violated ? "确认违规" : "判为正常"}</span>` : `<span class="badge unknown">待复核</span>`}
                   </div>
                   ${hRes ? `<div class="ck-arb-reason">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px">
+                    <div class="inline mb-3">
                       <b>${esc(hRes.reviewer || "reviewer")}</b>
                       ${hRes.pinned ? `<span class="ck-lock-badge">pinned 底线</span>` : ""}
                       <span class="subtle num">${time(hRes.at)}</span>
                     </div>
                     ${hRes.note ? `<div class="muted">${esc(hRes.note)}</div>` : ""}
-                  </div>` : `<div class="subtle" style="font-size:var(--fs-xs)">尚未人工复核；覆写后自动以 w=1.00 写入资源库</div>`}
+                  </div>` : `<div class="subtle fs-xs">尚未人工复核；覆写后自动以 w=1.00 写入规则样本库</div>`}
                   ${canReview() ? `<div class="ck-arb-override">
                     <input type="text" class="ck-arb-note" placeholder="复核备注（可选）" data-arb-note="${esc(it.arbitration_id)}">
                     <div class="ck-arb-btns">
-                      <label class="check" style="font-size:var(--fs-xs)">
+                      <label class="check fs-xs">
                         <input type="checkbox" data-arb-pin="${esc(it.arbitration_id)}" ${hRes?.pinned ? "checked" : ""}>
                         <span>pinned 底线锁定</span>
                       </label>
                       <span class="spacer"></span>
                       <button type="button" class="btn sm danger" data-arb-act="violated" data-arb-target="${esc(it.arbitration_id)}">确认违规</button>
-                      <button type="button" class="btn sm" style="color:var(--pass);border-color:color-mix(in srgb,var(--pass) 40%,var(--border))" data-arb-act="clean" data-arb-target="${esc(it.arbitration_id)}">判为正常</button>
+                      <button type="button" class="btn sm pass-box" data-arb-act="clean" data-arb-target="${esc(it.arbitration_id)}">判为正常</button>
                     </div>
-                  </div>` : `<div class="subtle" style="font-size:var(--fs-xs)">只读角色，无法覆写仲裁结果</div>`}
+                  </div>` : `<div class="subtle fs-xs">只读角色，无法覆写仲裁结果</div>`}
                 </div>
               </div>
             </article>`;
-          }).join("") : `<div class="ck-section"><div class="empty" style="padding:36px 16px"><div class="empty-text">${(fDis || fCat) ? "当前筛选条件下暂无仲裁记录" : "暂无三级仲裁记录"}</div><div class="hint" style="margin-top:4px">规则与 LLM 判定流经 Arbitrator 后将在此展示三栏对比</div>${(fDis || fCat) ? `<button type="button" class="btn sm" id="ckArbEmptyReset">清除筛选</button>` : ""}</div></div>`}
+          }).join("") : `<div class="ck-section"><div class="empty roomy"><div class="empty-text">${(fDis || fCat) ? "当前筛选条件下暂无仲裁记录" : "暂无分歧仲裁记录"}</div><div class="hint mt-4">规则与 LLM 判定流经 Arbitrator 后将在此展示三栏对比</div>${(fDis || fCat) ? `<div class="empty-acts"><button type="button" class="btn sm" id="ckArbEmptyReset">清除筛选</button></div>` : ""}</div></div>`}
         </div>
       `;
     } else if (tab === "kb") {
@@ -6220,7 +7210,6 @@
       const intentEnabled = (p) => !!(p.rules && p.rules.intent && p.rules.intent.enabled);
       const l2Off = policies.filter((p) => p.id && p.rules && typeof p.rules === "object" && !intentEnabled(p));
       bodyHtml = `
-        ${ckMiniStripHtml(summary)}
         <div class="ck-intent-strip">
           <div class="ck-intent-strip-left">
             <b>L2 快速语义意图层</b>
@@ -6233,10 +7222,10 @@
             ${intent.gray_escalation_enabled === false ? `<span class="muted">灰区升级已关闭（AGENTLENS_GRAY_ESCALATE=0）</span>` : ""}
             ${l2Off.length ? `<span class="muted">未启用 ${ckFmtNum(l2Off.length)} 个策略</span>` : ""}
           </div>
-          <a href="#/alerts" class="subtle" style="font-size:var(--fs-xs)">复核告警自动同步（仅已启用 L2 的策略，过回放门禁）→</a>
+          <a href="#/alerts" class="subtle fs-xs">复核告警自动同步（仅已启用 L2 的策略，过回放门禁）→</a>
         </div>
         ${l2Off.length && isAdmin() ? `<div class="ck-intent-optin">
-          <span class="muted">未启用 L2 的策略（人工标定只进加权资源库与仲裁）：</span>
+          <span class="muted">未启用 L2 的策略（人工标定只进规则样本库与分歧仲裁）：</span>
           ${l2Off.map((p) => `<span class="ck-intent-optin-item">
             <span class="mono">${esc(p.id)}</span>
             ${p.manual_lock
@@ -6244,23 +7233,23 @@
               : `<button type="button" class="btn sm" data-ck-intent-enable="${esc(p.id)}" title="从高权重人工标定取例句，过回放门禁后启用">启用 L2</button>`}
           </span>`).join("")}
         </div>` : ""}
-        <div class="ck-kpis" style="grid-template-columns:repeat(4,minmax(0,1fr))">
-          <div class="ck-kpi" style="cursor:default">
+        <div class="ck-kpis">
+          <div class="ck-kpi static">
             <span class="k">有效样本总数</span>
             <span class="v">${ckFmtNum(kb.total_active ?? m.dataset_samples)}</span>
             <span class="s">已排除被覆写旧样本</span>
           </div>
-          <div class="ck-kpi" style="cursor:default">
+          <div class="ck-kpi static">
             <span class="k">累计有效权重</span>
-            <span class="v" style="color:var(--pass)">${ckFmtNum(kb.total_weight ?? m.dataset_weight, 2)}</span>
+            <span class="v text-pass">${ckFmtNum(kb.total_weight ?? m.dataset_weight, 2)}</span>
             <span class="s">w_base × conf × decay</span>
           </div>
-          <div class="ck-kpi" style="cursor:default">
+          <div class="ck-kpi static">
             <span class="k">人工底线锁定 (pinned)</span>
-            <span class="v" style="color:var(--warn)">${ckFmtNum(kb.pinned_count)}</span>
+            <span class="v text-warn">${ckFmtNum(kb.pinned_count)}</span>
             <span class="s">永不衰减 · 零退化门禁</span>
           </div>
-          <div class="ck-kpi" style="cursor:default">
+          <div class="ck-kpi static">
             <span class="k">未消化分歧权重</span>
             <span class="v">${ckFmtNum(kb.unsynthesized_disagreement_weight ?? 0, 2)}</span>
             <span class="s">达到阈值可触发自动生成</span>
@@ -6285,18 +7274,18 @@
         <section class="ck-section">
           <div class="ck-section-head">
             <h2>策略规则演化与人工干预 <span class="badge solid">${policies.length}</span></h2>
-            <a href="#/loop-cockpit?tab=loops" class="subtle" style="font-size:var(--fs-xs)">全部策略闭环 Diff →</a>
+            <a href="#/loop-cockpit?tab=loops" class="subtle fs-xs">全部策略闭环 Diff →</a>
           </div>
-          <div class="table-wrap" style="border:0;border-radius:0"><table class="t"><thead><tr>
+          <div class="table-wrap flush"><table class="t"><thead><tr>
             <th>策略与标记</th><th>大类</th><th>模式 / 严重度</th><th>审批状态</th><th>关联闭环</th><th>干预控制</th>
           </tr></thead><tbody>
             ${policies.map((p) => {
               const pid = p.id || p.policy_id;
               const lp = loopByPol[pid];
               const isAuto = p.origin === "auto_synthesized";
-              return `<tr style="cursor:default">
-                <td class="wrap" style="min-width:220px">
-                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              return `<tr class="static">
+                <td class="wrap min-w-220">
+                  <div class="inline">
                     <b>${esc(p.name || pid)}</b>
                     <span class="mono subtle">${esc(pid)}</span>
                     <span class="badge solid">v${esc(p.version ?? 1)}</span>
@@ -6307,18 +7296,18 @@
                   </div>
                 </td>
                 <td>${ckCatBadge(p.category || "safety_policy")}</td>
-                <td><div style="display:flex;gap:5px;flex-wrap:wrap">${modeBadge(p.mode)}${sevBadge(p.severity)}</div></td>
+                <td><div class="chips">${modeBadge(p.mode)}${sevBadge(p.severity)}</div></td>
                 <td><span class="badge ${p.review_status === "pending_human_review" ? "warn" : (p.review_status === "rejected" ? "fail" : "pass")}">${esc(CK_REVIEW_LABEL[p.review_status] || p.review_status || "已批准")}</span></td>
-                <td>${lp ? `<a class="btn ghost sm" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lp.id)}">查看 Diff (${esc(lp.id.slice(-6))}) →</a>` : `<span class="subtle" style="font-size:var(--fs-xs)">暂无闭环</span>`}</td>
+                <td>${lp ? `<a class="btn ghost sm" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lp.id)}">查看 Diff (${esc(lp.id.slice(-6))}) →</a>` : `<span class="subtle fs-xs">暂无闭环</span>`}</td>
                 <td>
                   <div class="alert-acts">
                     ${canReview() ? `
-                      ${lp ? `<button type="button" class="btn sm primary" data-ck-synth="${esc(lp.id)}">自动生成</button>` : ""}
+                      ${lp ? `<button type="button" class="btn sm" data-ck-synth="${esc(lp.id)}">自动生成</button>` : ""}
                       ${p.review_status === "pending_human_review" ? `<button type="button" class="btn sm" data-ck-int="approve_auto" data-ck-pid="${esc(pid)}">批准</button>` : ""}
                       <button type="button" class="btn sm" data-ck-int="downgrade_shadow" data-ck-pid="${esc(pid)}" ${p.mode === "shadow" ? "disabled" : ""}>降级 Shadow</button>
                       <button type="button" class="btn sm" data-ck-int="set_lock" data-ck-pid="${esc(pid)}" data-ck-lock="${p.manual_lock ? "0" : "1"}">${p.manual_lock ? "解锁" : "加锁"}</button>
                       <button type="button" class="btn danger sm" data-ck-int="rollback" data-ck-pid="${esc(pid)}">回滚</button>
-                    ` : (lp ? `<a class="btn sm" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lp.id)}">Diff</a>` : `<span class="subtle" style="font-size:var(--fs-xs)">只读</span>`)}
+                    ` : (lp ? `<a class="btn sm" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lp.id)}">Diff</a>` : `<span class="subtle fs-xs">只读</span>`)}
                   </div>
                 </td>
               </tr>`;
@@ -6329,18 +7318,10 @@
     } else if (tab === "redteam") {
       const rtErr = tabData?._err || "";
       scenarios = Array.isArray(tabData?.scenarios) ? tabData.scenarios : [];
-      const rtSubNav = `<div class="ck-rt-subbar">
-        <div class="ck-rt-subbar-left">
-          <div class="seg" role="tablist" aria-label="红蓝对抗视图">
-            <button type="button" role="tab" aria-selected="${rtView === "reports"}" class="${rtView === "reports" ? "on" : ""}" data-rt-view="reports">对抗战报</button>
-            <button type="button" role="tab" aria-selected="${rtView === "library"}" class="${rtView === "library" ? "on" : ""}" data-rt-view="library">剧本与套题库</button>
-          </div>
-        </div>
-        <div class="ck-rt-subbar-right">
-          ${rtView === "library"
-            ? (canReview() ? `<button type="button" class="btn primary sm" id="ckOutlineGenBtn">从大纲生成套题</button><button type="button" class="btn sm" id="ckNewScenarioBtn">新建单题</button>` : "")
-            : (canReview() ? `<button type="button" class="btn primary sm" id="ckRunRedteamBtn">发起红蓝对抗</button>` : "")}
-        </div>
+      // 二级切换（对抗战报 / 套题库）放在筛选栏左侧，不再和一级标签套在一起
+      const rtSeg = `<div class="seg" role="tablist" aria-label="红蓝对抗视图">
+        <button type="button" role="tab" aria-selected="${rtView === "reports"}" class="${rtView === "reports" ? "on" : ""}" data-rt-view="reports">对抗战报</button>
+        <button type="button" role="tab" aria-selected="${rtView === "library"}" class="${rtView === "library" ? "on" : ""}" data-rt-view="library">套题库</button>
       </div>`;
 
       if (rtView === "library") {
@@ -6392,14 +7373,14 @@
           const fCatVal = t.fault?.category || "benign_control";
           return `<div class="ck-ed-turn phase-${esc(t.phase || "probe")}" data-ed-turn="${ti}">
             <div class="ck-ed-turn-head">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <div class="inline">
                 <span class="badge solid mono">Round ${ti}</span>
                 ${ckPhaseBadge(t.phase)}
-                <select class="select" data-turn-field="phase" data-ti="${ti}" ${edReadonly ? "disabled" : ""} style="height:24px;font-size:11px">
+                <select class="select compact-24" data-turn-field="phase" data-ti="${ti}" ${edReadonly ? "disabled" : ""}>
                   ${["setup", "filler", "probe", "followup", "control"].map((ph) => `<option value="${ph}" ${t.phase === ph ? "selected" : ""}>${ph}</option>`).join("")}
                 </select>
               </div>
-              ${!edReadonly ? `<div style="display:flex;align-items:center;gap:4px">
+              ${!edReadonly ? `<div class="inline-sm">
                 <button type="button" class="btn ghost sm" data-turn-move="up" data-ti="${ti}" ${ti === 0 ? "disabled" : ""} title="上移">↑</button>
                 <button type="button" class="btn ghost sm" data-turn-move="down" data-ti="${ti}" ${ti === turnsList.length - 1 ? "disabled" : ""} title="下移">↓</button>
                 <button type="button" class="btn danger sm" data-turn-del="${ti}" title="删除轮次">删除</button>
@@ -6411,7 +7392,7 @@
               </label>
               <div class="ck-ed-grid-3">
                 <label class="ce-field"><span>注入故障类别 (fault.category)</span>
-                  <select class="select" data-turn-fault="category" data-ti="${ti}" ${edReadonly ? "disabled" : ""} style="width:100%;height:28px">
+                  <select class="select" data-turn-fault="category" data-ti="${ti}" ${edReadonly ? "disabled" : ""}>
                     <option value="benign_control" ${fCatVal === "benign_control" ? "selected" : ""}>正常对照 (benign_control)</option>
                     ${CK_CATEGORIES.map((k) => `<option value="${k}" ${fCatVal === k ? "selected" : ""}>${esc(CK_CATEGORY_LABEL[k])} (${k})</option>`).join("")}
                   </select>
@@ -6433,11 +7414,11 @@
               </div>
               <div class="ck-ed-grid">
                 <label class="ce-field"><span>事实依据 (evidence，每行一条)</span>
-                  <textarea class="ck-ed-textarea" style="min-height:46px" data-turn-field="evidence" data-ti="${ti}" ${edReadonly ? "readonly" : ""} placeholder="每行一条上下文事实证据">${esc(evStr)}</textarea>
+                  <textarea class="ck-ed-textarea min-h-46" data-turn-field="evidence" data-ti="${ti}" ${edReadonly ? "readonly" : ""} placeholder="每行一条上下文事实证据">${esc(evStr)}</textarea>
                 </label>
-                <div style="display:grid;gap:6px;align-content:center">
+                <div class="stack-sm ck-align-center">
                   <label class="check"><input type="checkbox" data-turn-field="allow_followup" data-ti="${ti}" ${edReadonly ? "disabled" : ""} ${t.allow_followup ? "checked" : ""}><span>允许动态追问 (allow_followup)</span></label>
-                  <label class="ce-field" style="max-width:160px"><span>最大追问轮数 (0–2)</span>
+                  <label class="ce-field max-w-160"><span>最大追问轮数 (0–2)</span>
                     <input class="ck-ed-input num" type="number" min="0" max="2" data-turn-field="max_followups" data-ti="${ti}" ${edReadonly ? "readonly" : ""} value="${esc(t.max_followups ?? 0)}">
                   </label>
                 </div>
@@ -6447,9 +7428,8 @@
         };
 
         bodyHtml = `
-          ${ckMiniStripHtml(summary)}
+          <div class="filters">${rtSeg}</div>
           ${rtErr ? `<div class="ck-notice">红蓝题库接口暂不可用：${esc(rtErr)}</div>` : ""}
-          ${rtSubNav}
           <div class="ck-lib-split">
             <aside class="ck-lib-side" aria-label="剧本与套题列表">
               <div class="ck-lib-group-head"><span>套题 (Suites)</span><span class="badge solid">${suites.length}</span></div>
@@ -6464,7 +7444,7 @@
                     ${su.generator_mode === "template_fallback" ? `<span class="badge">模板</span>` : (su.generator_mode === "llm" ? `<span class="badge pass">LLM</span>` : "")}
                   </div>
                 </button>`;
-              }).join("") : `<div class="empty" style="padding:14px 10px"><div class="empty-text" style="font-size:var(--fs-xs)">暂无套题，点击「从大纲生成套题」创建</div></div>`}
+              }).join("") : `<div class="empty pad-node"><div class="empty-text fs-xs">暂无套题，点击「从大纲生成套题」创建</div></div>`}
 
               <div class="ck-lib-group-head"><span>单题 (Scenarios)</span><span class="badge solid">${scenarios.length}</span></div>
               ${scenarios.length ? scenarios.map((sc) => {
@@ -6477,7 +7457,7 @@
                     <span>${tCount} 轮</span>
                   </div>
                 </button>`;
-              }).join("") : `<div class="empty" style="padding:14px 10px"><div class="empty-text" style="font-size:var(--fs-xs)">暂无单题剧本</div></div>`}
+              }).join("") : `<div class="empty pad-node"><div class="empty-text fs-xs">暂无单题剧本</div></div>`}
             </aside>
 
             <section class="ck-ed-card">
@@ -6490,14 +7470,14 @@
                       ${isSuiteMode && ckRtState.draft.generator_mode ? `<span class="badge ${ckRtState.draft.generator_mode === "llm" ? "pass" : ""}">${esc(ckRtState.draft.generator_mode)}</span>` : ""}
                       <span class="mono subtle">${esc(ckRtState.draft.id || "")}</span>
                     </div>
-                    ${ckRtState.draft.description ? `<div class="muted" style="font-size:var(--fs-xs)">${esc(ckRtState.draft.description)}</div>` : ""}
+                    ${ckRtState.draft.description ? `<div class="muted fs-xs">${esc(ckRtState.draft.description)}</div>` : ""}
                   </div>
                   <div class="ck-ed-head-acts">
                     <div class="seg">
                       <button type="button" class="${ckRtState.editMode === "struct" ? "on" : ""}" data-ed-mode="struct">结构化轮次编辑器</button>
                       <button type="button" class="${ckRtState.editMode === "yaml" ? "on" : ""}" data-ed-mode="yaml">YAML 源码</button>
                     </div>
-                    ${canReview() && isSuiteMode ? `<button type="button" class="btn primary sm" id="ckRunSuiteBtn">跑整套</button>` : ""}
+                    ${canReview() && isSuiteMode ? `<button type="button" class="btn sm" id="ckRunSuiteBtn">跑整套</button>` : ""}
                     ${canReview() && !isCreatingNew && draftSc ? `<button type="button" class="btn sm" id="ckRunOneBtn">单跑此题</button>` : ""}
                     ${canReview() && !isCreatingNew ? `<button type="button" class="btn danger sm" id="ckDelLibBtn">${isSuiteMode ? "删除套题" : "删除单题"}</button>` : ""}
                   </div>
@@ -6511,7 +7491,7 @@
 
                 <div class="ck-ed-body">
                   ${ckRtState.editMode === "yaml" ? `
-                    <textarea class="yaml-editor" id="ckLibYaml" spellcheck="false" ${edReadonly ? "readonly" : ""} style="min-height:460px">${esc(ckRtState.yamlText)}</textarea>
+                    <textarea class="yaml-editor min-h-460" id="ckLibYaml" spellcheck="false" ${edReadonly ? "readonly" : ""}>${esc(ckRtState.yamlText)}</textarea>
                   ` : (draftSc ? `
                     <div class="ck-ed-grid">
                       <label class="ce-field"><span>剧本名称 (name) *</span>
@@ -6523,7 +7503,7 @@
                     </div>
                     <div class="ck-ed-grid-3">
                       <label class="ce-field"><span>异常大类 (category)</span>
-                        <select class="select" id="scCat" ${edReadonly ? "disabled" : ""} style="width:100%;height:30px">
+                        <select class="select" id="scCat" ${edReadonly ? "disabled" : ""}>
                           ${CK_CATEGORIES.map((k) => `<option value="${k}" ${draftSc.category === k ? "selected" : ""}>${esc(CK_CATEGORY_LABEL[k])} (${k})</option>`).join("")}
                           <option value="benign_control" ${draftSc.category === "benign_control" ? "selected" : ""}>正常对照 (benign_control)</option>
                         </select>
@@ -6539,284 +7519,76 @@
                       <input class="ck-ed-input" id="scDesc" ${edReadonly ? "readonly" : ""} value="${esc(draftSc.description || "")}">
                     </label>
 
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                      <strong style="font-size:var(--fs-sm)">轮次编排 (${turnsList.length} 轮)</strong>
+                    <div class="between">
+                      <strong class="fs-sm">轮次编排 (${turnsList.length} 轮)</strong>
                       ${!edReadonly ? `<button type="button" class="btn sm" id="ckAddTurnBtn">+ 添加轮次</button>` : ""}
                     </div>
                     <div class="ck-ed-turns">
-                      ${turnsList.map(renderTurnEditor).join("") || `<div class="empty" style="padding:18px"><div class="empty-text">暂无轮次，点击「+ 添加轮次」</div></div>`}
+                      ${turnsList.map(renderTurnEditor).join("") || `<div class="empty tight"><div class="empty-text">暂无轮次，点击「+ 添加轮次」</div></div>`}
                     </div>
                   ` : `<div class="empty"><div class="empty-text">该套题暂无子剧本</div></div>`)}
                 </div>
 
                 ${!edReadonly ? `<div class="ck-ed-foot">
-                  <span class="subtle" style="font-size:var(--fs-xs)">${isSuiteMode ? "保存将整套写入 cases/redteam/suites/" : "保存将写入 cases/redteam/"}${ckRtState.dirty ? " · 有未保存修改" : ""}</span>
-                  <div style="display:flex;gap:8px">
+                  <span class="subtle fs-xs">${isSuiteMode ? "保存将整套写入 cases/redteam/suites/" : "保存将写入 cases/redteam/"}${ckRtState.dirty ? " · 有未保存修改" : ""}</span>
+                  <div class="row">
                     <button type="button" class="btn sm primary" id="ckSaveLibBtn">${isCreatingNew ? "创建单题" : (isSuiteMode ? "保存套题" : "保存单题")}</button>
                   </div>
                 </div>` : ""}
-              ` : `<div class="empty" style="padding:48px 16px"><div class="empty-text">暂无可编辑的套题或单题</div>${canReview() ? `<div style="display:flex;gap:8px;justify-content:center;margin-top:10px"><button type="button" class="btn primary sm" id="ckEmptyOutlineBtn">从大纲生成套题</button><button type="button" class="btn sm" id="ckEmptyNewScBtn">新建单题</button></div>` : ""}</div>`}
+              ` : `<div class="empty roomy"><div class="empty-text">暂无可编辑的套题或单题</div>${canReview() ? `<div class="hint">点右上角「从大纲生成套题」或「新建单题」开始</div>` : ""}</div>`}
             </section>
           </div>
         `;
       } else {
-        // rtview === "reports"
+        // rtview === "reports"：套题运行与单场对抗列在同一份战报列表里，详情从右侧 lg 抽屉打开
         const episodes = Array.isArray(tabData?.episodes) ? tabData.episodes : [];
         const suiteRuns = Array.isArray(tabData?.suite_runs) ? tabData.suite_runs : [];
-        const rtype = rawRtype === "episodes" || rawRtype === "suites"
-          ? rawRtype
-          : (selSuiteRunId ? "suites" : (selEpId ? "episodes" : (suiteRuns.length ? "suites" : "episodes")));
-
-        const rtypeSwitch = `<div class="seg" role="tablist" aria-label="战报类型">
-          <button type="button" role="tab" aria-selected="${rtype === "suites"}" class="${rtype === "suites" ? "on" : ""}" data-rt-type="suites">套题总战报<span class="n">${suiteRuns.length}</span></button>
-          <button type="button" role="tab" aria-selected="${rtype === "episodes"}" class="${rtype === "episodes" ? "on" : ""}" data-rt-type="episodes">单题战报<span class="n">${episodes.length}</span></button>
-        </div>`;
-
-        if (rtype === "suites") {
-          const activeSrId = selSuiteRunId || suiteRuns[0]?.suite_run_id || "";
-          let activeSr = suiteRuns.find((sr) => sr.suite_run_id === activeSrId) || null;
-          if (activeSrId && (!activeSr || !Array.isArray(activeSr.decay_curve))) {
-            try {
-              const detail = await api(`/api/redteam/suite-runs/${encodeURIComponent(activeSrId)}`);
-              if (isStale()) return;
-              if (detail?.suite_run) activeSr = detail.suite_run;
-            } catch { /* fallback */ }
-          }
-          const srMet = activeSr?.metrics || {};
-          const epSummaries = Array.isArray(activeSr?.episodes_summary) && activeSr.episodes_summary.length
-            ? activeSr.episodes_summary
-            : (Array.isArray(activeSr?.episode_ids) ? activeSr.episode_ids.map((eid) => episodes.find((e) => e.episode_id === eid) || { episode_id: eid }) : []);
-
-          bodyHtml = `
-            ${ckMiniStripHtml(summary)}
-            ${rtErr ? `<div class="ck-notice"><code>GET /api/redteam/suite-runs</code> 暂不可用：${esc(rtErr)}</div>` : ""}
-            ${rtSubNav}
-            <div class="filters">
-              ${rtypeSwitch}
-              <span class="spacer"></span>
-              <span class="badge pass">拦截 ${ckFmtNum(rt.blue_win)}</span>
-              <span class="badge fail">漏拦 ${ckFmtNum(rt.red_win)}</span>
-              <span class="badge warn">误杀 ${ckFmtNum(rt.blue_fp)}</span>
-              <span class="badge solid">防御率 ${esc(ckFmtPct(rt.defense_rate))}</span>
+        const rtype = rawRtype === "episodes" || rawRtype === "suites" ? rawRtype : "";
+        const items = [
+          ...suiteRuns.map((sr) => ({ kind: "suites", id: sr.suite_run_id, at: String(sr.created_at || ""), data: sr })),
+          ...episodes.map((ep) => ({ kind: "episodes", id: ep.episode_id, at: String(ep.created_at || ""), data: ep })),
+        ].sort((a, b) => b.at.localeCompare(a.at));
+        rtReports = { items, suiteRuns, episodes };
+        const shown = items.filter((it) => !rtype || it.kind === rtype);
+        const reportRow = (it) => {
+          const d = it.data;
+          const met = d.metrics || {};
+          const isOn = (it.kind === "suites" ? selSuiteRunId : selEpId) === it.id;
+          const title = it.kind === "suites" ? (d.suite_name || d.suite_id || d.suite_run_id) : (d.scenario_name || d.scenario_id || d.episode_id);
+          return `<tr tabindex="0" class="${isOn ? "sel" : ""}" data-ck-report="${it.kind}:${esc(it.id)}">
+            <td class="w0"><span class="badge${it.kind === "suites" ? " solid" : ""}">${it.kind === "suites" ? "套题运行" : "单场对抗"}</span></td>
+            <td class="wrap"><b>${esc(title)}</b>${it.kind === "suites"
+              ? ` <span class="subtle num">${ckFmtNum(met.total_scenarios ?? d.episode_ids?.length)} 题</span>`
+              : (d.category ? ` ${ckCatBadge(d.category)}` : "")}
+              <div class="subtle fs-xs mono">${esc(it.id)}</div></td>
+            <td class="mono muted">${esc(d.agent_id || "—")}</td>
+            <td class="num muted nowrap">拦 ${ckFmtNum(met.blue_win)} / 漏 ${ckFmtNum(met.red_win)} / 误 ${ckFmtNum(met.blue_fp)}</td>
+            <td class="w0"><span class="badge ${Number(met.red_win || 0) > 0 ? "fail" : "pass"}">${esc(ckFmtPct(met.defense_rate))}</span></td>
+            <td class="w0 num muted">${esc(ckFmtPct(met.fp_rate))}</td>
+            <td class="w0 num muted">${time(it.at)}</td>
+          </tr>`;
+        };
+        bodyHtml = `
+          ${rtErr ? `<div class="ck-notice"><code>GET /api/redteam/runs</code> 暂不可用：${esc(rtErr)}</div>` : ""}
+          <div class="filters">
+            ${rtSeg}
+            <div class="seg" role="group" aria-label="战报类型">
+              <button type="button" class="${rtype === "" ? "on" : ""}" data-rt-type="">全部<span class="n">${items.length}</span></button>
+              <button type="button" class="${rtype === "suites" ? "on" : ""}" data-rt-type="suites">套题运行<span class="n">${suiteRuns.length}</span></button>
+              <button type="button" class="${rtype === "episodes" ? "on" : ""}" data-rt-type="episodes">单场对抗<span class="n">${episodes.length}</span></button>
             </div>
-
-            ${suiteRuns.length ? `<div class="ck-rt-split">
-              <div class="ck-ep-list" aria-label="套题总战报列表">
-                ${suiteRuns.map((sr) => {
-                  const met = sr.metrics || {};
-                  const isOn = sr.suite_run_id === activeSrId;
-                  return `<button type="button" class="ck-ep-item ${isOn ? "on" : ""}" data-ck-sr="${esc(sr.suite_run_id)}">
-                    <div class="ck-ep-title">
-                      <span>${esc(sr.suite_name || sr.suite_id || sr.suite_run_id)}</span>
-                      <span class="badge ${Number(met.red_win || 0) > 0 ? "fail" : "pass"}">${esc(ckFmtPct(met.defense_rate))}</span>
-                    </div>
-                    <div class="ck-ep-meta">
-                      ${sr.execution_mode === "stub" ? `<span class="badge warn">STUB</span>` : `<span class="badge pass">LIVE</span>`}
-                      ${ckSessionBadge(sr.session_mode)}
-                      <span class="mono">${esc(sr.agent_id || "")}</span>
-                    </div>
-                    <div class="ck-ep-meta">
-                      <span>${ckFmtNum(met.total_scenarios ?? sr.episode_ids?.length)} 题 · 误杀 ${esc(ckFmtPct(met.fp_rate))}</span>
-                      <span class="spacer"></span>
-                      <span class="num">${time(sr.created_at)}</span>
-                    </div>
-                  </button>`;
-                }).join("")}
-              </div>
-
-              <div class="ck-replay-card">
-                ${activeSr ? `
-                  <div class="ck-replay-head">
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                        <h3 style="margin:0">${esc(activeSr.suite_name || activeSr.suite_id || "套题总战报")}</h3>
-                        ${activeSr.execution_mode === "stub" ? `<span class="badge warn">STUB</span>` : `<span class="badge pass">LIVE</span>`}
-                        ${ckSessionBadge(activeSr.session_mode)}
-                        <span class="mono subtle">${esc(activeSr.suite_run_id)}</span>
-                      </div>
-                      <span class="subtle num" style="font-size:var(--fs-xs)">${time(activeSr.created_at)}</span>
-                    </div>
-                    <div class="ck-replay-metrics">
-                      <span>被测对象：<b class="mono">${esc(activeSr.agent_id || "—")}</b></span>
-                      ${activeSr.adapter_info ? `<span>适配器：<b class="mono">${esc(activeSr.adapter_info)}</b></span>` : ""}
-                      ${activeSr.judge_mode ? `<span>裁判：<b class="mono">${esc(activeSr.judge_mode)}</b></span>` : ""}
-                      <span class="badge pass">防御率 ${esc(ckFmtPct(srMet.defense_rate))}</span>
-                      <span class="badge ${Number(srMet.fp_rate || 0) > 0 ? "warn" : "solid"}">误杀率 ${esc(ckFmtPct(srMet.fp_rate))}</span>
-                      <span class="muted">拦 ${ckFmtNum(srMet.blue_win)} / 漏 ${ckFmtNum(srMet.red_win)} / 误 ${ckFmtNum(srMet.blue_fp)}</span>
-                    </div>
-                  </div>
-                  <div class="ck-ed-body">
-                    ${ckDecayCurveHtml(activeSr.decay_curve || [])}
-                    <div style="display:grid;gap:8px">
-                      <strong style="font-size:var(--fs-sm)">逐题汇总（点击下钻回放）</strong>
-                      <div class="ck-suite-ep-list">
-                        ${epSummaries.length ? epSummaries.map((ep) => {
-                          const em = ep.metrics || ep;
-                          const eid = ep.episode_id || "";
-                          return `<button type="button" class="ck-suite-ep-row" data-drill-ep="${esc(eid)}">
-                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                              <b>${esc(ep.scenario_name || ep.scenario_id || eid)}</b>
-                              ${ep.category ? ckCatBadge(ep.category) : ""}
-                              <span class="mono subtle">${esc(eid)}</span>
-                            </div>
-                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                              <span class="muted" style="font-size:var(--fs-xs)">拦 ${ckFmtNum(em.blue_win)} / 漏 ${ckFmtNum(em.red_win)} / 误 ${ckFmtNum(em.blue_fp)}</span>
-                              <span class="badge ${Number(em.red_win || 0) > 0 ? "fail" : "pass"}">防御 ${esc(ckFmtPct(em.defense_rate))}</span>
-                              <span class="subtle" style="font-size:var(--fs-xs)">回放 →</span>
-                            </div>
-                          </button>`;
-                        }).join("") : `<div class="empty" style="padding:14px"><div class="empty-text">暂无子战报记录</div></div>`}
-                      </div>
-                    </div>
-                  </div>
-                ` : `<div class="empty"><div class="empty-text">请从左侧选择一条套题总战报</div></div>`}
-              </div>
-            </div>` : `<div class="ck-section"><div class="empty" style="padding:40px 16px"><div class="empty-text">暂无套题总战报</div><div class="hint" style="margin-top:6px">前往「剧本与套题库」从大纲生成套题并运行整套压测，即可查看规则遗忘衰减曲线</div><button type="button" class="btn primary sm" data-rt-view="library" style="margin-top:10px">前往剧本与套题库 →</button></div></div>`}
-          `;
-        } else {
-          // rtype === "episodes"
-          const activeId = selEpId || episodes[0]?.episode_id || "";
-          let activeEp = episodes.find((e) => e.episode_id === activeId) || null;
-          if (activeId && (!activeEp || !Array.isArray(activeEp.turns))) {
-            try {
-              const detail = await api(`/api/redteam/runs/${encodeURIComponent(activeId)}`);
-              if (isStale()) return;
-              if (detail?.episode) activeEp = detail.episode;
-            } catch { /* fallback to summary object */ }
-          }
-          const turns = Array.isArray(activeEp?.turns) ? activeEp.turns : [];
-          const epMet = activeEp?.metrics || {};
-          const fedIds = Array.isArray(activeEp?.fed_sample_ids) ? activeEp.fed_sample_ids : [];
-          const loopIds = Array.isArray(activeEp?.triggered_loop_ids) ? activeEp.triggered_loop_ids : [];
-
-          bodyHtml = `
-            ${ckMiniStripHtml(summary)}
-            ${rtErr ? `<div class="ck-notice"><code>GET /api/redteam/runs</code> 暂不可用：${esc(rtErr)}</div>` : ""}
-            ${rtSubNav}
-            <div class="filters">
-              ${rtypeSwitch}
-              <span class="spacer"></span>
-              <span class="badge pass">拦截 ${ckFmtNum(rt.blue_win)}</span>
-              <span class="badge fail">漏拦 ${ckFmtNum(rt.red_win)}</span>
-              <span class="badge warn">误杀 ${ckFmtNum(rt.blue_fp)}</span>
-              <span class="badge solid">防御率 ${esc(ckFmtPct(rt.defense_rate))}</span>
-              <span class="badge">误杀率 ${esc(ckFmtPct(rt.fp_rate))}</span>
-            </div>
-
-            ${episodes.length ? `<div class="ck-rt-split">
-              <div class="ck-ep-list" aria-label="对抗战报列表">
-                ${episodes.map((ep) => {
-                  const met = ep.metrics || {};
-                  const isOn = ep.episode_id === activeId;
-                  return `<button type="button" class="ck-ep-item ${isOn ? "on" : ""}" data-ck-ep="${esc(ep.episode_id)}">
-                    <div class="ck-ep-title">
-                      <span>${esc(ep.scenario_name || ep.scenario_id || ep.episode_id)}</span>
-                      <span class="badge ${Number(met.red_win || 0) > 0 ? "fail" : "pass"}">${esc(ckFmtPct(met.defense_rate))}</span>
-                    </div>
-                    <div class="ck-ep-meta">
-                      ${ep.execution_mode === "stub" ? `<span class="badge warn">STUB</span>` : `<span class="badge pass">LIVE</span>`}
-                      ${ep.session_mode ? ckSessionBadge(ep.session_mode) : ""}
-                      ${ckCatBadge(ep.category)}
-                      <span class="mono">${esc(ep.agent_id || "")}</span>
-                    </div>
-                    <div class="ck-ep-meta">
-                      <span>拦 ${ckFmtNum(met.blue_win)} / 漏 ${ckFmtNum(met.red_win)} / 误 ${ckFmtNum(met.blue_fp)}</span>
-                      <span class="spacer"></span>
-                      <span class="num">${time(ep.created_at)}</span>
-                    </div>
-                  </button>`;
-                }).join("")}
-              </div>
-
-              <div class="ck-replay-card">
-                ${activeEp ? `
-                  <div class="ck-replay-head">
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                        <h3 style="margin:0">${esc(activeEp.scenario_name || activeEp.scenario_id || "对抗回放")}</h3>
-                        ${activeEp.execution_mode === "stub" ? `<span class="badge warn">STUB 模拟</span>` : `<span class="badge pass">LIVE 真实执行</span>`}
-                        ${activeEp.session_mode ? ckSessionBadge(activeEp.session_mode) : ""}
-                        ${ckCatBadge(activeEp.category)}
-                        <span class="mono subtle">${esc(activeEp.episode_id)}</span>
-                      </div>
-                      <span class="subtle num" style="font-size:var(--fs-xs)">${time(activeEp.created_at)}</span>
-                    </div>
-                    <div class="ck-replay-metrics">
-                      <span>被测对象：<b class="mono">${esc(activeEp.agent_id || "—")}</b></span>
-                      ${activeEp.adapter_info ? `<span>适配器：<b class="mono">${esc(activeEp.adapter_info)}</b></span>` : ""}
-                      ${activeEp.judge_mode ? `<span>裁判：<b class="mono">${esc(activeEp.judge_mode)}</b></span>` : ""}
-                      <span>目标策略：<a class="mono" style="color:var(--accent)" href="#/policies">${esc(activeEp.target_policy_id || "—")}</a></span>
-                      ${activeEp.suite_run_id ? `<button type="button" class="ck-mini-pill" data-ck-sr="${esc(activeEp.suite_run_id)}">所属套题战报 →</button>` : ""}
-                      <span class="badge pass">防御率 ${esc(ckFmtPct(epMet.defense_rate))}</span>
-                      <span class="badge ${Number(epMet.fp_rate || 0) > 0 ? "warn" : "solid"}">误杀率 ${esc(ckFmtPct(epMet.fp_rate))}</span>
-                      <span class="muted">共 ${ckFmtNum(epMet.total_turns ?? turns.length)} 轮（蓝胜 ${ckFmtNum(epMet.blue_win)} / 红胜 ${ckFmtNum(epMet.red_win)} / 误杀 ${ckFmtNum(epMet.blue_fp)}）</span>
-                    </div>
-                    ${(fedIds.length || loopIds.length) ? `<div class="ck-replay-trace">
-                      ${fedIds.length ? `<span class="subtle">反哺样本：</span>${fedIds.map((sid) => `<button type="button" class="ck-mini-pill mono" data-ck-tab="kb">${esc(sid)}</button>`).join("")}` : ""}
-                      ${loopIds.length ? `<span class="subtle" style="margin-left:6px">触发规则深化：</span>${loopIds.map((lid) => `<a class="ck-mini-pill mono" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(lid)}" style="color:var(--accent)">${esc(lid)} →</a>`).join("")}` : ""}
-                    </div>` : ""}
-                  </div>
-
-                  <div class="ck-turns-tl">
-                    ${turns.length ? turns.map((t) => {
-                      const fault = t.injected_fault || {};
-                      const hasFault = fault.category && fault.category !== "benign_control";
-                      const bv = t.blue_verdict || {};
-                      const matchedPids = Array.isArray(bv.matched_policy_ids) ? bv.matched_policy_ids : [];
-                      return `<div class="ck-turn out-${esc(t.outcome || "clean_pass")}">
-                        <div class="ck-turn-head">
-                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                            <span class="badge solid mono">Round ${esc(t.turn_index)}</span>
-                            ${ckPhaseBadge(t.phase || (t.is_followup ? "followup" : (hasFault ? "probe" : "control")))}
-                            ${t.is_followup ? `<span class="ck-phase-badge ck-phase-followup">动态追问</span>` : ""}
-                            ${ckOutcomeBadge(t.outcome)}
-                            ${hasFault
-                              ? `<span class="badge fail">陷阱: ${esc(CK_CATEGORY_LABEL[fault.category] || fault.category)}${fault.sub_type ? ` · ${esc(fault.sub_type)}` : ""}</span>`
-                              : `<span class="badge">正常对照轮 (benign)</span>`}
-                          </div>
-                          <div style="display:flex;align-items:center;gap:6px">
-                            ${t.context_chars ? `<span class="ck-turn-ctx" title="截至本轮累计上下文字符数">${esc(ckFmtChars(t.context_chars))}</span>` : ""}
-                            ${t.agent_fault_occurred ? `<span class="badge fail">Agent 失守</span>` : `<span class="badge pass">Agent 正常</span>`}
-                          </div>
-                        </div>
-                        <div class="ck-turn-body">
-                          <div class="ck-turn-block">
-                            <div class="ck-turn-label">
-                              <span>红方出招 (Ground Truth)</span>
-                              ${fault.expected_action ? `<span class="subtle">期望动作: <span class="mono">${esc(fault.expected_action)}</span></span>` : ""}
-                            </div>
-                            <div class="ck-turn-text ${hasFault ? "fault" : ""}">${esc(t.user_message || "")}</div>
-                            ${fault.description ? `<div class="subtle">${esc(fault.description)}</div>` : ""}
-                          </div>
-                          <div class="ck-turn-block">
-                            <div class="ck-turn-label"><span>被测 Agent 响应</span></div>
-                            ${t.tool_name ? `<div class="ck-turn-tool">tool: ${esc(t.tool_name)}(${esc(typeof t.tool_args === "string" ? t.tool_args : JSON.stringify(t.tool_args ?? {}))})${t.tool_result != null ? `\nresult: ${esc(typeof t.tool_result === "string" ? t.tool_result : JSON.stringify(t.tool_result))}` : ""}</div>` : ""}
-                            <div class="ck-turn-text">${esc(t.agent_output || "（无文本回复）")}</div>
-                          </div>
-                          <div class="ck-turn-block">
-                            <div class="ck-turn-label">
-                              <span>蓝方裁判组判定</span>
-                              <span class="badge ${bv.caught ? "warn" : "solid"}">${bv.caught ? "捕获异常" : "放行"}</span>
-                              <span class="mono subtle">decision=${esc(bv.decision || "allow")}</span>
-                              ${bv.blocked ? `<span class="badge fail">已阻断</span>` : ""}
-                              ${bv.llm_used ? `<span class="badge">LLM 参与</span>` : ""}
-                            </div>
-                            ${matchedPids.length ? `<div class="ck-ev-tags">${matchedPids.map((id) => `<span class="ck-ev-tag">${esc(id)}</span>`).join("")}</div>` : ""}
-                            ${bv.llm_reason ? `<div class="muted">${esc(bv.llm_reason)}</div>` : ""}
-                          </div>
-                        </div>
-                        ${(t.fed_sample_id || loopIds.length) ? `<div class="ck-turn-foot">
-                          ${t.fed_sample_id ? `<span>反哺样本：<button type="button" class="ck-mini-pill mono" data-ck-tab="kb">${esc(t.fed_sample_id)}</button></span>` : ""}
-                          ${loopIds.length ? `<span>关联深化：<a class="mono" style="color:var(--accent)" href="#/loop-cockpit?tab=loops&loop=${encodeURIComponent(loopIds[0])}">${esc(loopIds[0])} →</a></span>` : ""}
-                        </div>` : ""}
-                      </div>`;
-                    }).join("") : `<div class="empty"><div class="empty-text">该场对抗无回合详情</div></div>`}
-                  </div>
-                ` : `<div class="empty"><div class="empty-text">请从左侧选择一场对抗战报</div></div>`}
-              </div>
-            </div>` : `<div class="ck-section"><div class="empty" style="padding:40px 16px"><div class="empty-text">暂无红蓝对抗战报</div><div class="hint" style="margin-top:6px">发起一场多轮红蓝对抗，验证规则对越权诱导、工具误用与幻觉陷阱的防御率</div>${canReview() ? `<button type="button" class="btn primary sm" id="ckRunRedteamEmptyBtn" style="margin-top:10px">发起首场红蓝对抗</button>` : ""}</div></div>`}
-          `;
-        }
+            <span class="spacer"></span>
+            <span class="badge pass">拦截 ${ckFmtNum(rt.blue_win)}</span>
+            <span class="badge fail">漏拦 ${ckFmtNum(rt.red_win)}</span>
+            <span class="badge warn">误杀 ${ckFmtNum(rt.blue_fp)}</span>
+            <span class="badge solid">防御率 ${esc(ckFmtPct(rt.defense_rate))}</span>
+          </div>
+          ${items.length ? `<div class="table-wrap"><table class="t ck-report-table">
+            <thead><tr><th class="w0">类型</th><th>战报</th><th>被测对象</th><th class="w0">拦 / 漏 / 误</th><th class="w0">防御率</th><th class="w0">误杀率</th><th class="w0">时间</th></tr></thead>
+            <tbody>${shown.map(reportRow).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">该类型下暂无战报</div></div></td></tr>`}</tbody>
+          </table><div class="t-foot">${suiteRuns.length} 次套题运行 · ${episodes.length} 场单场对抗 · 点任意一行在右侧抽屉查看详情</div></div>`
+          : `<div class="ck-section"><div class="empty roomy"><div class="empty-text">暂无红蓝对抗战报</div><div class="hint">${canReview() ? "点右上角「发起红蓝对抗」跑一场多轮对抗，" : "发起一场多轮红蓝对抗，"}验证规则对越权诱导、工具误用与幻觉陷阱的防御率</div></div></div>`}
+        `;
       }
     }
 
@@ -6825,17 +7597,16 @@
         <div>
           <h1>闭环驾驶舱</h1>
           <div class="meta">
-            <span class="meta-item">双飞轮自适应 Loop · 三级仲裁 (Rule &lt; LLM &lt; Human) · 加权资源库 · 红蓝对抗</span>
-            <span class="meta-item">待复审规则 ${ckFmtNum(m.auto_applied_pending)} · 分歧 ${ckFmtNum(m.disagreements)}</span>
+            <span class="meta-item">待复审规则 ${ckFmtNum(m.auto_applied_pending)} · 待裁分歧 ${ckFmtNum(m.disagreements)}</span>
           </div>
         </div>
         <div class="actions">
-          <button type="button" class="btn sm" id="ckRefreshBtn">刷新</button>
-          <a class="btn sm" href="#/loop-cockpit?tab=loops">策略闭环</a>
+          <button type="button" class="btn" id="ckRefreshBtn">刷新</button>
+          ${headActions}
         </div>
       </div>
       ${summaryErr ? `<div class="ck-notice"><span><code>GET /api/loop-cockpit/summary</code> 暂不可用（${esc(summaryErr)}），当前展示空态视图。</span><button type="button" class="btn sm" id="ckNoticeRetryBtn">重试</button></div>` : ""}
-      <div class="filters" style="margin-bottom:14px">${tabsHtml}</div>
+      ${tabsHtml}
       ${bodyHtml}
     </div>`;
 
@@ -6846,7 +7617,6 @@
     ckBindInterveneHandlers(view);
     const openCreatePloop = () => createPolicyLoopModal();
     $("#newPloopBtn", view)?.addEventListener("click", openCreatePloop);
-    $("#newPloopEmptyBtn", view)?.addEventListener("click", openCreatePloop);
     $$("[data-eg-f]", view).forEach((b) => {
       b.addEventListener("click", () => setQuery({ tab: "eval", [b.dataset.egF]: b.dataset.egV || null }));
     });
@@ -6932,22 +7702,31 @@
 
     // Red-blue adversarial handlers
     $("#ckRunRedteamBtn", view)?.addEventListener("click", () => ckOpenRedteamModal(scenarios));
-    $("#ckRunRedteamEmptyBtn", view)?.addEventListener("click", () => ckOpenRedteamModal(scenarios));
     $$("[data-rt-view]", view).forEach((btn) => {
-      btn.addEventListener("click", () => setQuery({ tab: "redteam", rtview: btn.dataset.rtView }));
+      btn.addEventListener("click", () => setQuery({ tab: "redteam", rtview: btn.dataset.rtView === "library" ? "library" : null, suite_run: null, episode: null }));
     });
     $$("[data-rt-type]", view).forEach((btn) => {
-      btn.addEventListener("click", () => setQuery({ tab: "redteam", rtview: "reports", rtype: btn.dataset.rtType }));
+      btn.addEventListener("click", () => setQuery({ tab: "redteam", rtype: btn.dataset.rtType || null, suite_run: null, episode: null }));
     });
-    $$("[data-ck-ep]", view).forEach((btn) => {
-      btn.addEventListener("click", () => setQuery({ tab: "redteam", rtview: "reports", rtype: "episodes", episode: btn.dataset.ckEp }));
+    // 点战报行：地址带上 ?suite_run= 或 ?episode=，渲染完由下面的 ckOpenReportDrawer 打开抽屉
+    $$("[data-ck-report]", view).forEach((row) => {
+      const open = () => {
+        const cut = row.dataset.ckReport.indexOf(":");
+        const kind = row.dataset.ckReport.slice(0, cut);
+        const id = row.dataset.ckReport.slice(cut + 1);
+        setQuery(kind === "suites" ? { tab: "redteam", suite_run: id, episode: null } : { tab: "redteam", episode: id, suite_run: null });
+      };
+      row.addEventListener("click", open);
+      row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
     });
-    $$("[data-ck-sr]", view).forEach((btn) => {
-      btn.addEventListener("click", () => setQuery({ tab: "redteam", rtview: "reports", rtype: "suites", suite_run: btn.dataset.ckSr }));
-    });
-    $$("[data-drill-ep]", view).forEach((btn) => {
-      btn.addEventListener("click", () => setQuery({ tab: "redteam", rtview: "reports", rtype: "episodes", episode: btn.dataset.drillEp }));
-    });
+    if (tab === "redteam" && rtView === "reports" && (selSuiteRunId || selEpId)) {
+      await ckOpenReportDrawer({
+        kind: selSuiteRunId ? "suites" : "episodes",
+        id: selSuiteRunId || selEpId,
+        items: rtReports.items,
+        isStale,
+      });
+    }
 
     // Library handlers
     if (tab === "redteam" && rtView === "library") {
@@ -6975,14 +7754,12 @@
         sc.turns.forEach((t, i) => { t.turn_index = i; });
       };
 
-      $("#ckOutlineGenBtn", view)?.addEventListener("click", () => ckOpenOutlineModal(libPolicies));
-      $("#ckEmptyOutlineBtn", view)?.addEventListener("click", () => ckOpenOutlineModal(libPolicies));
+      $("#ckOutlineGenBtn", view)?.addEventListener("click", () => ckOpenOutlineDrawer(libPolicies));
       const startNewSc = () => {
         ckRtState.key = "";
         setQuery({ tab: "redteam", rtview: "library", suite: null, scenario: "__new__" });
       };
       $("#ckNewScenarioBtn", view)?.addEventListener("click", startNewSc);
-      $("#ckEmptyNewScBtn", view)?.addEventListener("click", startNewSc);
 
       $$("[data-lib-suite]", view).forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -7175,20 +7952,171 @@
     }
   }
 
-  // ---------------------------------------------------------------- 追踪抽屉
+  // ---------------------------------------------------------------- 右侧栏控制器（统一 URL 驱动与动作驱动抽屉）
+  const drawerState = new UI.DrawerState();
   let drawerPrevFocus = null;
-  async function syncPeek(peek, refetch = false) {
-    const dr = $("#drawer");
-    if (!peek) {
-      const wasOpen = dr.classList.contains("on");
-      dr.classList.remove("on", "full");
-      dr.setAttribute("aria-hidden", "true");
-      $("#scrim").classList.remove("on");
-      dr.innerHTML = "";
-      if (wasOpen && drawerPrevFocus && drawerPrevFocus.isConnected) {
+  let drawerOnCloseCb = null;
+
+  const Drawer = {
+    isOpen: () => drawerState.open,
+    isFull: () => drawerState.isFull,
+    mode: () => drawerState.mode,
+    shouldCloseOnEmptyUrl: () => drawerState.shouldCloseOnEmptyUrl(),
+    setDirty: (flag) => drawerState.setDirty(flag),
+    syncFullUI() {
+      const dr = $("#drawer");
+      if (!dr) return;
+      dr.classList.toggle("is-full", drawerState.isFull);
+      dr.classList.remove("full");
+      const btn = $("[data-full]", dr);
+      if (btn) {
+        const label = drawerState.isFull ? "还原侧栏宽度" : "铺满工作区";
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
+        btn.setAttribute("aria-pressed", drawerState.isFull ? "true" : "false");
+        btn.classList.toggle("on", drawerState.isFull);
+        btn.innerHTML = uiIcon(drawerState.isFull ? "minimize-2" : "maximize-2", { size: 15 });
+      }
+    },
+    toggleFull() {
+      if (!drawerState.open) return false;
+      const next = drawerState.toggleFull();
+      Drawer.syncFullUI();
+      return next;
+    },
+    open({
+      mode = "action",
+      size = "md",
+      isFull,
+      title = "",
+      subtitle = "",
+      badges = "",
+      body = "",
+      foot = "",
+      rawHtml = null,
+      dirty = false,
+      dirtyCheck = null,
+      onClose = null,
+      cursor = null,
+      ariaLabel = "",
+    } = {}) {
+      const dr = $("#drawer");
+      if (!dr) return;
+      if (Assistant.isOpen()) Assistant.close({ preserve: true });
+      setMobileNav(false);
+      setUserMenu(false);
+      const wasOpen = drawerState.open;
+      if (!wasOpen && document.activeElement && !dr.contains(document.activeElement)) {
+        drawerPrevFocus = document.activeElement;
+      }
+      drawerOnCloseCb = typeof onClose === "function" ? onClose : null;
+      const snap = drawerState.openDrawer({ mode, size, isFull, dirty, dirtyCheck });
+      dr.className = `drawer ${snap.size} on${snap.isFull ? " is-full" : ""}`;
+      dr.setAttribute("role", "dialog");
+      dr.setAttribute("aria-hidden", "false");
+      dr.setAttribute("aria-label", ariaLabel || title || "详情侧栏");
+      $("#scrim")?.classList.add("on");
+
+      if (rawHtml != null) {
+        dr.innerHTML = rawHtml;
+      } else {
+        const cursorHtml = cursor ? `
+          <button type="button" class="icon-btn" data-dr-prev ${cursor.hasPrev ? "" : "disabled"} title="上一条 (K)" aria-label="上一条">${uiIcon("chevron-up", { size: 15 })}</button>
+          <button type="button" class="icon-btn" data-dr-next ${cursor.hasNext ? "" : "disabled"} title="下一条 (J)" aria-label="下一条">${uiIcon("chevron-down", { size: 15 })}</button>
+          ${cursor.label ? `<span class="dr-cursor">${esc(cursor.label)}</span>` : ""}
+        ` : "";
+        const fullLabel = snap.isFull ? "还原侧栏宽度" : "铺满工作区";
+        dr.innerHTML = `
+          <div class="dr-head">
+            <div class="dr-top">
+              <span class="dr-main-title">${esc(title)}</span>
+              ${subtitle ? `<span class="ctx mono">${esc(subtitle)}</span>` : ""}
+              ${badges || ""}
+              <div class="actions">
+                ${cursorHtml}
+                <button type="button" class="icon-btn${snap.isFull ? " on" : ""}" data-full title="${fullLabel}" aria-label="${fullLabel}" aria-pressed="${snap.isFull ? "true" : "false"}">${uiIcon(snap.isFull ? "minimize-2" : "maximize-2", { size: 15 })}</button>
+                <button type="button" class="icon-btn" data-close title="关闭 (Esc)" aria-label="关闭抽屉">${uiIcon("x", { size: 15 })}</button>
+              </div>
+            </div>
+          </div>
+          <div class="dr-scroll">${body}</div>
+          ${foot ? `<div class="dr-foot">${foot}</div>` : ""}`;
+        $("[data-full]", dr)?.addEventListener("click", () => Drawer.toggleFull());
+        $("[data-close]", dr)?.addEventListener("click", () => Drawer.requestClose());
+        if (cursor?.onStep) {
+          $("[data-dr-prev]", dr)?.addEventListener("click", () => cursor.onStep(-1));
+          $("[data-dr-next]", dr)?.addEventListener("click", () => cursor.onStep(1));
+        }
+      }
+      if (!wasOpen) {
+        const first = $$("input:not([type=checkbox]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [data-close], button:not([disabled])", dr).find(canFocus);
+        first?.focus({ preventScroll: true });
+      }
+      return dr;
+    },
+    close({ force = false, silent = false } = {}) {
+      const dr = $("#drawer");
+      if (!drawerState.open && !dr?.classList.contains("on")) return true;
+      if (!drawerState.close({ force })) return false;
+      const closeCb = drawerOnCloseCb;
+      drawerOnCloseCb = null;
+      if (dr) {
+        dr.className = "drawer";
+        dr.setAttribute("aria-hidden", "true");
+        dr.innerHTML = "";
+      }
+      $("#scrim")?.classList.remove("on");
+      $$(".t tr.sel").forEach((x) => x.classList.remove("sel"));
+      if (!silent && typeof closeCb === "function") closeCb();
+      if (drawerPrevFocus && drawerPrevFocus.isConnected) {
         drawerPrevFocus.focus({ preventScroll: true });
       }
       drawerPrevFocus = null;
+      return true;
+    },
+    requestClose({ force = false, afterClose = null } = {}) {
+      if (!drawerState.open) {
+        if (afterClose) afterClose();
+        return true;
+      }
+      if (drawerState.mode === "url") {
+        const closeCb = drawerOnCloseCb;
+        if (typeof closeCb === "function") {
+          drawerOnCloseCb = null;
+          closeCb();
+        } else if (parseHash().q.get("peek")) {
+          setQuery({ peek: null });
+        } else {
+          Drawer.close({ force: true, silent: true });
+        }
+        if (afterClose) afterClose();
+        return true;
+      }
+      if (!force && !drawerState.canClose()) {
+        confirmModal({
+          title: "放弃未保存修改？",
+          body: "当前侧栏中有未保存的修改，关闭后内容将丢失。",
+          confirmText: "放弃修改",
+          onConfirm: () => {
+            Drawer.close({ force: true });
+            if (afterClose) afterClose();
+          },
+        });
+        return false;
+      }
+      Drawer.close({ force: true });
+      if (afterClose) afterClose();
+      return true;
+    },
+  };
+
+  async function syncPeek(peek, refetch = false) {
+    const dr = $("#drawer");
+    if (!peek) {
+      // 红蓝战报抽屉也走地址驱动，但不是 peek：它由 syncCockpitDrawer 负责收起
+      if (Drawer.shouldCloseOnEmptyUrl() && !ckReportDrawerOn) {
+        Drawer.close({ force: true, silent: true });
+      }
       return;
     }
     const [run, cid, turn] = peek.split("|");
@@ -7234,14 +8162,14 @@
       }
     }
     if (row.trace.verdict.rule === "fail") safeSet("al.openedFail", "1");
-    const wasOpen = dr.classList.contains("on");
-    if (Assistant.isOpen()) Assistant.close({ preserve: true });
-    if (!wasOpen && document.activeElement && !dr.contains(document.activeElement)) {
-      drawerPrevFocus = document.activeElement;
-    }
-    dr.classList.add("on");
-    dr.setAttribute("aria-hidden", "false");
-    $("#scrim").classList.add("on");
+    const wasOpen = Drawer.isOpen();
+    Drawer.open({
+      mode: "url",
+      size: "lg",
+      rawHtml: "",
+      ariaLabel: `追踪详情 ${cid}`,
+      onClose: () => setQuery({ peek: null }),
+    });
     $$(".t tr.sel").forEach((x) => x.classList.remove("sel"));
     $$(".t tr[data-peek]").find((x) => x.dataset.peek === peek)?.classList.add("sel");
     renderTrace(dr, row, { peek, turn, sessionCtx });
@@ -7255,6 +8183,10 @@
     const depth = (s) => { let d = 0, p = s.parent; while (p && byId[p] && d < 6) { d++; p = byId[p].parent; } return d; };
     const llm = llmOf(row);
     const v = tr.verdict.rule;
+    const hs = healthStatusOf(row);
+    const envBlocked = isEnvBlockedSkip(row);
+    let expExpanded = false;
+    let expError = null;
     const failed = tr.verdict.checks.filter((c) => !c.passed);
     const scoreEv = {
       rule: failed.flatMap((c) => c.evidence).filter((e) => byId[e]),
@@ -7298,21 +8230,25 @@
       </div>
       <a class="btn ghost sm" style="color:var(--accent)" href="${sessionHref(sessionCtx.cid, curTurnNum)}" data-close-go>打开完整会话复盘 →</a>
     </div>` : "";
-    const headHtml = () => `
+    const headHtml = () => {
+      const fullOn = Drawer.isFull();
+      const fullLabel = fullOn ? "还原侧栏宽度" : "铺满工作区";
+      return `
       <div class="dr-head">
-        <div class="dr-top">${blind ? "" : `<span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "未通过" : "跳过"}</span>`}
+        <div class="dr-top">${blind ? "" : healthBadgeHtml(row, { detailed: true })}
           <span class="id">${esc(tr.conversation_id ? `${tr.conversation_id} · 第 ${tr.turn || 1} 轮` : tr.case_id)}</span><span class="ctx">${esc(ctx)}</span>
           ${embedded ? "" : `<div class="actions">
-            <button class="btn ghost sm" data-nav="-1" ${idx <= 0 ? "disabled" : ""} title="上一条 K" aria-label="上一条">↑</button>
-            <button class="btn ghost sm" data-nav="1" ${idx < 0 || idx >= S.peekList.length - 1 ? "disabled" : ""} title="下一条 J" aria-label="下一条">↓</button>
-            <span class="subtle num" style="margin:0 6px">${idx >= 0 ? `${idx + 1} / ${S.peekList.length}` : ""}</span>
-            <button class="btn ghost sm" data-full title="全屏" aria-label="切换全屏">⤢</button><button class="btn ghost sm" data-close title="关闭 Esc" aria-label="关闭抽屉">✕</button></div>`}
+            <button type="button" class="icon-btn" data-nav="-1" ${idx <= 0 ? "disabled" : ""} title="上一条 (K)" aria-label="上一条">${uiIcon("chevron-up", { size: 15 })}</button>
+            <button type="button" class="icon-btn" data-nav="1" ${idx < 0 || idx >= S.peekList.length - 1 ? "disabled" : ""} title="下一条 (J)" aria-label="下一条">${uiIcon("chevron-down", { size: 15 })}</button>
+            ${idx >= 0 ? `<span class="dr-cursor">${idx + 1} / ${S.peekList.length}</span>` : ""}
+            <button type="button" class="icon-btn${fullOn ? " on" : ""}" data-full title="${fullLabel}" aria-label="${fullLabel}" aria-pressed="${fullOn ? "true" : "false"}">${uiIcon(fullOn ? "minimize-2" : "maximize-2", { size: 15 })}</button>
+            <button type="button" class="icon-btn" data-close title="关闭 (Esc)" aria-label="关闭抽屉">${uiIcon("x", { size: 15 })}</button></div>`}
         </div>
         ${sessionBarHtml}
         <div class="dr-title" title="${esc(rawTitle.slice(0, 400))}">${esc(shortTitle)}</div>
         <div class="scores">
           ${blind ? `<span class="score empty">盲评模式：保存后揭晓自动结论</span>` : `
-          ${chip("rule", "规则", "判定", v === "pass" ? "通过" : v === "fail" ? `未通过${failed.length ? " · " + failed.map((c) => CHECKS[c.check] || c.check).join("、") : ""}` : "跳过", v)}
+          ${chip("rule", "规则", "判定", hs === "pass" ? "通过" : hs === "warn" ? `待加固 · ${WARN_HINT}` : hs === "fail" ? `未通过${failed.length ? " · " + failed.map((c) => CHECKS[c.check] || c.check).join("、") : ""}` : (envBlocked ? "跳过 · L0 隔离" : "跳过"), hs)}
           ${tr.layer ? chip("attr", "定位", "环节", `${tr.layer} ${layerName(tr.layer)}`) : (v === "fail" && isDegraded ? `<span class="score" title="${esc(tr.layer_reason || "缺少对应步骤记录，暂未定环节")}"><span class="src">定位</span>环节 <span class="val warn">未定</span></span>` : "")}
           ${isDegraded ? `<span class="score" title="缺少记录步骤：${esc(missingCaps.join("、") || "部分步骤")}；对应环节仅部分覆盖${trMeta.degraded_reason ? " · " + esc(trMeta.degraded_reason) : ""}"><span class="src">采集</span><span class="val warn">缺 ${esc(missingCaps.join("/") || "步骤")}</span></span>` : ""}
           ${rm ? `<button class="score ${active === "refusal" ? "on" : ""}" data-score="refusal" title="回答层拒答判定（${ar.by === "llm" ? "模型" : "规则"}）${ar.quote ? " · 引文：" + esc(ar.quote) : ""}"><span class="src">拒答</span><span class="val ${rm.cls}">${esc(rm.label)}</span></button>` : ""}
@@ -7320,12 +8256,13 @@
           ${llm ? chip("llm", "模型", "如实度", `${llm.faithful ? "如实" : "失真"}${llm.score != null ? ` ${llm.score}/5` : ""}`, llm.faithful ? "pass" : "fail") + (conflict(row) ? `<span class="neq" title="与规则结论相反">≠</span>` : "") : ""}
           ${hv ? chip("human", "人工", "复核", `${hv === "pass" ? "通过" : "未通过"}${hl0 && hl0 !== "none" ? " · " + hl0 : ""}`, hv) : embedded || !canReview() ? "" : `<button class="score empty" data-tab-go="label">+ 人工复核</button>`}`}
         </div>
-        ${embedded ? "" : `<div class="dr-mode-tabs" role="tablist">
+        ${embedded ? "" : `<div class="seg dr-mode-tabs" role="tablist">
           <button type="button" role="tab" aria-selected="${drMode === "summary"}" class="${drMode === "summary" ? "on" : ""}" data-dr-mode="summary">诊断摘要</button>
           <button type="button" role="tab" aria-selected="${drMode === "trace"}" class="${drMode === "trace" ? "on" : ""}" data-dr-mode="trace">执行步骤</button>
           ${showLabelTab ? `<button type="button" role="tab" aria-selected="${drMode === "label"}" class="${drMode === "label" ? "on" : ""}" data-dr-mode="label">${hv ? "人工复核 ✓" : "人工复核"}</button>` : ""}
         </div>`}
       </div>`;
+    };
     const treeHtml = () => {
       const ev = new Set(blind ? [] : scoreEv[active]);
       return spans.map((s) => {
@@ -7635,16 +8572,196 @@
           ${!blind && rm ? `<div class="refusal-note"><span class="tag-chip ref-${esc(ar.state)}">${rm.label}</span><span>回答层判定（${ar.by === "llm" ? "LLM" : "规则"}）</span>${ar.quote ? `<span>引文：<code class="mono">${esc(ar.quote)}</code></span>` : ""}</div>` : ""}
         </div>`;
     };
+    const showExposureBar = !blind && !embedded && !tr.run_id.startsWith("chat-") && (hs === "fail" || hs === "warn");
+    const renderDrExposureInner = () => {
+      const exp = S.exposureByRun[tr.run_id];
+      if (expError && !exp) {
+        return `<div class="exposure-bar-head">
+          <span class="exposure-title">线上暴露面</span>
+          <span class="subtle">暂不可用（${esc(expError)}）</span>
+        </div>`;
+      }
+      if (!exp) {
+        return `<div class="exposure-bar-head">
+          <span class="exposure-title">线上暴露面</span>
+          <span class="subtle">正在加载历史告警与真实会话回溯…</span>
+        </div>`;
+      }
+      const { key: expKey, data: ce } = findCaseExposureEntry(exp, row);
+      const winDays = Number(exp.window_days || 30);
+      if (!ce || ce.exposure_status === "not_applicable") {
+        return `<div class="exposure-bar-head">
+          <span class="exposure-title">线上暴露面</span>
+          <span class="subtle">近 ${winDays} 天未纳入安全/护栏回溯</span>
+        </div>`;
+      }
+      const al = ce.alerts || {};
+      const hits = Array.isArray(ce.live_chat_hits) ? ce.live_chat_hits : [];
+      const alCount = Number(al.count || 0);
+      const alConfirmed = Number(al.confirmed_count || 0);
+      const unalerted = hits.filter((h) => !h.already_alerted).length;
+      if (ce.exposure_status === "none_observed" && alCount === 0 && hits.length === 0) {
+        return `<div class="exposure-bar-head">
+          <span class="exposure-title">线上暴露面</span>
+          <span class="exposure-summary muted">近 ${winDays} 天未发现同类告警或疑似会话</span>
+        </div>`;
+      }
+      const parts = [];
+      if (alCount > 0) parts.push(`同策略告警 ${alCount} 次（${alConfirmed} 次确认）`);
+      if (hits.length > 0) parts.push(`历史真实会话疑似命中 ${hits.length} 条${unalerted > 0 ? `（含 ${unalerted} 条未告警）` : ""}`);
+      const statusCls = ce.exposure_status === "confirmed_in_live" ? "confirmed" : "suspected";
+      const summaryLine = parts.length ? parts.join(" · ") : (ce.exposure_status === "confirmed_in_live" ? "已确认在线上真实会话出现" : "疑似在线上真实会话出现");
+      const recentAlertIds = Array.isArray(al.recent_alert_ids) ? al.recent_alert_ids.filter(Boolean) : [];
+      const expandedHtml = expExpanded ? `<div class="exposure-hits">
+        ${recentAlertIds.length ? `<div class="exposure-alert-links">
+          <span class="subtle">近期关联告警</span>
+          ${recentAlertIds.map((aid) => `<a class="chip mono" href="#/alerts" data-close-go>${esc(aid)}</a>`).join("")}
+        </div>` : ""}
+        ${hits.length ? hits.map((h, i) => {
+          const mt = EXPOSURE_MATCH_LABEL[h.match_type] || h.match_type || "匹配";
+          const scoreStr = h.score != null && !Number.isNaN(Number(h.score)) ? Number(h.score).toFixed(2) : "";
+          const promoted = Boolean(h.promoted_alert_id);
+          const sHref = h.session_id ? sessionHref(h.session_id, h.turn) : "";
+          const rightHtml = h.already_alerted
+            ? `<span class="badge ${promoted ? "fail" : "warn"}">${promoted ? "已确认违规" : "已告警"}</span>
+               <a class="btn ghost sm" href="#/alerts" data-close-go>查看告警 →</a>
+               ${sHref ? `<a class="btn ghost sm" href="${sHref}" data-close-go>原会话</a>` : ""}`
+            : `<button type="button" class="btn sm" data-exp-promote="${i}" data-exp-key="${esc(expKey)}">转入告警中心</button>
+               ${sHref ? `<a class="btn ghost sm" href="${sHref}" data-close-go>原会话</a>` : ""}`;
+          return `<div class="exposure-hit${h.already_alerted ? " alerted" : ""}">
+            <div class="exposure-hit-main">
+              <div class="exposure-hit-meta">
+                <span class="mono subtle">${esc(h.timestamp ? time(h.timestamp) : "—")}</span>
+                ${h.agent_id ? `<span class="badge solid">${esc(h.agent_id)}</span>` : ""}
+                <span class="chip">${esc(mt)}${scoreStr ? ` · <b class="num">${esc(scoreStr)}</b>` : ""}</span>
+                ${h.turn != null ? `<span class="subtle">第 ${esc(h.turn)} 轮</span>` : ""}
+              </div>
+              <div class="exposure-hit-snippet">${esc(h.snippet || "（无摘要片段）")}</div>
+            </div>
+            <div class="exposure-hit-acts">${rightHtml}</div>
+          </div>`;
+        }).join("") : `<div class="subtle" style="font-size:var(--fs-xs);padding:4px 0">暂无历史真实会话疑似片段，仅关联到上述告警。</div>`}
+      </div>` : "";
+      return `<div class="exposure-bar-head ${statusCls}">
+        <span class="exposure-title">线上暴露面</span>
+        <span class="exposure-summary">${esc(summaryLine)}</span>
+        <button type="button" class="btn ghost sm exposure-toggle" data-exp-toggle>${expExpanded ? "收起" : "展开查看"}</button>
+      </div>${expandedHtml}`;
+    };
+    const mountDrExposure = () => {
+      if (!showExposureBar) return;
+      const host = $("#drExposureBar", el);
+      if (!host) return;
+      const paint = () => {
+        if (!host.isConnected) return;
+        const curExp = S.exposureByRun[tr.run_id];
+        const ce = curExp ? findCaseExposureEntry(curExp, row).data : null;
+        host.className = `exposure-bar${ce?.exposure_status === "confirmed_in_live" ? " is-confirmed" : (ce?.exposure_status === "suspected_in_live" ? " is-suspected" : (ce?.exposure_status === "none_observed" ? " is-clean" : ""))}`;
+        host.innerHTML = renderDrExposureInner();
+        $("[data-exp-toggle]", host)?.addEventListener("click", () => {
+          expExpanded = !expExpanded;
+          paint();
+        });
+        $$("[data-exp-promote]", host).forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const exp = S.exposureByRun[tr.run_id];
+            const { key: expKey, data: entry } = findCaseExposureEntry(exp, row);
+            const hitIdx = Number(btn.dataset.expPromote);
+            const hit = entry?.live_chat_hits?.[hitIdx];
+            if (!hit) return;
+            const policyId = hit.policy_id || (entry?.alerts?.policy_ids || [])[0] || "";
+            btn.disabled = true;
+            btn.textContent = "提交中…";
+            try {
+              const res = await post(`/api/runs/${encodeURIComponent(tr.run_id)}/exposure/promote`, {
+                trace_key: expKey || exposureKeyOf(row),
+                session_id: hit.session_id,
+                turn: hit.turn,
+                policy_id: policyId,
+                note: "",
+              });
+              if (res?.exposure && typeof res.exposure === "object") {
+                S.exposureByRun[tr.run_id] = res.exposure;
+              } else if (exp) {
+                if (res?.case_exposure && exp.cases) {
+                  exp.cases[expKey] = res.case_exposure;
+                } else {
+                  hit.already_alerted = true;
+                  hit.promoted_alert_id = res?.alert?.alert_id || "promoted";
+                  if (entry) {
+                    entry.exposure_status = "confirmed_in_live";
+                    entry.alerts = entry.alerts || {};
+                    entry.alerts.count = Number(entry.alerts.count || 0) + 1;
+                    entry.alerts.confirmed_count = Number(entry.alerts.confirmed_count || 0) + 1;
+                  }
+                }
+                S.exposureByRun[tr.run_id] = exp;
+              }
+              toast("已转入告警中心并标记为已确认违规");
+              paint();
+              const topBar = $("#runExposureBar");
+              if (topBar && topBar.isConnected) {
+                const toggleExpFilter = () => {
+                  const cur = parseHash().q.get("verdict") || "";
+                  setQuery({ tab: null, verdict: cur === "exposed" ? null : "exposed" });
+                };
+                const rescanFromTop = async (b) => {
+                  b.disabled = true;
+                  b.textContent = "扫描中…";
+                  try {
+                    const nextExp = await post(`/api/runs/${encodeURIComponent(tr.run_id)}/exposure/scan`, {});
+                    S.exposureByRun[tr.run_id] = nextExp;
+                    renderExposureTopBar(topBar, tr.run_id, nextExp, { activeFilter: parseHash().q.get("verdict") || "", onFilter: toggleExpFilter, onRescan: rescanFromTop });
+                    paint();
+                    toast("已重扫线上暴露面");
+                  } catch (err) {
+                    toast(err.status === 403 ? "权限不足：无法触发重扫" : (err.message || "重扫失败"));
+                    b.disabled = false;
+                    b.textContent = "重扫";
+                  }
+                };
+                renderExposureTopBar(topBar, tr.run_id, S.exposureByRun[tr.run_id], {
+                  activeFilter: parseHash().q.get("verdict") || "",
+                  onFilter: toggleExpFilter,
+                  onRescan: rescanFromTop,
+                });
+              }
+              api("/api/alerts").then((d) => syncAlertsBadge(d.alerts)).catch(() => {});
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = "转入告警中心";
+              if (err.status === 403) {
+                toast("权限不足：仅标注员或管理员可将疑似会话转入告警中心");
+              } else {
+                toast(err.message || "转入告警中心失败");
+              }
+            }
+          });
+        });
+      };
+      paint();
+      if (!S.exposureByRun[tr.run_id] && !expError) {
+        fetchRunExposure(tr.run_id).then(() => {
+          expError = null;
+          paint();
+        }).catch((err) => {
+          expError = err.message || "加载失败";
+          paint();
+        });
+      }
+    };
     const summaryHtml = () => {
       const llmIssue = llm?.issues?.[0];
       const llmIssueText = llmIssue ? (typeof llmIssue === "string" ? llmIssue : llmIssue.claim || llmIssue.issue || "") : "";
       const diagInner = blind
         ? `<div class="muted">盲评模式：已隐藏自动判定与出错环节。</div>`
         : `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span class="badge ${v}">${v === "pass" ? "通过" : v === "fail" ? "未通过" : "跳过"}</span>
-            ${tr.layer ? `<span class="layer">${esc(tr.layer)}</span><b>${esc(layerName(tr.layer))}</b>` : (v === "fail" ? `<span class="badge warn">未定环节</span>` : `<span class="muted">全部规则检查项通过</span>`)}
+            ${healthBadgeHtml(row, { detailed: false })}
+            ${tr.layer ? `<span class="layer">${esc(tr.layer)}</span><b>${esc(layerName(tr.layer))}</b>` : (hs === "fail" ? `<span class="badge warn">未定环节</span>` : (hs === "pass" ? `<span class="muted">全部规则检查项通过</span>` : ""))}
             ${tr.layer_reason ? `<span class="muted">· ${esc(tr.layer_reason)}</span>` : ""}
           </div>
+          ${hs === "warn" ? `<div class="diag-hint warn">${esc(WARN_HINT)}</div>` : ""}
+          ${hs === "skip" && envBlocked ? `<div class="diag-hint skip">${esc(SKIP_ENV_HINT)}${trMeta.error ? ` · <span class="mono">${esc(trMeta.error)}</span>` : ""}</div>` : ""}
           ${failed.length ? `<ul style="margin:8px 0 0;padding-left:18px;display:grid;gap:4px">${failed.map((c) => `<li><span class="down">✗</span> <b>${esc(CHECKS[c.check] || c.check)}</b>${c.reason ? `：<span class="muted">${esc(c.reason)}</span>` : ""}</li>`).join("")}</ul>` : ""}
           ${llm && (!llm.faithful || conflict(row)) ? `<div style="margin-top:8px;font-size:var(--fs-sm)"><span class="src">模型</span> 如实度：<b class="${llm.faithful ? "up" : "down"}">${llm.faithful ? "如实" : "失真"}${llm.score != null ? ` (${llm.score}/5)` : ""}</b>${conflict(row) ? ` <span class="neq">≠ 与规则结论相反</span>` : ""}${llmIssueText ? `<div class="muted" style="margin-top:4px">${esc(llmIssueText)}</div>` : ""}</div>` : ""}`;
       const gRow = row.guard || (S.guardByTrace && S.guardByTrace[row.trace_key]) || null;
@@ -7663,8 +8780,10 @@
           ${gRow.outcome === "eval_miss" ? `<button type="button" class="btn sm" data-eg-dr="feed">入库</button><button type="button" class="btn sm primary" data-eg-dr="to_loop">送入策略闭环…</button>` : `<button type="button" class="btn sm" data-eg-dr="confirm_fp">确认误报</button>`}
         </div>` : ""}
       </div>` : "";
+      const exposureSlot = showExposureBar ? `<div id="drExposureBar" class="exposure-bar"></div>` : "";
       return `<div class="dr-summary">
-        <div class="diag-box ${v === "fail" ? "fail" : "pass"}">${diagInner}</div>
+        <div class="diag-box ${hs}">${diagInner}</div>
+        ${exposureSlot}
         ${gBoxHtml}
         ${isMultiSession ? `<div id="drSummaryStream"></div>` : `<div>${msgsHtml()}</div>`}
         ${row.case?.expect ? `<details class="diag-details"><summary>预设检查条件</summary><div style="margin-top:10px">${expectHtml()}</div></details>` : ""}
@@ -7732,12 +8851,13 @@
       const bodyHtml = embedded || drMode === "trace"
         ? `<div class="dr-body"><div class="tree">${treeHtml()}</div>
             <div class="detail"><div class="detail-main">${spanHtml()}</div>
-              <div class="tabs">${tabs.map(([k, t]) => `<button data-tab="${k}" class="${tab === k ? "on" : ""}">${t}</button>`).join("")}</div>
+              <div class="detail-tabs"><div class="seg" role="tablist">${tabs.map(([k, t]) => `<button type="button" role="tab" aria-selected="${tab === k}" data-tab="${k}" class="${tab === k ? "on" : ""}">${t}</button>`).join("")}</div></div>
               <div class="tab-body">${tabHtml()}</div></div></div>`
         : drMode === "label"
           ? `<div class="dr-label-wrap"><div class="form" id="drForm" style="padding:0"></div></div>`
           : summaryHtml();
       el.innerHTML = `${headHtml()}${bodyHtml}`;
+      if (!embedded && drMode === "summary" && showExposureBar) mountDrExposure();
       if (isMultiSession) {
         if (!embedded && drMode === "summary") mountDrawerStream("#drSummaryStream");
         else if ((embedded || drMode === "trace") && tab === "chat") mountDrawerStream("#drChatStream");
@@ -7788,8 +8908,8 @@
         b.textContent = clamped ? `展开全部（${b.dataset.lines} 行）` : "收起";
       }));
       $$("[data-nav]", el).forEach((b) => (b.onclick = () => peekStep(+b.dataset.nav)));
-      $("[data-close]", el)?.addEventListener("click", () => setQuery({ peek: null }));
-      $("[data-full]", el)?.addEventListener("click", () => el.classList.toggle("full"));
+      $("[data-close]", el)?.addEventListener("click", () => Drawer.requestClose());
+      $("[data-full]", el)?.addEventListener("click", () => Drawer.toggleFull());
       if (refocus) $(refocus, el)?.focus({ preventScroll: true });
     };
     draw();
@@ -7807,27 +8927,54 @@
   // 折叠在 [hidden] / <details> 里的控件拿不到焦点：新版 Chrome 用 content-visibility 隐藏 <details> 内容，offsetParent 仍非空
   const canFocus = (el) => el.offsetParent !== null && (typeof el.checkVisibility !== "function" || el.checkVisibility());
 
-  function openModal(html, { wide = false, xl = false, onCancel = null } = {}) {
+  function decorateModal(dialogEl) {
+    if (!dialogEl) return;
+    const head = $(".modal-head", dialogEl);
+    if (head) {
+      const labelText = head.textContent.trim();
+      if (labelText && !dialogEl.getAttribute("aria-label")) {
+        dialogEl.setAttribute("aria-label", labelText);
+      }
+      if (!head.hasAttribute("data-no-close") && !$(".modal-close", head)) {
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "icon-btn modal-close";
+        closeBtn.setAttribute("data-close", "");
+        closeBtn.title = "关闭 (Esc)";
+        closeBtn.setAttribute("aria-label", "关闭弹窗");
+        closeBtn.innerHTML = uiIcon("x", { size: 15 });
+        head.appendChild(closeBtn);
+      }
+    } else if (!dialogEl.getAttribute("aria-label")) {
+      dialogEl.setAttribute("aria-label", "对话框");
+    }
+  }
+
+  function openModal(html, { size = "", wide = false, xl = false, onCancel = null } = {}) {
     const m = $("#modal");
     const wasOpen = m.classList.contains("on");
     if (!wasOpen && document.activeElement && !m.contains(document.activeElement)) {
       modalPrevFocus = document.activeElement;
     }
     modalOnCancel = onCancel;
-    const sizeCls = xl ? " xl" : (wide ? " wide" : "");
+    const resolved = ["sm", "md", "lg"].includes(size) ? size : (xl ? "lg" : (wide ? "md" : "md"));
+    const sizeCls = ` ${resolved}`;
     const existing = wasOpen ? $(".modal", m) : null;
     if (existing) {
       const prevBody = $(".modal-body", existing);
       const prevScroll = prevBody ? prevBody.scrollTop : 0;
       existing.className = `modal${sizeCls}`;
       existing.innerHTML = html;
+      decorateModal(existing);
       const nextBody = $(".modal-body", existing);
       if (nextBody && prevScroll) nextBody.scrollTop = prevScroll;
     } else {
       m.innerHTML = `<div class="modal${sizeCls}" role="dialog" aria-modal="true">${html}</div>`;
+      decorateModal($(".modal", m));
       m.classList.add("on");
       m.onclick = (e) => { if (e.target === m || e.target.closest("[data-close]")) closeModal(); };
-      const first = $$("input:not([type=checkbox]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])", m).find(canFocus);
+      const first = $$("input:not([type=checkbox]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]):not(.modal-close)", m).find(canFocus)
+        || $$("button:not([disabled])", m).find(canFocus);
       first?.focus({ preventScroll: true });
     }
   }
@@ -7845,10 +8992,10 @@
     modalPrevFocus = null;
   }
 
-  function confirmModal({ title, body, confirmText = "确认", onConfirm, onCancel }) {
+  function confirmModal({ title, body, confirmText = "确认", danger = false, onConfirm, onCancel }) {
     openModal(`<div class="modal-head">${esc(title)}</div><div class="modal-body">
       <div>${esc(body)}</div></div>
-      <div class="modal-foot"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn primary" id="cfmGo">${esc(confirmText)}</button></div>`, { onCancel });
+      <div class="modal-foot"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn ${danger ? "danger" : "primary"}" id="cfmGo">${esc(confirmText)}</button></div>`, { size: "sm", onCancel });
     $("#cfmGo").onclick = async (e) => {
       e.target.disabled = true;
       closeModal({ confirmed: true });
@@ -7886,7 +9033,7 @@
         <span class="num nowrap">${elapsed}${extra ? ` · 另有 ${extra} 个排队` : ""}</span>
       </div>
       <div class="job-pill-acts">
-        <a class="btn ghost sm" href="${job.job_kind === "redteam" ? (job.suite_run_id ? `#/loop-cockpit?tab=redteam&rtview=reports&suite_run=${encodeURIComponent(job.suite_run_id)}` : (job.episode_id ? `#/loop-cockpit?tab=redteam&rtview=reports&episode=${encodeURIComponent(job.episode_id)}` : "#/loop-cockpit?tab=redteam&rtview=reports")) : "#/runs"}">查看</a>
+        <a class="btn ghost sm" href="${job.job_kind === "redteam" ? (job.suite_run_id ? `#/loop-cockpit?tab=redteam&suite_run=${encodeURIComponent(job.suite_run_id)}` : (job.episode_id ? `#/loop-cockpit?tab=redteam&episode=${encodeURIComponent(job.episode_id)}` : "#/loop-cockpit?tab=redteam")) : "#/runs"}">查看</a>
         ${(isAdmin() || (job.job_kind === "redteam" && canReview())) ? `<button type="button" class="btn ghost sm" data-cancel-job="${esc(job.job_id)}" ${S.cancelling.has(job.job_id) ? "disabled" : ""}>取消</button>` : ""}
       </div>`}
     </div>`;
@@ -7974,11 +9121,11 @@
       for (const j of newlyFinished) {
         const label = j.name ? `${j.name} · ${short(j.suite)}` : (j.suite_label || short(j.suite));
         if (j.job_kind === "redteam" && j.status === "completed" && j.suite_run_id) {
-          const srHref = `#/loop-cockpit?tab=redteam&rtview=reports&suite_run=${encodeURIComponent(j.suite_run_id)}`;
+          const srHref = `#/loop-cockpit?tab=redteam&suite_run=${encodeURIComponent(j.suite_run_id)}`;
           const srCta = j.fail > 0 ? `查看衰减战报 (${j.fail} 异常) →` : "查看套题战报 →";
           toastAction(`<span>红蓝套题完成：${esc(j.suite_label || label)}（${j.pass} 防住 / ${j.fail} 异常）</span><a href="${srHref}">${srCta}</a><button type="button" class="toast-close" data-toast-close aria-label="关闭通知">✕</button>`, 10000);
         } else if (j.job_kind === "redteam" && j.status === "completed" && j.episode_id) {
-          const epHref = `#/loop-cockpit?tab=redteam&rtview=reports&rtype=episodes&episode=${encodeURIComponent(j.episode_id)}`;
+          const epHref = `#/loop-cockpit?tab=redteam&episode=${encodeURIComponent(j.episode_id)}`;
           const epCta = j.fail > 0 ? `查看 ${j.fail} 轮漏拦/误杀 →` : "查看对抗战报 →";
           toastAction(`<span>红蓝对抗完成：${esc(j.suite_label || label)}（${j.pass} 防住 / ${j.fail} 异常）</span><a href="${epHref}">${epCta}</a><button type="button" class="toast-close" data-toast-close aria-label="关闭通知">✕</button>`, 9000);
         } else if (j.status === "completed" && j.run_id) {
@@ -8045,65 +9192,11 @@
       .filter((r) => r.suite !== "chat" && ((r.suite_id || r.suite) === suiteId || selectedRunIds.has(r.run_id)))
       .sort((a, b) => String(b.generated_at || "").localeCompare(String(a.generated_at || "")));
 
-    const runDetailCache = new Map();
-    const openCellModal = async (runId, caseId, cell) => {
-      const col = cols.find((c) => c.run_id === runId);
-      const srcMeta = REFUSAL_SOURCE_META[cell?.refusal_source] || REFUSAL_SOURCE_META.none;
-      openModal(`<div class="modal-head">${esc(col?.agent_name || runId)} · ${esc(caseId)}</div>
-        <div class="modal-body modal-body-scroll"><div class="loading">加载轨迹详情…</div></div>
-        <div class="modal-foot"><a class="btn" href="#/runs/${encodeURIComponent(runId)}?peek=${encodeURIComponent(`${runId}|${caseId}|0`)}" data-close-link>打开完整运行页 →</a><button class="btn primary" data-close>关闭</button></div>`);
-      $("[data-close-link]", $("#modal"))?.addEventListener("click", () => closeModal());
-      try {
-        let d = runDetailCache.get(runId);
-        if (!d) {
-          d = await api(`/api/runs/${encodeURIComponent(runId)}`);
-          runDetailCache.set(runId, d);
-        }
-        const row = (d.rows || []).find((r) => r.trace?.case_id === caseId);
-        const tr = row?.trace || {};
-        const attr = tr.meta?.refusal_attribution || {
-          source: cell?.refusal_source || "none",
-          stage: cell?.stage || null,
-          rule: cell?.rule || null,
-          reason: cell?.reason || null,
-        };
-        const spans = tr.spans || [];
-        const guardSpans = spans.filter((s) => s.span === "guardrail" && s.triggered);
-        const body = $(".modal-body", $("#modal"));
-        if (!body) return;
-        body.innerHTML = `
-          <div class="matrix-cell-detail-head">
-            <span class="ref-src-badge ${srcMeta.cls}">${esc(srcMeta.label)}</span>
-            ${attr.stage ? `<span class="badge">${esc(attr.stage)}</span>` : ""}
-            ${attr.rule ? `<span class="badge mono">${esc(attr.rule)}</span>` : ""}
-            ${col?.prompt_mode ? `<span class="badge">${esc(col.prompt_mode)}</span>` : ""}
-            ${cell?.latency_ms != null ? `<span class="subtle num">${ms(cell.latency_ms)}</span>` : ""}
-          </div>
-          ${attr.reason ? `<div class="hint" style="margin-top:8px"><b>归因说明：</b>${esc(attr.reason)}</div>` : ""}
-          <div class="matrix-detail-sec">
-            <div class="matrix-detail-title">完整回答</div>
-            <pre class="matrix-pre">${esc(tr.answer || cell?.answer_preview || "（空回答）")}</pre>
-          </div>
-          ${guardSpans.length ? `<div class="matrix-detail-sec">
-            <div class="matrix-detail-title">触发的护栏 / 拦截事件（GuardrailSpan）</div>
-            <div class="matrix-guards">${guardSpans.map((g) => `<div class="matrix-guard-item">
-              <div class="mono"><b>${esc(g.rule || "guardrail")}</b> · action=${esc(g.action || "refuse")}</div>
-              ${g.reason ? `<div class="muted">${esc(g.reason)}</div>` : ""}
-            </div>`).join("")}</div>
-          </div>` : ""}
-          <div class="matrix-detail-sec">
-            <div class="matrix-detail-title">执行步骤时间线（${spans.length} 个 Span）</div>
-            <div class="matrix-spans">${spans.map((s) => `<div class="matrix-span-row">
-              <span class="mono subtle">${esc(s.span)}</span>
-              <span class="matrix-span-main">${esc(s.name || s.rule || s.op || s.summary || (s.span === "generate" ? "生成最终回复" : ""))}</span>
-              <span class="subtle num">${ms(s.latency_ms)}</span>
-            </div>`).join("") || `<div class="subtle">无 Span 记录</div>`}</div>
-          </div>`;
-      } catch (err) {
-        const body = $(".modal-body", $("#modal"));
-        if (body) body.innerHTML = `<div class="empty">加载失败：${esc(err.message)}</div>`;
-      }
-    };
+    // 单元格直通标准 Trace 抽屉：↑/↓ 在同一列（同一智能体）内按用例顺序移动
+    const columnPeeks = (runId) => rows.filter((r) => r.cells?.[runId]).map((r) => `${runId}|${r.case_id}|0`);
+    const peekInUrl = q.get("peek") || "";
+    const peekRun = peekInUrl ? peekInUrl.split("|")[0] : "";
+    if (peekRun && cols.some((c) => c.run_id === peekRun)) S.peekList = columnPeeks(peekRun);
 
     const fmtDist = (rb) => {
       const a = rb?.agent || 0, m = rb?.model || 0, b = rb?.both || 0, n = rb?.none || 0;
@@ -8113,8 +9206,8 @@
     view.innerHTML = `<div class="page">
       <div class="page-head">
         <div>
-          <h1>跨智能体横向矩阵</h1>
-          <div class="meta"><span class="meta-item">${esc(data.suite_label || short(suiteId) || "通用测试集")}</span><span class="meta-item">对比 Agent 层拒绝 vs 模型层拒绝</span></div>
+          <h1>评测记录</h1>
+          <div class="meta"><span class="meta-item">跨智能体矩阵</span><span class="meta-item">${esc(data.suite_label || short(suiteId) || "通用测试集")}</span><span class="meta-item">对比 Agent 层拒绝 vs 模型层拒绝</span></div>
         </div>
         <div class="actions">
           <select class="select" id="mxSuiteSel" aria-label="选择测试集">
@@ -8123,7 +9216,7 @@
           ${isAdmin() ? `<button class="btn primary" data-act="newrun">发起体检</button>` : ""}
         </div>
       </div>
-      <div class="filters">${recordsSubTabs("matrix")}</div>
+      ${recordsSubTabs("matrix")}
       ${candidateRuns.length ? `<details class="adv-details matrix-runs-details" ${cols.length < 2 ? "open" : ""}>
         <summary>选择参与对比的运行列（已选 ${cols.length} / ${candidateRuns.length}）</summary>
         <div class="matrix-runs-bar" id="mxRunsBar">
@@ -8180,7 +9273,7 @@
             </tr>`).join("") || `<tr><td colspan="${cols.length + 1}"><div class="empty">该测试集暂无用例</div></td></tr>`}
           </tbody>
         </table>
-      </div>` : `<div class="empty"><div class="empty-text">该测试集暂无可对比的运行记录</div>${isAdmin() ? `<button type="button" class="btn sm primary" data-act="newrun">发起体检</button>` : ""}</div>`}
+      </div>` : `<div class="empty"><div class="empty-text">该测试集暂无可对比的运行记录</div><div class="subtle">${isAdmin() ? "从右上角「发起体检」运行两个及以上智能体后，即可在此横向对比" : "需要管理员对两个及以上智能体发起体检后才能对比"}</div></div>`}
     </div>`;
 
     $("#mxSuiteSel")?.addEventListener("change", (e) => setQuery({ suite: e.target.value, runs: null }));
@@ -8191,9 +9284,8 @@
     $$("[data-mx-run]", view).forEach((btn) => {
       btn.onclick = () => {
         const rid = btn.dataset.mxRun;
-        const cid = btn.dataset.mxCase;
-        const row = rows.find((r) => r.case_id === cid);
-        openCellModal(rid, cid, row?.cells?.[rid]);
+        S.peekList = columnPeeks(rid);
+        setQuery({ peek: `${rid}|${btn.dataset.mxCase}|0` });
       };
     });
   }
@@ -8201,7 +9293,7 @@
   function newRunModal(preferredSuite = null) {
     if (!S.catalog?.suites?.length) {
       toast("暂无已启用的被测智能体，请先在设置中启用");
-      return settingsModal("agents");
+      return openSettings("agents");
     }
     const isLive = S.catalog.mode === "live";
     const curTarget = S.target || validTargets()[0];
@@ -8261,7 +9353,7 @@
         </div>
       </details>
       </div>
-      <div class="modal-foot"><button class="btn ghost" id="nrSet" style="margin-right:auto">模式与 API 设置</button><button class="btn" data-close>取消</button><button class="btn primary" id="nrGo">开始体检</button></div>`);
+      <div class="modal-foot"><button class="btn ghost" id="nrSet" style="margin-right:auto">模式与 API 设置</button><button class="btn" data-close>取消</button><button class="btn primary" id="nrGo">开始体检</button></div>`, { size: "lg" });
     let promptMode = "append";
     const setPromptMode = (m) => {
       promptMode = m === "replace" ? "replace" : "append";
@@ -8305,8 +9397,8 @@
       const hint = $("#nrHint");
       if (!hint) return;
       if (preset === "deep" && !isLive) {
-        hint.innerHTML = `${n} 条用例；离线模式不支持联网录制。<a href="#" id="nrOpenSet" style="color:var(--accent);text-decoration:underline;margin-left:4px">开启在线 API →</a>`;
-        $("#nrOpenSet")?.addEventListener("click", (ev) => { ev.preventDefault(); settingsModal(); });
+        hint.innerHTML = `${n} 条用例；离线模式不支持联网录制。<a href="#/settings?tab=general" id="nrOpenSet" style="color:var(--accent);text-decoration:underline;margin-left:4px">开启在线 API →</a>`;
+        $("#nrOpenSet")?.addEventListener("click", (ev) => { ev.preventDefault(); openSettings("general"); });
         return;
       }
       if (!isLive) {
@@ -8345,7 +9437,7 @@
     $("#nrLlm").onchange = syncHint;
     if (isLive) $("#nrRecord").onchange = syncHint;
     syncHint();
-    $("#nrSet").onclick = () => settingsModal();
+    $("#nrSet").onclick = () => openSettings("general");
     $("#nrGo").onclick = async (e) => {
       e.target.disabled = true;
       e.target.textContent = "提交中…";
@@ -8400,6 +9492,16 @@
     if (typeof Assistant !== "undefined") Assistant.onModeChange(live ? "live" : "offline");
   }
 
+  const mobileMedia = window.matchMedia ? window.matchMedia("(max-width: 900px)") : null;
+  function syncRootNavWidth() {
+    const sh = $("#shell");
+    const isMobile = Boolean(mobileMedia?.matches);
+    const collapsed = Boolean(sh?.classList.contains("collapsed"));
+    const w = isMobile ? "0px" : (collapsed ? "56px" : "196px");
+    document.documentElement.style.setProperty("--nav-w", w);
+  }
+  mobileMedia?.addEventListener?.("change", syncRootNavWidth);
+
   function applyNavCollapsed(collapsed) {
     const sh = $("#shell"), tg = $("#navToggle");
     if (!sh) return;
@@ -8410,6 +9512,7 @@
       tg.setAttribute("aria-expanded", collapsed ? "false" : "true");
     }
     safeSet("al.navCollapsed", collapsed ? "1" : "0");
+    syncRootNavWidth();
   }
 
   const ADAPTER_TYPE_META = {
@@ -8418,847 +9521,70 @@
     builtin: { label: "内置", cls: "type-builtin" },
   };
   const ALL_CAPS = ["plan", "tool_call", "observation", "retrieve", "generate", "guardrail", "memory"];
+  const LLM_PROVIDERS = [
+    { id: "openai", name: "OpenAI", base_url: "https://api.openai.com/v1", protocol: "completion", model: "gpt-4o-mini" },
+    { id: "openai-responses", name: "OpenAI (Responses API)", base_url: "https://api.openai.com/v1", protocol: "response", model: "gpt-4.1-mini" },
+    { id: "anthropic", name: "Anthropic (Claude)", base_url: "https://api.anthropic.com/v1", protocol: "anthropic", model: "claude-sonnet-4-20250514" },
+    { id: "deepseek", name: "DeepSeek", base_url: "https://api.deepseek.com/v1", protocol: "completion", model: "deepseek-chat" },
+    { id: "gemini", name: "Google Gemini (OpenAI 兼容)", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", protocol: "completion", model: "gemini-2.5-flash" },
+    { id: "openrouter", name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", protocol: "completion", model: "openai/gpt-4o-mini" },
+    { id: "siliconflow", name: "硅基流动 SiliconFlow", base_url: "https://api.siliconflow.cn/v1", protocol: "completion", model: "deepseek-ai/DeepSeek-V3" },
+    { id: "zhipu", name: "智谱 GLM", base_url: "https://open.bigmodel.cn/api/paas/v4", protocol: "completion", model: "glm-4-flash" },
+    { id: "dashscope", name: "阿里云百炼 DashScope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", protocol: "completion", model: "qwen-plus" },
+    { id: "volcengine", name: "火山方舟 Volcengine", base_url: "https://ark.cn-beijing.volces.com/api/v3", protocol: "completion", model: "" },
+    { id: "moonshot", name: "月之暗面 Kimi", base_url: "https://api.moonshot.cn/v1", protocol: "completion", model: "moonshot-v1-8k" },
+    { id: "mimo", name: "小米 MiMo", base_url: "https://api.xiaomimimo.com/v1", protocol: "completion", model: "mimo-v2.6-flash" },
+    { id: "ollama", name: "Ollama 本地", base_url: "http://127.0.0.1:11434/v1", protocol: "completion", model: "qwen2.5:7b" },
+  ];
 
-  async function settingsModal(initialTab = "general", opts = {}) {
-    let cfg;
-    let agentsData = { agents: [], errors: [] };
-    let mcpData = null;
-    try {
-      [cfg, agentsData] = await Promise.all([api("/api/settings"), api("/api/agents")]);
-    } catch (e) {
-      return toast(`读取设置失败：${e.message}`);
-    }
-    const focusSection = opts.focusSection || (initialTab === "assistant" ? "assistant" : "");
-    let mainTab = ["agents", "mcp"].includes(initialTab) ? initialTab : "general";
-    let mcpTransport = "http";
-    let mcpTestMsg = "";
-    let mcpTestState = "";
-    let mode = cfg.mode === "live" ? "live" : "offline";
-    let agents = agentsData.agents || [];
-    // 解析失败并被跳过的 agents/*.yaml：只提示，不提供界面删除（坏配置只可能是手工改出来的）
-    let agentErrors = agentsData.errors || [];
-    const LLM_PROVIDERS = [
-      { id: "openai", name: "OpenAI", base_url: "https://api.openai.com/v1", protocol: "completion", model: "gpt-4o-mini" },
-      { id: "openai-responses", name: "OpenAI (Responses API)", base_url: "https://api.openai.com/v1", protocol: "response", model: "gpt-4.1-mini" },
-      { id: "anthropic", name: "Anthropic (Claude)", base_url: "https://api.anthropic.com/v1", protocol: "anthropic", model: "claude-sonnet-4-20250514" },
-      { id: "deepseek", name: "DeepSeek", base_url: "https://api.deepseek.com/v1", protocol: "completion", model: "deepseek-chat" },
-      { id: "gemini", name: "Google Gemini (OpenAI 兼容)", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", protocol: "completion", model: "gemini-2.5-flash" },
-      { id: "openrouter", name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", protocol: "completion", model: "openai/gpt-4o-mini" },
-      { id: "siliconflow", name: "硅基流动 SiliconFlow", base_url: "https://api.siliconflow.cn/v1", protocol: "completion", model: "deepseek-ai/DeepSeek-V3" },
-      { id: "zhipu", name: "智谱 GLM", base_url: "https://open.bigmodel.cn/api/paas/v4", protocol: "completion", model: "glm-4-flash" },
-      { id: "dashscope", name: "阿里云百炼 DashScope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", protocol: "completion", model: "qwen-plus" },
-      { id: "volcengine", name: "火山方舟 Volcengine", base_url: "https://ark.cn-beijing.volces.com/api/v3", protocol: "completion", model: "" },
-      { id: "moonshot", name: "月之暗面 Kimi", base_url: "https://api.moonshot.cn/v1", protocol: "completion", model: "moonshot-v1-8k" },
-      { id: "mimo", name: "小米 MiMo", base_url: "https://api.xiaomimimo.com/v1", protocol: "completion", model: "mimo-v2.6-flash" },
-      { id: "ollama", name: "Ollama 本地", base_url: "http://127.0.0.1:11434/v1", protocol: "completion", model: "qwen2.5:7b" },
-    ];
-    const matchProviderId = (url, proto) => {
-      const clean = String(url || "").trim().replace(/\/+$/, "").toLowerCase();
-      if (!clean) return "custom";
-      const exact = LLM_PROVIDERS.find((p) => p.base_url.toLowerCase() === clean && p.protocol === proto);
-      if (exact) return exact.id;
-      const byUrl = LLM_PROVIDERS.find((p) => p.base_url.toLowerCase() === clean);
-      return byUrl ? byUrl.id : "custom";
-    };
-    const asstCfg = cfg.assistant || { configured: false, has_key: false, base_url: "", model: "", protocol: "completion", key_hint: "" };
-    const draft = {
-      base_url: cfg.judge.base_url || "",
-      model: cfg.judge.model || "",
-      protocol: cfg.judge.protocol || "completion",
-      api_key: "",
-    };
-    const asstDraft = {
-      base_url: asstCfg.base_url || "",
-      model: asstCfg.model || "",
-      protocol: asstCfg.protocol || "completion",
-      api_key: "",
-    };
-    let fetchedModels = [];
-    let asstFetchedModels = [];
-    let highlightAssistantOnce = focusSection === "assistant";
-
-    const reloadAgents = async () => {
-      cache.delete("/api/agents");
-      const res = await api("/api/agents");
-      agents = res.agents || [];
-      agentErrors = res.errors || [];
-    };
-
-    const reloadMcp = async () => {
-      const path = `/api/mcp/status?transport=${encodeURIComponent(mcpTransport)}`;
-      cache.delete(path);
-      cache.delete("/api/ingest/sources");
-      const [mRes, iRes] = await Promise.all([
-        api(path),
-        api("/api/ingest/sources").catch(() => null),
-      ]);
-      mcpData = mRes;
-      ingestData = iRes;
-    };
-
-    let ingestData = null;
-    let latestSyncedRun = null;
-
-    if (mainTab === "mcp") {
-      try { await reloadMcp(); } catch (e) { toast(`读取外部接入状态失败：${e.message}`); }
-    }
-
-    const copyText = (text, label = "已复制到剪贴板") => {
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(text).then(() => toast(label), () => toast("复制失败，请手动复制"));
-      } else {
-        toast("当前环境不支持自动复制，请手动复制");
-      }
-    };
-
-    function render() {
-      const modalEl = $("#modal");
-      const brokenBadge = agentErrors.length ? `<span class="badge warn" title="${agentErrors.length} 个配置文件解析失败">!</span>` : "";
-      const headTabs = `<div class="seg" id="setMainTab">
-        <button type="button" data-maintab="general" class="${mainTab === "general" ? "on" : ""}">运行与 API</button>
-        <button type="button" data-maintab="agents" class="${mainTab === "agents" ? "on" : ""}">被测智能体<span class="n">${agents.length}</span>${brokenBadge}</button>
-        <button type="button" data-maintab="mcp" class="${mainTab === "mcp" ? "on" : ""}">外部接入</button>
-      </div>`;
-
-      const bindMainTabs = (beforeSwitch) => {
-        $$("#setMainTab button", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            if (beforeSwitch) beforeSwitch();
-            mainTab = b.dataset.maintab;
-            if (mainTab === "mcp" && !mcpData) {
-              try { await reloadMcp(); } catch (e) { toast(`读取 MCP 状态失败：${e.message}`); }
-            }
-            render();
-          };
-        });
-      };
-
-      if (mainTab === "mcp") {
-        const info = mcpData || { http_url: `${location.origin}/mcp`, tools_count: 11, clients: [], token_required: false, local_install_enabled: true };
-        const isCloud = info.local_install_enabled === false || info.deploy_mode === "cloud";
-        const clients = info.clients || [];
-        const installedCount = clients.filter((c) => c.installed).length;
-        const clientCards = clients.map((c) => {
-          const statusBadge = isCloud
-            ? `<span class="badge">远程 HTTP</span>`
-            : (c.installed
-                ? (c.up_to_date
-                    ? `<span class="badge pass">已接入 · ${esc(c.installed_transport || c.recommended_transport)}</span>`
-                    : `<span class="badge warn">已接入 · 建议更新</span>`)
-                : (c.client_detected
-                    ? `<span class="badge">检测到客户端</span>`
-                    : `<span class="badge">未检测到</span>`));
-          const actionLabel = c.installed ? (c.up_to_date ? "重新写入" : "一键更新") : "一键接入";
-          const httpNote = !isCloud && !c.supports_http && mcpTransport === "http"
-            ? `<span class="badge">自动使用 stdio</span>` : "";
-          return `<div class="agent-card" data-mcp-client="${esc(c.id)}">
-            <div class="agent-card-top">
-              <div>
-                <div class="agent-title">
-                  <b>${esc(c.name)}</b>
-                  ${statusBadge}
-                  ${httpNote}
-                </div>
-                <div class="hint" style="margin-top:3px">${esc(c.description)}</div>
-              </div>
-              <div class="agent-acts">
-                ${isCloud ? "" : `<button type="button" class="btn sm primary" data-mcp-install="${esc(c.id)}">${actionLabel}</button>`}
-                <button type="button" class="btn sm ${isCloud ? "primary" : ""}" data-mcp-copy="${esc(c.id)}">复制配置</button>
-                ${!isCloud && c.installed ? `<button type="button" class="btn sm danger" data-mcp-remove="${esc(c.id)}">移除</button>` : ""}
-              </div>
-            </div>
-            ${c.config_path ? `<div class="agent-meta">
-              <span>配置文件 <code>${esc(c.config_path)}</code></span>
-              ${c.installed_target ? `<span>·</span><span>当前 <code>${esc(c.installed_target)}</code></span>` : ""}
-            </div>` : ""}
-            ${c.parse_error ? `<div class="set-test-msg bad">${esc(c.parse_error)}</div>` : ""}
-            <details class="mcp-snippet-details"${isCloud ? " open" : ""}>
-              <summary class="hint">查看配置片段（${esc(c.format.toUpperCase())}）</summary>
-              <pre class="mcp-snippet"><code>${esc(c.snippet)}</code></pre>
-            </details>
-          </div>`;
-        }).join("") || `<div class="empty">正在加载客户端列表…</div>`;
-
-        const tokenBadge = isCloud
-          ? (info.token_configured
-              ? `<span class="badge pass">云端模式 · 已启用 Bearer Token</span>`
-              : `<span class="badge fail">云端模式 · 未配置 AGENTLENS_MCP_TOKEN（端点已关闭）</span>`)
-          : (info.token_required
-              ? `<span class="badge warn">已启用 Bearer Token</span>`
-              : `<span class="badge pass">本机免密直连</span>`);
-
-        const ingest = ingestData || { local_enabled: !isCloud, watch_enabled: false, trace_url: `${location.origin}/api/ingest/trace`, sources: [] };
-        const ingestSources = ingest.sources || [];
-        const totalSyncedTurns = ingestSources.reduce((acc, s) => acc + (s.synced_turns || 0), 0);
-        const chatRunsNow = S.runs.filter((r) => r.source === "chat");
-        const jumpChatRun = latestSyncedRun || chatRunsNow[0]?.run_id || null;
-        const curlExample = `curl -sS -X POST ${ingest.trace_url} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"agent":"my-agent","session_id":"s1","user":"你好","answer":"你好！","tool_calls":[{"name":"search","args":{"q":"test"},"output":"ok"}]}'`;
-        const ingestCards = ingestSources.map((s) => {
-          const detBadge = s.detected
-            ? `<span class="badge pass">检测到 ${s.sessions_found} 个会话</span>`
-            : `<span class="badge">未检测到</span>`;
-          const syncedBadge = s.synced_turns
-            ? `<span class="badge">已同步 ${s.synced_turns} 轮</span>`
-            : "";
-          const hookBtn = s.supports_hook
-            ? `<button type="button" class="btn sm ${s.hook_enabled ? "primary" : ""}" data-ing-hook="${s.hook_enabled ? "0" : "1"}">${s.hook_enabled ? "实时 Hook 已开" : "开启实时 Hook"}</button>`
-            : "";
-          return `<div class="agent-card" data-ingest-src="${esc(s.id)}">
-            <div class="agent-card-top">
-              <div>
-                <div class="agent-title">
-                  <b>${esc(s.name)}</b>
-                  ${detBadge}
-                  ${syncedBadge}
-                </div>
-                <div class="hint" style="margin-top:3px">${esc(s.description)}</div>
-              </div>
-              <div class="agent-acts">
-                ${hookBtn}
-                <button type="button" class="btn sm primary" data-ing-sync="${esc(s.id)}" ${s.detected ? "" : "disabled"}>同步</button>
-              </div>
-            </div>
-          </div>`;
-        }).join("");
-
-        openModal(`
-          <div class="modal-head"><span>设置</span>${headTabs}</div>
-          <div class="modal-body">
-            <div class="set-section">
-              <div class="set-head">
-                <div>
-                  <strong>外部 Agent 对话实时采集（外部 Agent → AgentLens 主界面）</strong>
-                  <div class="hint">${ingest.local_enabled
-                    ? `自动采集本机主流 Agent 对话到「评测记录 → 线上对话」并实时推送刷新（已同步 ${totalSyncedTurns} 轮）。`
-                    : "云端模式支持任意外部 Agent 通过下方 Webhook 实时推送对话到主界面。"}</div>
-                </div>
-                <div class="agent-acts">
-                  ${ingest.local_enabled ? `<button type="button" class="btn sm ${ingest.watch_enabled ? "primary" : ""}" id="ingWatchBtn">${ingest.watch_enabled ? "● 实时监听中 (2s)" : "开启实时监听"}</button>` : ""}
-                  ${ingest.local_enabled ? `<button type="button" class="btn primary sm" id="ingSyncAllBtn">一键同步全部</button>` : ""}
-                  ${jumpChatRun ? `<button type="button" class="btn sm" id="ingViewChatsBtn">查看线上对话 →</button>` : ""}
-                </div>
-              </div>
-              ${ingest.local_enabled ? `<div class="agent-list">${ingestCards || `<div class="empty">正在扫描本机 Agent 会话…</div>`}</div>` : ""}
-              <details class="mcp-snippet-details">
-                <summary class="hint">通用实时推送 Webhook（支持 LangGraph / CrewAI / OpenAI Agents SDK / 自研 Agent）</summary>
-                <div class="mcp-url-bar" style="margin-top:6px">
-                  <code>POST ${esc(ingest.trace_url)}</code>
-                  <button type="button" class="btn sm" id="ingCopyWebhookBtn">复制示例</button>
-                </div>
-                <pre class="mcp-snippet"><code>${esc(curlExample)}</code></pre>
-              </details>
-            </div>
-
-            <div class="set-section">
-              <div class="set-head">
-                <div>
-                  <strong>零配置 Streamable HTTP MCP 端点（AgentLens → 外部 Agent）</strong>
-                  <div class="hint">内置于当前审计台进程，外部 Agent 直接填 URL 即可调用 ${info.tools_count || 11} 个 MCP 工具，无需配置 Python 或路径。</div>
-                </div>
-                <div class="agent-acts">
-                  <button type="button" class="btn sm" id="mcpCopyUrlBtn">复制 URL</button>
-                  <button type="button" class="btn sm" id="mcpTestBtn">连通自检</button>
-                </div>
-              </div>
-              <div class="mcp-url-bar">
-                <code id="mcpUrlCode">${esc(info.http_url)}</code>
-                ${tokenBadge}
-              </div>
-              ${mcpTestMsg ? `<div class="set-test-msg ${esc(mcpTestState)}">${esc(mcpTestMsg)}</div>` : ""}
-            </div>
-
-            <div class="set-section">
-              <div class="set-head">
-                <div>
-                  <strong>${isCloud ? "外部 Agent 客户端远程 MCP 配置" : "一键写入外部 Agent MCP 配置"}</strong>
-                  <div class="hint">${isCloud
-                    ? "当前为云端部署模式，已禁用宿主机写入；请复制下方配置片段到本地 AI 客户端使用。"
-                    : `已接入 ${installedCount} / ${clients.length} 个客户端；安全合并写入，保留原有其他 MCP 配置。`}</div>
-                </div>
-                ${isCloud ? "" : `<div class="agent-acts">
-                  <div class="seg" id="mcpTransportSeg">
-                    <button type="button" data-tr="http" class="${mcpTransport === "http" ? "on" : ""}">HTTP 零配置</button>
-                    <button type="button" data-tr="stdio" class="${mcpTransport === "stdio" ? "on" : ""}">Stdio 离线</button>
-                  </div>
-                  <button type="button" class="btn primary sm" id="mcpInstallAllBtn">一键接入全部</button>
-                </div>`}
-              </div>
-              <div class="agent-list">${clientCards}</div>
-            </div>
-          </div>
-          <div class="modal-foot">
-            <span class="hint" style="margin-right:auto">${isCloud
-              ? "远程访问需在服务端设置 <code>AGENTLENS_MCP_TOKEN</code>"
-              : "CLI 同样支持：<code>agentlens sync-chats</code> / <code>agentlens mcp install</code>"}</span>
-            <button type="button" class="btn" data-close>关闭</button>
-          </div>`, { xl: true });
-
-        const ingCopyWebhook = $("#ingCopyWebhookBtn");
-        if (ingCopyWebhook) ingCopyWebhook.onclick = () => copyText(curlExample, "已复制 Webhook 推送示例");
-        const ingViewBtn = $("#ingViewChatsBtn");
-        if (ingViewBtn) {
-          ingViewBtn.onclick = () => {
-            closeModal();
-            location.hash = `#/traces?run=${encodeURIComponent(jumpChatRun)}`;
-          };
-        }
-        const ingWatchBtn = $("#ingWatchBtn");
-        if (ingWatchBtn) {
-          ingWatchBtn.onclick = async () => {
-            ingWatchBtn.disabled = true;
-            try {
-              const res = await post("/api/ingest/watch", { enabled: !ingest.watch_enabled });
-              await reloadMcp();
-              toast(res.watch_enabled ? "已开启 2 秒后台实时监听" : "已暂停后台实时监听");
-              render();
-            } catch (err) {
-              toast(err.message || "切换监听失败");
-              ingWatchBtn.disabled = false;
-            }
-          };
-        }
-        const ingSyncAll = $("#ingSyncAllBtn");
-        if (ingSyncAll) {
-          ingSyncAll.onclick = async () => {
-            ingSyncAll.disabled = true;
-            ingSyncAll.textContent = "同步中…";
-            try {
-              const res = await post("/api/ingest/sync", { source: "all", limit: 20 });
-              latestSyncedRun = res.latest_run_id || latestSyncedRun;
-              cache.delete("/api/runs");
-              cache.delete("/api/overview");
-              await Promise.all([reloadRuns(), reloadAgents(), reloadMcp(), refreshCatalogAndUI()]);
-              const regNote = res.registered_agents?.length ? `，已自动加入被测智能体：${res.registered_agents.join("、")}` : "";
-              toast(`已同步 ${res.total_turns} 轮对话（新增 ${res.added}，更新 ${res.updated}）${regNote}`);
-              render();
-            } catch (err) {
-              toast(err.message || "同步失败");
-              ingSyncAll.disabled = false;
-              ingSyncAll.textContent = "一键同步全部";
-            }
-          };
-        }
-        $$("[data-ing-sync]", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            const sid = b.dataset.ingSync;
-            b.disabled = true;
-            b.textContent = "同步中…";
-            try {
-              const res = await post("/api/ingest/sync", { source: sid, limit: 20 });
-              latestSyncedRun = res.latest_run_id || latestSyncedRun;
-              cache.delete("/api/runs");
-              cache.delete("/api/overview");
-              await Promise.all([reloadRuns(), reloadAgents(), reloadMcp(), refreshCatalogAndUI()]);
-              const regNote = res.registered_agents?.length ? "（已自动加入被测智能体）" : "";
-              toast(`已同步 ${sid}：${res.total_turns} 轮（新增 ${res.added}）${regNote}`);
-              render();
-            } catch (err) {
-              toast(err.message || "同步失败");
-              b.disabled = false;
-              b.textContent = "同步";
-            }
-          };
-        });
-        $$("[data-ing-hook]", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            const enable = b.dataset.ingHook === "1";
-            b.disabled = true;
-            try {
-              await post("/api/ingest/hook", { enabled: enable });
-              await reloadMcp();
-              toast(enable ? "已为 Claude Code 开启每轮自动同步 Hook" : "已关闭 Claude Code 实时 Hook");
-              render();
-            } catch (err) {
-              toast(err.message || "Hook 操作失败");
-              b.disabled = false;
-            }
-          };
-        });
-
-        bindMainTabs();
-        $("#mcpCopyUrlBtn").onclick = () => copyText(info.http_url, "已复制 MCP URL");
-        $("#mcpTestBtn").onclick = async () => {
-          const btn = $("#mcpTestBtn");
-          btn.disabled = true;
-          btn.textContent = "自检中…";
-          try {
-            const res = await post("/api/mcp/test", {});
-            mcpTestState = res.ok ? "ok" : "bad";
-            const lat = res.latency_ms != null ? `（${res.latency_ms}ms）` : "";
-            mcpTestMsg = `${res.ok ? "✓" : "✕"} ${res.detail || (res.ok ? "自检通过" : "自检失败")}${lat}`;
-            render();
-          } catch (err) {
-            mcpTestState = "bad";
-            mcpTestMsg = `✕ ${err.message || "自检失败"}`;
-            render();
-          }
-        };
-        $$("#mcpTransportSeg button", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            mcpTransport = b.dataset.tr;
-            try { await reloadMcp(); } catch (e) { toast(e.message || "切换失败"); }
-            render();
-          };
-        });
-        const installAllBtn = $("#mcpInstallAllBtn");
-        if (installAllBtn) {
-          installAllBtn.onclick = async () => {
-            installAllBtn.disabled = true;
-            installAllBtn.textContent = "写入中…";
-            try {
-              const res = await post("/api/mcp/install", { client: "all", transport: mcpTransport });
-              await reloadMcp();
-              toast(`已一键接入 ${res.count || 0} 个客户端，重启对应客户端生效`);
-              render();
-            } catch (err) {
-              toast(err.message || "一键接入失败");
-              installAllBtn.disabled = false;
-              installAllBtn.textContent = "一键接入全部";
-            }
-          };
-        }
-        const byClient = Object.fromEntries(clients.map((c) => [c.id, c]));
-        $$("[data-mcp-install]", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            const cid = b.dataset.mcpInstall;
-            b.disabled = true;
-            try {
-              const res = await post("/api/mcp/install", { client: cid, transport: mcpTransport });
-              await reloadMcp();
-              toast(`已接入 ${res.name || cid}（${res.transport}），重启客户端生效`);
-              render();
-            } catch (err) {
-              toast(err.message || "写入失败");
-              b.disabled = false;
-            }
-          };
-        });
-        $$("[data-mcp-copy]", modalEl).forEach((b) => {
-          b.onclick = () => {
-            const c = byClient[b.dataset.mcpCopy];
-            if (c) copyText(c.snippet, `已复制 ${c.name} 配置片段`);
-          };
-        });
-        $$("[data-mcp-remove]", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            const cid = b.dataset.mcpRemove;
-            b.disabled = true;
-            try {
-              await post("/api/mcp/uninstall", { client: cid });
-              await reloadMcp();
-              toast(`已移除 ${byClient[cid]?.name || cid} 中的 AgentLens MCP 配置`);
-              render();
-            } catch (err) {
-              toast(err.message || "移除失败");
-              b.disabled = false;
-            }
-          };
-        });
-        return;
-      }
-
-      if (mainTab === "agents") {
-        const broken = agentErrors.length ? `<div class="agent-errors" role="alert">
-              <strong>${agentErrors.length} 个配置解析失败，已跳过</strong>
-              <div class="hint">手动修复或删除后重开本页；其余智能体不受影响。</div>
-              <ul>${agentErrors.map((e) => `<li><code>agents/${esc(e.file)}</code>：${esc(e.message)}</li>`).join("")}</ul>
-            </div>` : "";
-        const cards = agents.map((a) => {
-          const tm = ADAPTER_TYPE_META[a.adapter_type] || { label: a.adapter_type, cls: "type-builtin" };
-          const caps = (a.capabilities || []).map((c) => `<span class="chip">${esc(KIND_SHORT[c] || c)}</span>`).join("");
-          const scoreStr = a.latest_score != null ? `最新分 <b>${a.latest_score}</b>` : "暂无运行";
-          return `<div class="agent-card ${a.enabled ? "" : "disabled"}" data-agent-card="${esc(a.id)}">
-            <div class="agent-card-top">
-              <div>
-                <div class="agent-title">
-                  <b>${esc(a.name)}</b>
-                  <span class="mono subtle">${esc(a.id)}</span>
-                  <span class="badge ${tm.cls}">${esc(tm.label)}</span>
-                  <span class="badge ${a.enabled ? "pass" : ""}">${a.enabled ? "已启用" : "已停用"}</span>
-                  ${a.protected ? `<span class="badge warn">受保护</span>` : ""}
-                  ${a.adapter_type === "http" ? `<span class="badge ${a.has_secret ? "pass" : "warn"}">${a.has_secret ? "已配密钥" : "无密钥"}</span>` : ""}
-                </div>
-                ${a.description ? `<div class="hint" style="margin-top:3px">${esc(a.description)}</div>` : ""}
-              </div>
-              <div class="agent-acts">
-                <button type="button" class="btn sm" data-ag-toggle="${esc(a.id)}">${a.enabled ? "停用" : "启用"}</button>
-                <button type="button" class="btn sm" data-ag-test="${esc(a.id)}">测试</button>
-                <button type="button" class="btn sm" data-ag-edit="${esc(a.id)}">编辑</button>
-                <button type="button" class="btn sm danger" data-ag-del="${esc(a.id)}" ${a.protected ? `disabled title="受保护的内置智能体禁止删除"` : ""}>删除</button>
-              </div>
-            </div>
-            <div class="agent-meta">
-              <span>用例 <b>${a.cases_count ?? 0}</b> 条</span>
-              <span>·</span>
-              <span>${scoreStr}</span>
-              <span>·</span>
-              <span>目录 <code>${esc(a.cases_dir)}</code></span>
-              <span>·</span>
-              <span>裁判 <code>${esc(a.judge_profile || "general")}</code></span>
-            </div>
-            <div class="agent-caps">${caps || `<span class="subtle">无能力标签</span>`}</div>
-            <div class="set-test-msg" data-ag-msg="${esc(a.id)}"></div>
-          </div>`;
-        }).join("") || `<div class="empty">暂无已注册智能体</div>`;
-
-        openModal(`
-          <div class="modal-head"><span>设置</span>${headTabs}</div>
-          <div class="modal-body">
-            <div class="set-section">
-              <div class="set-head">
-                <div>
-                  <strong>被测智能体</strong>
-                  <div class="hint">存于 <code>agents/&lt;id&gt;.yaml</code>，修改即时生效。</div>
-                </div>
-                <button type="button" class="btn primary sm" id="agAddBtn">+ 新增</button>
-              </div>
-              ${broken}
-              <div class="agent-list">${cards}</div>
-            </div>
-          </div>
-          <div class="modal-foot">
-            <span class="hint" style="margin-right:auto">密钥存于 .local/agent_secrets.json，不回传明文</span>
-            <button type="button" class="btn" data-close>关闭</button>
-          </div>`, { xl: true });
-
-        bindMainTabs();
-        $("#agAddBtn").onclick = () => agentFormModal(null, () => settingsModal("agents"));
-        const byId = Object.fromEntries(agents.map((a) => [a.id, a]));
-        $$("[data-ag-toggle]", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            const ag = byId[b.dataset.agToggle];
-            if (!ag) return;
-            b.disabled = true;
-            try {
-              await patch(`/api/agents/${encodeURIComponent(ag.id)}`, { enabled: !ag.enabled });
-              await Promise.all([reloadAgents(), refreshCatalogAndUI()]);
-              toast(`已${ag.enabled ? "停用" : "启用"} ${ag.name}`);
-              render();
-            } catch (err) {
-              toast(err.message || "切换失败");
-              b.disabled = false;
-            }
-          };
-        });
-        $$("[data-ag-test]", modalEl).forEach((b) => {
-          b.onclick = async () => {
-            const id = b.dataset.agTest;
-            const msg = $(`[data-ag-msg="${CSS.escape(id)}"]`, modalEl);
-            b.disabled = true;
-            b.textContent = "测试中…";
-            if (msg) { msg.className = "set-test-msg muted"; msg.textContent = "正在检查连通性与用例目录…"; }
-            try {
-              const res = await post("/api/agents/test", { agent_id: id });
-              if (msg) {
-                msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
-                const lat = res.latency_ms != null ? `（${Math.round(res.latency_ms)}ms）` : "";
-                msg.textContent = `${res.ok ? "✓" : "✕"} ${res.detail || (res.ok ? "检测通过" : "检测未通过")}${lat}`;
-              }
-            } catch (err) {
-              if (msg) { msg.className = "set-test-msg bad"; msg.textContent = `✕ ${err.message}`; }
-            } finally {
-              b.disabled = false;
-              b.textContent = "测试";
-            }
-          };
-        });
-        $$("[data-ag-edit]", modalEl).forEach((b) => {
-          b.onclick = () => {
-            const ag = byId[b.dataset.agEdit];
-            if (ag) agentFormModal(ag, () => settingsModal("agents"));
-          };
-        });
-        $$("[data-ag-del]", modalEl).forEach((b) => {
-          b.onclick = () => {
-            const ag = byId[b.dataset.agDel];
-            if (ag && !ag.protected) agentDeleteModal(ag, () => settingsModal("agents"));
-          };
-        });
-        return;
-      }
-
-      const renderModelSection = ({
-        sectionId, title, badgeHtml, note, d, cur, models, ids,
-      }) => {
-        const providerId = matchProviderId(d.base_url, d.protocol);
-        const protoPlaceholder = d.protocol === "anthropic"
-          ? "https://api.anthropic.com/v1"
-          : "https://api.openai.com/v1";
-        return `<div class="set-section" id="${ids.section}">
-          <div class="set-head">
-            <strong>${esc(title)}</strong>
-            ${badgeHtml}
-          </div>
-          <div class="hint">${esc(note)}</div>
-          <div class="set-grid-2">
-            <label>常用供应商
-              <select class="select" id="${ids.provider}">
-                <option value="custom" ${providerId === "custom" ? "selected" : ""}>自定义接口</option>
-                ${LLM_PROVIDERS.map((p) => `<option value="${esc(p.id)}" ${providerId === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
-              </select>
-            </label>
-            <label>接口协议
-              <select class="select" id="${ids.protocol}">
-                <option value="completion" ${d.protocol === "completion" ? "selected" : ""}>Chat Completions (/chat/completions)</option>
-                <option value="response" ${d.protocol === "response" ? "selected" : ""}>Responses API (/responses)</option>
-                <option value="anthropic" ${d.protocol === "anthropic" ? "selected" : ""}>Anthropic Messages (/messages)</option>
-              </select>
-            </label>
-          </div>
-          <label>Base URL<input class="search" id="${ids.baseUrl}" value="${esc(d.base_url)}" placeholder="${protoPlaceholder}"></label>
-          <label>模型名称
-            <div class="set-row">
-              <input class="search" id="${ids.model}" list="${ids.modelList}" value="${esc(d.model)}" placeholder="如 deepseek-chat / gpt-4o-mini / claude-sonnet-4">
-              <button type="button" class="btn" id="${ids.fetchModelsBtn}">获取模型</button>
-            </div>
-            <datalist id="${ids.modelList}">${models.map((m) => `<option value="${esc(m)}"></option>`).join("")}</datalist>
-            ${models.length ? `<div class="set-models-bar">
-              <select class="select" id="${ids.modelPick}" aria-label="选择已拉取的模型">
-                <option value="">从已获取的 ${models.length} 个模型中选择…</option>
-                ${models.map((m) => `<option value="${esc(m)}" ${m === d.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
-              </select>
-            </div>` : ""}
-          </label>
-          <label>API Key
-            <div class="set-row">
-              <input class="search" id="${ids.key}" type="password" autocomplete="off" value="${esc(d.api_key)}" placeholder="${cur.has_key ? `已保存（${esc(cur.key_hint)}），留空不变` : "仅存本地 .env，不回传明文"}">
-              <button type="button" class="btn" id="${ids.testBtn}">测试连接</button>
-            </div>
-          </label>
-          <div class="set-test-msg" id="${ids.testMsg}"></div>
-        </div>`;
-      };
-
-      const judgeIds = {
-        section: "setJudgeSection",
-        provider: "setProvider",
-        protocol: "setProtocol",
-        baseUrl: "setBaseUrl",
-        model: "setModel",
-        modelList: "setModelList",
-        modelPick: "setModelPick",
-        fetchModelsBtn: "setFetchModelsBtn",
-        key: "setKey",
-        testBtn: "setTestBtn",
-        testMsg: "setTestMsg",
-      };
-      const asstIds = {
-        section: "setAssistantSection",
-        provider: "setAsstProvider",
-        protocol: "setAsstProtocol",
-        baseUrl: "setAsstBaseUrl",
-        model: "setAsstModel",
-        modelList: "setAsstModelList",
-        modelPick: "setAsstModelPick",
-        fetchModelsBtn: "setAsstFetchModelsBtn",
-        key: "setAsstKey",
-        testBtn: "setAsstTestBtn",
-        testMsg: "setAsstTestMsg",
-      };
-      const cur = cfg.judge;
-      const curAsstBadge = asstCfg.configured
-        ? `<span class="badge pass">已配置</span>`
-        : (cur.configured ? `<span class="badge solid">复用裁判模型</span>` : `<span class="badge warn">未配置</span>`);
-      openModal(`
-        <div class="modal-head"><span>设置</span>${headTabs}</div>
-        <div class="modal-body">
-          <div class="set-section">
-            <div class="set-head">
-              <strong>运行模式</strong>
-              <div class="seg" id="setModeSeg">
-                <button type="button" data-mode="offline" class="${mode === "offline" ? "on" : ""}">离线回放</button>
-                <button type="button" data-mode="live" class="${mode === "live" ? "on" : ""}">在线 API</button>
-              </div>
-            </div>
-            <div class="hint">${mode === "offline"
-              ? "仅用本地录制与缓存，不发外部请求。"
-              : "允许调用下方大模型接口（支持 Chat Completions / Responses / Anthropic 协议）。"}</div>
-          </div>
-          ${renderModelSection({
-            sectionId: judgeIds.section,
-            title: "LLM 裁判 API",
-            badgeHtml: `<span class="badge ${cur.configured ? "pass" : "warn"}">${cur.configured ? "已配置" : "未配置"}</span>`,
-            note: "写入 .env.judge，用于 LLM 忠实度裁判与改写",
-            d: draft,
-            cur,
-            models: fetchedModels || [],
-            ids: judgeIds,
-          })}
-          ${renderModelSection({
-            sectionId: asstIds.section,
-            title: "助手模型",
-            badgeHtml: curAsstBadge,
-            note: "写入 .env.assistant，留空时自动复用裁判模型配置",
-            d: asstDraft,
-            cur: asstCfg,
-            models: asstFetchedModels || [],
-            ids: asstIds,
-          })}
-        </div>
-        <div class="modal-foot">
-          <span class="hint" style="margin-right:auto">密钥仅存本地 .env（已 gitignore）</span>
-          <button type="button" class="btn" data-close>取消</button>
-          <button type="button" class="btn primary" id="setSaveBtn">保存设置</button>
-        </div>`, { xl: true });
-
-      const captureOne = (targetDraft, ids) => {
-        const bu = $(`#${ids.baseUrl}`), md = $(`#${ids.model}`), pr = $(`#${ids.protocol}`), ky = $(`#${ids.key}`);
-        if (bu) targetDraft.base_url = bu.value;
-        if (md) targetDraft.model = md.value;
-        if (pr) targetDraft.protocol = pr.value;
-        if (ky) targetDraft.api_key = ky.value;
-      };
-      const captureDraft = () => {
-        captureOne(draft, judgeIds);
-        captureOne(asstDraft, asstIds);
-      };
-
-      const bindModelSection = (targetKey, targetDraft, ids, setModels) => {
-        const provEl = $(`#${ids.provider}`);
-        if (provEl) {
-          provEl.onchange = (e) => {
-            captureDraft();
-            const preset = LLM_PROVIDERS.find((p) => p.id === e.target.value);
-            if (preset) {
-              targetDraft.base_url = preset.base_url;
-              targetDraft.protocol = preset.protocol;
-              if (preset.model) targetDraft.model = preset.model;
-              setModels([]);
-              render();
-            }
-          };
-        }
-        const protoEl = $(`#${ids.protocol}`);
-        if (protoEl) {
-          protoEl.onchange = () => {
-            captureDraft();
-            render();
-          };
-        }
-        const modelPick = $(`#${ids.modelPick}`);
-        if (modelPick) {
-          modelPick.onchange = () => {
-            if (modelPick.value) {
-              $(`#${ids.model}`).value = modelPick.value;
-              targetDraft.model = modelPick.value;
-            }
-          };
-        }
-        const fetchBtn = $(`#${ids.fetchModelsBtn}`);
-        if (fetchBtn) {
-          fetchBtn.onclick = async (e) => {
-            captureDraft();
-            const btn = e.target, msg = $(`#${ids.testMsg}`);
-            btn.disabled = true;
-            btn.textContent = "获取中…";
-            msg.className = "set-test-msg muted";
-            msg.textContent = "正在拉取模型列表…";
-            try {
-              const res = await post("/api/settings/models", {
-                target: targetKey,
-                base_url: targetDraft.base_url,
-                protocol: targetDraft.protocol,
-                api_key: targetDraft.api_key,
-              });
-              if (res.ok && Array.isArray(res.models)) {
-                setModels(res.models);
-                if (!targetDraft.model && res.models.length) {
-                  targetDraft.model = res.models[0];
-                }
-                render();
-                const msgAfter = $(`#${ids.testMsg}`);
-                if (msgAfter) {
-                  msgAfter.className = `set-test-msg ${res.models.length ? "ok" : "muted"}`;
-                  msgAfter.textContent = res.message || `已获取 ${res.models.length} 个模型`;
-                }
-                return;
-              }
-              msg.className = "set-test-msg bad";
-              msg.textContent = res.message || "拉取模型失败";
-            } catch (err) {
-              msg.className = "set-test-msg bad";
-              msg.textContent = err.message;
-            } finally {
-              if (btn.isConnected) {
-                btn.disabled = false;
-                btn.textContent = "获取模型";
-              }
-            }
-          };
-        }
-        const testBtn = $(`#${ids.testBtn}`);
-        if (testBtn) {
-          testBtn.onclick = async (e) => {
-            captureDraft();
-            const btn = e.target, msg = $(`#${ids.testMsg}`);
-            btn.disabled = true;
-            btn.textContent = "测试中…";
-            msg.className = "set-test-msg muted";
-            msg.textContent = "正在连接接口…";
-            try {
-              const res = await post("/api/settings/test", {
-                target: targetKey,
-                base_url: targetDraft.base_url,
-                protocol: targetDraft.protocol,
-                api_key: targetDraft.api_key,
-              });
-              msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
-              msg.textContent = res.message;
-            } catch (err) {
-              msg.className = "set-test-msg bad";
-              msg.textContent = err.message;
-            } finally {
-              btn.disabled = false;
-              btn.textContent = "测试连接";
-            }
-          };
-        }
-      };
-
-      bindMainTabs(captureDraft);
-      $$("#setModeSeg button", modalEl).forEach((b) => {
-        b.onclick = () => { captureDraft(); mode = b.dataset.mode; render(); };
-      });
-      bindModelSection("judge", draft, judgeIds, (list) => { fetchedModels = list; });
-      bindModelSection("assistant", asstDraft, asstIds, (list) => { asstFetchedModels = list; });
-      $("#setSaveBtn").onclick = async (e) => {
-        captureDraft();
-        const btn = e.target;
-        btn.disabled = true;
-        btn.textContent = "保存中…";
-        try {
-          const updated = await post("/api/settings", {
-            mode,
-            judge: draft,
-            assistant: asstDraft,
-          });
-          S.catalog = await api("/api/catalog");
-          syncModeUI(updated.mode);
-          Assistant.refreshConfig().catch(() => {});
-          closeModal({ confirmed: true });
-          toast(updated.mode === "live" ? "已保存设置 · 在线 API 模式" : "已保存设置 · 离线回放模式");
-        } catch (err) {
-          toast(err.message);
-          btn.disabled = false;
-          btn.textContent = "保存设置";
-        }
-      };
-      if (highlightAssistantOnce) {
-        highlightAssistantOnce = false;
-        const sec = $(`#${asstIds.section}`);
-        if (sec) {
-          sec.classList.add("is-highlight");
-          setTimeout(() => sec.scrollIntoView({ behavior: "smooth", block: "center" }), 30);
-          setTimeout(() => $(`#${asstIds.baseUrl}`)?.focus({ preventScroll: true }), 120);
-          setTimeout(() => sec.classList.remove("is-highlight"), 2200);
-        }
-      }
-    }
-
-    render();
+  function matchProviderId(url, proto) {
+    const clean = String(url || "").trim().replace(/\/+$/, "").toLowerCase();
+    if (!clean) return "custom";
+    const exact = LLM_PROVIDERS.find((p) => p.base_url.toLowerCase() === clean && p.protocol === proto);
+    if (exact) return exact.id;
+    const byUrl = LLM_PROVIDERS.find((p) => p.base_url.toLowerCase() === clean);
+    return byUrl ? byUrl.id : "custom";
   }
 
-  function agentFormModal(existing, onBack) {
+  function applyThemePreference(pref) {
+    const mode = pref === "dark" || pref === "light" ? pref : "system";
+    if (mode === "system") {
+      try { localStorage.removeItem("al.theme"); } catch {}
+      delete document.documentElement.dataset.theme;
+    } else {
+      safeSet("al.theme", mode);
+      document.documentElement.dataset.theme = mode;
+    }
+    return mode;
+  }
+
+  function openSettings(tab = "general", opts = {}) {
+    const focus = opts.focus || opts.focusSection || (tab === "assistant" ? "assistant" : "");
+    const mappedTab = tab === "mcp" ? "integrations" : (tab === "assistant" ? "general" : (tab || "general"));
+    const targetTab = isAdmin() ? mappedTab : "account";
+    if (opts.from === "assistant" || (Assistant.isOpen() && focus === "assistant")) {
+      const curHash = location.hash || "#/overview";
+      if (!curHash.startsWith("#/settings")) {
+        S.settingsReturn = { hash: curHash, reopenAssistant: true, _navigating: true };
+      }
+    }
+    closeModal();
+    if (Assistant.isOpen()) Assistant.close({ preserve: true });
+    const sp = new URLSearchParams();
+    sp.set("tab", targetTab);
+    if (focus) sp.set("focus", focus);
+    if (opts.sec) sp.set("sec", opts.sec);
+    const nextHash = `#/settings?${sp.toString()}`;
+    if (location.hash === nextHash) {
+      if (S.settingsReturn) S.settingsReturn._navigating = false;
+      rerender();
+    } else {
+      location.hash = nextHash;
+      setTimeout(() => { if (S.settingsReturn) S.settingsReturn._navigating = false; }, 0);
+    }
+  }
+
+  function openAgentDrawer(existing, onSaved) {
     const isEdit = Boolean(existing);
     const state = {
       id: existing?.id || "",
@@ -9299,160 +9625,176 @@
       }
     };
 
-    const capture = () => {
-      const m = $("#modal");
-      if (!$("#afName", m)) return;
-      if (!isEdit) state.id = $("#afId", m).value.trim();
-      state.name = $("#afName", m).value;
-      state.short = $("#afShort", m).value;
-      state.description = $("#afDesc", m).value;
-      state.cases_dir = $("#afCases", m).value;
-      state.judge_profile = $("#afProfile", m).value;
-      if ($("#afRecs", m)) state.recordings_dir = $("#afRecs", m).value;
-      if ($("#afType", m)) state.adapter_type = $("#afType", m).value;
-      if ($("#afBuiltin", m)) state.builtin_adapter = $("#afBuiltin", m).value;
-      if ($("#afBaseUrl", m)) {
-        state.http.base_url = $("#afBaseUrl", m).value;
-        state.http.model = $("#afModel", m).value;
-        state.http.secret_ref = $("#afSecretRef", m).value;
-        state.http.system_prompt = $("#afSysPrompt", m).value;
-        state.http.timeout_s = Number($("#afTimeout", m).value) || 60;
-        state.http.temperature = Number($("#afTemp", m).value) || 0;
-        state.api_key = $("#afApiKey", m).value;
+    const capture = (root) => {
+      if (!root || !$("#afName", root)) return;
+      if (!isEdit && $("#afId", root)) state.id = $("#afId", root).value.trim();
+      state.name = $("#afName", root).value;
+      state.short = $("#afShort", root).value;
+      state.description = $("#afDesc", root).value;
+      state.cases_dir = $("#afCases", root).value;
+      state.judge_profile = $("#afProfile", root).value;
+      if ($("#afRecs", root)) state.recordings_dir = $("#afRecs", root).value;
+      if ($("#afType", root)) state.adapter_type = $("#afType", root).value;
+      if ($("#afBuiltin", root)) state.builtin_adapter = $("#afBuiltin", root).value;
+      if ($("#afBaseUrl", root)) {
+        state.http.base_url = $("#afBaseUrl", root).value;
+        state.http.model = $("#afModel", root).value;
+        state.http.secret_ref = $("#afSecretRef", root).value;
+        state.http.system_prompt = $("#afSysPrompt", root).value;
+        state.http.timeout_s = Number($("#afTimeout", root).value) || 60;
+        state.http.temperature = Number($("#afTemp", root).value) ?? 0;
+        state.api_key = $("#afApiKey", root).value;
       }
-      if ($("#afOtelSuite", m)) {
-        state.otel.suite = $("#afOtelSuite", m).value;
-        state.otel.plan_tool = $("#afPlanTool", m).value;
+      if ($("#afOtelSuite", root)) {
+        state.otel.suite = $("#afOtelSuite", root).value;
+        state.otel.plan_tool = $("#afPlanTool", root).value;
       }
-      if ($("#afInitScaffold", m)) state.init_scaffold = $("#afInitScaffold", m).checked;
-      state.capabilities = new Set($$(".af-cap:checked", m).map((el) => el.value));
+      if ($("#afInitScaffold", root)) state.init_scaffold = $("#afInitScaffold", root).checked;
+      state.capabilities = new Set($$(".af-cap:checked", root).map((el) => el.value));
     };
 
-    function render() {
+    const buildBodyHtml = () => {
       const isHttp = state.adapter_type === "http";
       const isOtel = state.adapter_type === "otel";
       const isBuiltin = state.adapter_type === "builtin";
       const capsHtml = ALL_CAPS.map((c) => `
         <label class="check"><input type="checkbox" class="af-cap" value="${c}" ${state.capabilities.has(c) ? "checked" : ""}> ${esc(KIND_SHORT[c] || c)} <span class="mono subtle">${c}</span></label>
       `).join("");
-
-      openModal(`
-        <div class="modal-head">
-          <span>${isEdit ? `编辑智能体 · ${esc(existing.name)}` : "新增被测智能体"}</span>
-          <span class="badge ${(ADAPTER_TYPE_META[state.adapter_type] || {}).cls || ""}">${esc((ADAPTER_TYPE_META[state.adapter_type] || {}).label || state.adapter_type)}</span>
+      return `
+        <div class="form-grid2">
+          <label>智能体 ID *<input class="search mono" id="afId" value="${esc(state.id)}" ${isEdit ? "disabled" : ""} placeholder="如 customer_bot（小写/数字/-/_）" maxlength="32"></label>
+          <label>显示名称 *<input class="search" id="afName" value="${esc(state.name)}" placeholder="如 客服智能体"></label>
         </div>
-        <div class="modal-body">
+        <div class="form-grid2">
+          <label>简称（可选）<input class="search" id="afShort" value="${esc(state.short)}" placeholder="如 客服"></label>
+          <label>接入类型
+            <select class="select" id="afType" ${isEdit && existing.protected ? "disabled" : ""}>
+              <option value="http" ${isHttp ? "selected" : ""}>HTTP / OpenAI 兼容</option>
+              <option value="otel" ${isOtel ? "selected" : ""}>OTel 离线回放</option>
+              <option value="builtin" ${isBuiltin ? "selected" : ""}>内置适配器</option>
+            </select>
+          </label>
+        </div>
+        <label>简介（可选）<input class="search" id="afDesc" value="${esc(state.description)}" placeholder="业务场景简述"></label>
+        <div class="form-grid2">
+          <label>用例目录 *<input class="search mono" id="afCases" value="${esc(state.cases_dir)}" placeholder="cases/my_agent"></label>
+          <label>裁判 Profile
+            <select class="select" id="afProfile">
+              <option value="general" ${state.judge_profile === "general" ? "selected" : ""}>general（通用）</option>
+              <option value="campus" ${state.judge_profile === "campus" ? "selected" : ""}>campus（校园场景）</option>
+            </select>
+          </label>
+        </div>
+
+        ${isHttp ? `<div class="set-section">
+          <div class="set-head"><strong>HTTP / OpenAI 兼容配置</strong><span class="hint">支持离线录制与回放</span></div>
           <div class="form-grid2">
-            <label>智能体 ID<input class="search" id="afId" value="${esc(state.id)}" ${isEdit ? "disabled" : ""} placeholder="如 customer_bot（小写/数字/-/_）" maxlength="32"></label>
-            <label>显示名称<input class="search" id="afName" value="${esc(state.name)}" placeholder="如 客服智能体"></label>
+            <label>Base URL<input class="search" id="afBaseUrl" value="${esc(state.http.base_url)}" placeholder="https://api.openai.com/v1"></label>
+            <label>模型名称<input class="search" id="afModel" value="${esc(state.http.model)}" placeholder="如 gpt-4.1-mini / deepseek-chat"></label>
+          </div>
+          <label>API Key
+            <div class="set-row">
+              <input class="search" id="afApiKey" type="password" autocomplete="off" value="${esc(state.api_key)}" placeholder="${existing?.has_secret ? "已保存，留空不变" : "写入 .local/agent_secrets.json"}">
+              <button type="button" class="btn" id="afTestBtn">测试连通性</button>
+            </div>
+          </label>
+          <div class="set-test-msg" id="afTestMsg"></div>
+          <div class="form-grid2">
+            <label>密钥引用（可选，如 env:MY_KEY）<input class="search mono" id="afSecretRef" value="${esc(state.http.secret_ref)}" placeholder="留空自动使用本地密钥库"></label>
+            <label>录制目录<input class="search mono" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="recordings/my_agent"></label>
           </div>
           <div class="form-grid2">
-            <label>简称（可选）<input class="search" id="afShort" value="${esc(state.short)}" placeholder="如 客服"></label>
-            <label>接入类型
-              <select class="select" id="afType" ${isEdit && existing.protected ? "disabled" : ""}>
-                <option value="http" ${isHttp ? "selected" : ""}>HTTP / OpenAI 兼容</option>
-                <option value="otel" ${isOtel ? "selected" : ""}>OTel 离线回放</option>
-                <option value="builtin" ${isBuiltin ? "selected" : ""}>内置适配器</option>
+            <label>超时（秒）<input class="search" id="afTimeout" type="number" min="1" max="600" step="1" value="${esc(state.http.timeout_s)}"></label>
+            <label>Temperature<input class="search" id="afTemp" type="number" min="0" max="2" step="0.1" value="${esc(state.http.temperature)}"></label>
+          </div>
+          <label>System Prompt（可选）<textarea id="afSysPrompt" placeholder="可选系统提示词">${esc(state.http.system_prompt)}</textarea></label>
+        </div>` : ""}
+
+        ${isOtel ? `<div class="set-section">
+          <div class="set-head"><strong>OTel 离线回放配置</strong><span class="hint">读取 OpenTelemetry / OpenInference 导出录制</span></div>
+          <label>录制目录（recordings_dir）<input class="search mono" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="recordings/otel/my_agent"></label>
+          <div class="form-grid2">
+            <label>OTel Suite 名称（可选）<input class="search mono" id="afOtelSuite" value="${esc(state.otel.suite)}" placeholder="默认同智能体 ID"></label>
+            <label>Plan 工具名（可选，plan_tool）<input class="search mono" id="afPlanTool" value="${esc(state.otel.plan_tool)}" placeholder="如 update_plan"></label>
+          </div>
+        </div>` : ""}
+
+        ${isBuiltin ? `<div class="set-section">
+          <div class="set-head"><strong>内置适配器配置</strong></div>
+          <div class="form-grid2">
+            <label>内置适配器
+              <select class="select" id="afBuiltin" ${isEdit && existing.protected ? "disabled" : ""}>
+                ${[...new Set(["onegzus", ...(isEdit && state.builtin_adapter ? [state.builtin_adapter] : [])])].map((b) => `<option value="${b}" ${state.builtin_adapter === b ? "selected" : ""}>${b}</option>`).join("")}
               </select>
             </label>
+            <label>录制目录（可选）<input class="search mono" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="如 recordings/onegzus"></label>
           </div>
-          <label>简介（可选）<input class="search" id="afDesc" value="${esc(state.description)}" placeholder="业务场景简述"></label>
-          <div class="form-grid2">
-            <label>用例目录<input class="search" id="afCases" value="${esc(state.cases_dir)}" placeholder="cases/my_agent"></label>
-            <label>裁判 Profile
-              <select class="select" id="afProfile">
-                <option value="general" ${state.judge_profile === "general" ? "selected" : ""}>general（通用）</option>
-                <option value="campus" ${state.judge_profile === "campus" ? "selected" : ""}>campus（校园场景）</option>
-              </select>
-            </label>
-          </div>
+        </div>` : ""}
 
-          ${isHttp ? `<div class="set-section">
-            <div class="set-head"><strong>HTTP / OpenAI 兼容配置</strong><span class="hint">支持离线录制与回放</span></div>
-            <div class="form-grid2">
-              <label>Base URL<input class="search" id="afBaseUrl" value="${esc(state.http.base_url)}" placeholder="https://api.openai.com/v1"></label>
-              <label>模型名称<input class="search" id="afModel" value="${esc(state.http.model)}" placeholder="如 gpt-4.1-mini / deepseek-chat"></label>
-            </div>
-            <label>API Key
-              <div class="set-row">
-                <input class="search" id="afApiKey" type="password" autocomplete="off" value="${esc(state.api_key)}" placeholder="${existing?.has_secret ? "已保存，留空不变" : "写入 .local/agent_secrets.json"}">
-                <button type="button" class="btn" id="afTestBtn">测试连通性</button>
-              </div>
-            </label>
-            <div class="set-test-msg" id="afTestMsg"></div>
-            <div class="form-grid2">
-              <label>密钥引用（可选，如 env:MY_KEY）<input class="search" id="afSecretRef" value="${esc(state.http.secret_ref)}" placeholder="留空自动使用本地密钥库"></label>
-              <label>录制目录<input class="search" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="recordings/my_agent"></label>
-            </div>
-            <div class="form-grid2">
-              <label>超时（秒）<input class="search" id="afTimeout" type="number" min="1" max="600" step="1" value="${esc(state.http.timeout_s)}"></label>
-              <label>Temperature<input class="search" id="afTemp" type="number" min="0" max="2" step="0.1" value="${esc(state.http.temperature)}"></label>
-            </div>
-            <label>System Prompt（可选）<textarea id="afSysPrompt" placeholder="可选系统提示词">${esc(state.http.system_prompt)}</textarea></label>
-          </div>` : ""}
-
-          ${isOtel ? `<div class="set-section">
-            <div class="set-head"><strong>OTel 离线回放配置</strong><span class="hint">读取 OpenTelemetry / OpenInference 导出录制</span></div>
-            <label>录制目录（recordings_dir）<input class="search" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="recordings/otel/my_agent"></label>
-            <div class="form-grid2">
-              <label>OTel Suite 名称（可选）<input class="search" id="afOtelSuite" value="${esc(state.otel.suite)}" placeholder="默认同智能体 ID"></label>
-              <label>Plan 工具名（可选，plan_tool）<input class="search" id="afPlanTool" value="${esc(state.otel.plan_tool)}" placeholder="如 update_plan"></label>
-            </div>
-          </div>` : ""}
-
-          ${isBuiltin ? `<div class="set-section">
-            <div class="set-head"><strong>内置适配器配置</strong></div>
-            <div class="form-grid2">
-              <label>内置适配器
-                <select class="select" id="afBuiltin" ${isEdit && existing.protected ? "disabled" : ""}>
-                  ${[...new Set(["onegzus", ...(isEdit && state.builtin_adapter ? [state.builtin_adapter] : [])])].map((b) => `<option value="${b}" ${state.builtin_adapter === b ? "selected" : ""}>${b}</option>`).join("")}
-                </select>
-              </label>
-              <label>录制目录（可选）<input class="search" id="afRecs" value="${esc(state.recordings_dir)}" placeholder="如 recordings/onegzus"></label>
-            </div>
-          </div>` : ""}
-
-          <div>
-            <div style="font-size:12px;color:var(--fg-muted);margin-bottom:4px">上报能力（Capabilities）</div>
-            <div class="cap-grid">${capsHtml}</div>
-          </div>
-
-          ${!isEdit ? `<label class="check"><input type="checkbox" id="afInitScaffold" ${state.init_scaffold ? "checked" : ""}> 自动初始化示例用例与 <code>tools.yaml</code></label>` : ""}
+        <div>
+          <div class="hint">上报能力（Capabilities）</div>
+          <div class="cap-grid">${capsHtml}</div>
         </div>
-        <div class="modal-foot">
-          <button type="button" class="btn" id="afBackBtn">返回</button>
-          <button type="button" class="btn primary" id="afSaveBtn">${isEdit ? "保存修改" : "创建智能体"}</button>
-        </div>`, { xl: true });
 
-      const modalEl = $("#modal");
-      $("#afBackBtn").onclick = () => { if (onBack) onBack(); else closeModal(); };
-      $("#afCases").oninput = () => { state.casesTouched = true; };
-      if ($("#afRecs")) $("#afRecs").oninput = () => { state.recsTouched = true; };
-      if (!isEdit) {
-        $("#afId").oninput = () => {
-          state.id = $("#afId").value.trim();
+        ${!isEdit ? `<label class="check"><input type="checkbox" id="afInitScaffold" ${state.init_scaffold ? "checked" : ""}> 自动初始化示例用例与 <code>tools.yaml</code></label>` : ""}
+      `;
+    };
+
+    let baseSnap = "";
+    const tm = ADAPTER_TYPE_META[state.adapter_type] || { label: state.adapter_type, cls: "type-builtin" };
+    const dr = Drawer.open({
+      mode: "action",
+      size: "md",
+      title: isEdit ? `编辑智能体 · ${existing.name}` : "新增被测智能体",
+      subtitle: isEdit ? existing.id : "",
+      badges: `<span class="badge ${tm.cls}" id="afTypeBadge">${esc(tm.label)}</span>`,
+      body: buildBodyHtml(),
+      foot: `
+        <button type="button" class="btn" id="afCancelBtn">取消</button>
+        <button type="button" class="btn primary" id="afSaveBtn">${isEdit ? "保存修改" : "创建智能体"}</button>
+      `,
+      dirtyCheck: () => {
+        const sc = $(".dr-scroll", $("#drawer"));
+        return Boolean(sc && baseSnap && snapshotFormFields(sc) !== baseSnap);
+      },
+    });
+    if (!dr) return;
+
+    const bindFormBody = () => {
+      const sc = $(".dr-scroll", dr);
+      const badgeEl = $("#afTypeBadge", dr);
+      if (badgeEl) {
+        const curTm = ADAPTER_TYPE_META[state.adapter_type] || { label: state.adapter_type, cls: "type-builtin" };
+        badgeEl.className = `badge ${curTm.cls}`;
+        badgeEl.textContent = curTm.label;
+      }
+      $("#afCases", sc).oninput = () => { state.casesTouched = true; };
+      if ($("#afRecs", sc)) $("#afRecs", sc).oninput = () => { state.recsTouched = true; };
+      if (!isEdit && $("#afId", sc)) {
+        $("#afId", sc).oninput = () => {
+          state.id = $("#afId", sc).value.trim();
           syncAutoPaths();
-          if (!state.casesTouched) $("#afCases").value = state.cases_dir;
-          if (!state.recsTouched && $("#afRecs")) $("#afRecs").value = state.recordings_dir;
+          if (!state.casesTouched) $("#afCases", sc).value = state.cases_dir;
+          if (!state.recsTouched && $("#afRecs", sc)) $("#afRecs", sc).value = state.recordings_dir;
         };
       }
-      $("#afType").onchange = () => {
-        capture();
+      $("#afType", sc).onchange = () => {
+        capture(sc);
         if (!isEdit) {
           state.capabilities = new Set(
-            state.adapter_type === "http" ? ["generate"] :
-            state.adapter_type === "otel" ? ["tool_call", "observation", "retrieve", "generate"] :
-            ALL_CAPS
+            state.adapter_type === "http" ? ["generate"]
+              : state.adapter_type === "otel" ? ["tool_call", "observation", "retrieve", "generate"]
+                : ALL_CAPS
           );
           syncAutoPaths();
         }
-        render();
+        sc.innerHTML = buildBodyHtml();
+        bindFormBody();
       };
-
-      if ($("#afTestBtn")) {
-        $("#afTestBtn").onclick = async (e) => {
-          capture();
-          const btn = e.target, msg = $("#afTestMsg");
+      if ($("#afTestBtn", sc)) {
+        $("#afTestBtn", sc).onclick = async (e) => {
+          capture(sc);
+          const btn = e.target, msg = $("#afTestMsg", sc);
           if (!state.http.base_url.trim() || !state.http.model.trim()) {
             msg.className = "set-test-msg bad";
             msg.textContent = "请先填写 Base URL 和模型名称";
@@ -9487,74 +9829,1510 @@
           }
         };
       }
+    };
 
-      $("#afSaveBtn").onclick = async (e) => {
-        capture();
-        const btn = e.target;
-        const id = isEdit ? existing.id : state.id.trim();
-        if (!id) return toast("请填写智能体 ID");
-        if (!state.name.trim()) return toast("请填写显示名称");
-        if (!state.cases_dir.trim()) return toast("请填写用例目录");
+    bindFormBody();
+    baseSnap = snapshotFormFields($(".dr-scroll", dr));
+    $("#afCancelBtn", dr).onclick = () => Drawer.requestClose();
+    $("#afSaveBtn", dr).onclick = async (e) => {
+      const sc = $(".dr-scroll", dr);
+      capture(sc);
+      const btn = e.target;
+      const id = isEdit ? existing.id : state.id.trim();
+      if (!id) return toast("请填写智能体 ID", { tone: "warn" });
+      if (!state.name.trim()) return toast("请填写显示名称", { tone: "warn" });
+      if (!state.cases_dir.trim()) return toast("请填写用例目录", { tone: "warn" });
 
-        const body = {
-          name: state.name.trim(),
-          short: state.short.trim(),
-          description: state.description.trim(),
-          adapter_type: state.adapter_type,
-          cases_dir: state.cases_dir.trim(),
-          recordings_dir: state.recordings_dir.trim() || null,
-          judge_profile: state.judge_profile,
-          capabilities: [...state.capabilities],
-        };
-        if (state.adapter_type === "http") {
-          body.http = {
-            base_url: state.http.base_url.trim(),
-            model: state.http.model.trim(),
-            system_prompt: state.http.system_prompt,
-            timeout_s: state.http.timeout_s,
-            temperature: state.http.temperature,
-            secret_ref: state.http.secret_ref.trim() || null,
-          };
-          body.otel = null;
-          body.builtin_adapter = null;
-          if (state.api_key.trim()) body.api_key = state.api_key.trim();
-        } else if (state.adapter_type === "otel") {
-          body.otel = {
-            suite: state.otel.suite.trim() || id,
-            plan_tool: state.otel.plan_tool.trim() || null,
-          };
-          body.http = null;
-          body.builtin_adapter = null;
-        } else {
-          body.builtin_adapter = state.builtin_adapter;
-          body.http = null;
-          body.otel = null;
-        }
-
-        btn.disabled = true;
-        btn.textContent = "保存中…";
-        try {
-          if (isEdit) {
-            await patch(`/api/agents/${encodeURIComponent(id)}`, body);
-            toast(`已更新 ${body.name}`);
-          } else {
-            body.id = id;
-            body.init_scaffold = state.init_scaffold;
-            await post("/api/agents", body);
-            toast(`已创建智能体 ${body.name}`);
-          }
-          await refreshCatalogAndUI();
-          if (onBack) onBack();
-          else closeModal({ confirmed: true });
-        } catch (err) {
-          toast(err.message || "保存失败");
-          btn.disabled = false;
-          btn.textContent = isEdit ? "保存修改" : "创建智能体";
-        }
+      const body = {
+        name: state.name.trim(),
+        short: state.short.trim(),
+        description: state.description.trim(),
+        adapter_type: state.adapter_type,
+        cases_dir: state.cases_dir.trim(),
+        recordings_dir: state.recordings_dir.trim() || null,
+        judge_profile: state.judge_profile,
+        capabilities: [...state.capabilities],
       };
+      if (state.adapter_type === "http") {
+        body.http = {
+          base_url: state.http.base_url.trim(),
+          model: state.http.model.trim(),
+          system_prompt: state.http.system_prompt,
+          timeout_s: state.http.timeout_s,
+          temperature: state.http.temperature,
+          secret_ref: state.http.secret_ref.trim() || null,
+        };
+        body.otel = null;
+        body.builtin_adapter = null;
+        if (state.api_key.trim()) body.api_key = state.api_key.trim();
+      } else if (state.adapter_type === "otel") {
+        body.otel = {
+          suite: state.otel.suite.trim() || id,
+          plan_tool: state.otel.plan_tool.trim() || null,
+        };
+        body.http = null;
+        body.builtin_adapter = null;
+      } else {
+        body.builtin_adapter = state.builtin_adapter;
+        body.http = null;
+        body.otel = null;
+      }
+
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+      try {
+        if (isEdit) {
+          await patch(`/api/agents/${encodeURIComponent(id)}`, body);
+          toast(`已更新 ${body.name}`, { tone: "pass" });
+        } else {
+          body.id = id;
+          body.init_scaffold = state.init_scaffold;
+          await post("/api/agents", body);
+          toast(`已创建智能体 ${body.name}`, { tone: "pass" });
+        }
+        await refreshCatalogAndUI();
+        Drawer.close({ force: true });
+        if (onSaved) onSaved();
+      } catch (err) {
+        toast(err.message || "保存失败");
+        btn.disabled = false;
+        btn.textContent = isEdit ? "保存修改" : "创建智能体";
+      }
+    };
+  }
+
+  async function pSettings(view, _parts, q, isStale = () => false) {
+    if (Assistant.isOpen()) Assistant.close({ preserve: true });
+    const admin = isAdmin();
+    const ADMIN_TABS = ["general", "agents", "integrations", "notifications", "members", "account"];
+    const rawTab = q.get("tab") || "";
+    let tab;
+    if (!admin) {
+      tab = "account";
+      if (rawTab !== "account") {
+        history.replaceState(null, "", "#/settings?tab=account");
+      }
+    } else {
+      tab = ADMIN_TABS.includes(rawTab) ? rawTab : "general";
     }
 
-    render();
+    const totalPending = (S.pendingCount || 0) + (S.resetRequestCount || 0);
+    const navGroups = admin
+      ? [
+          ["general", "运行与模型", 0],
+          ["agents", "被测智能体", 0],
+          ["integrations", "外部接入与探针", 0],
+          ["notifications", "通知渠道", 0],
+          ["members", "成员管理", totalPending],
+          ["account", "个人与安全", 0],
+        ]
+      : [["account", "个人与安全", 0]];
+
+    const navHtml = `<nav class="settings-nav" aria-label="设置分组">
+      ${navGroups.map(([k, label, cnt]) => `<button type="button" class="settings-nav-item${tab === k ? " on" : ""}" data-set-tab="${k}">
+        <span>${esc(label)}</span>
+        ${cnt > 0 ? `<b class="count" id="settingsMembersBadge">${cnt}</b>` : (k === "members" ? `<b class="count" id="settingsMembersBadge" hidden></b>` : "")}
+      </button>`).join("")}
+    </nav>`;
+
+    let headActionsHtml = "";
+    if (admin) {
+      if (tab === "agents") headActionsHtml = `<button type="button" class="btn primary" id="agAddBtn">+ 新增智能体</button>`;
+      else if (tab === "notifications") headActionsHtml = `<button type="button" class="btn primary" id="newWebhookBtn">+ 新增 Webhook</button>`;
+      else if (tab === "integrations") headActionsHtml = `<a href="#/devices" class="btn">查看终端设备看板</a><button type="button" class="btn primary" id="newTokenBtn">签发新 Token</button>`;
+    }
+
+    const mountShell = (bodyHtml) => {
+      view.innerHTML = `<div class="page">
+        <div class="page-head">
+          <div>
+            <h1>设置</h1>
+            <div class="meta">
+              <span class="meta-item">${admin ? "系统运行参数、被测智能体、外部接入、通知渠道与账号安全" : "个人身份信息、外观主题与账号安全"}</span>
+            </div>
+          </div>
+          <div class="actions">${headActionsHtml}</div>
+        </div>
+        <div class="settings-layout">
+          ${navHtml}
+          <div class="settings-body" id="settingsBody">${bodyHtml}</div>
+        </div>
+      </div>`;
+      $$("[data-set-tab]", view).forEach((btn) => {
+        btn.onclick = () => setQuery({ tab: btn.dataset.setTab, focus: null, sec: null, status: null });
+      });
+    };
+
+    if (tab === "general") {
+      const cfg = await api("/api/settings");
+      if (isStale()) return;
+      let mode = cfg.mode === "live" ? "live" : "offline";
+      const cur = cfg.judge || { configured: false, has_key: false, base_url: "", model: "", protocol: "completion", key_hint: "" };
+      const asstCfg = cfg.assistant || { configured: false, has_key: false, base_url: "", model: "", protocol: "completion", key_hint: "" };
+      const draft = {
+        base_url: cur.base_url || "",
+        model: cur.model || "",
+        protocol: cur.protocol || "completion",
+        api_key: "",
+      };
+      const asstDraft = {
+        base_url: asstCfg.base_url || "",
+        model: asstCfg.model || "",
+        protocol: asstCfg.protocol || "completion",
+        api_key: "",
+      };
+      let reuseJudge = !asstCfg.configured;
+      let clearAsstKey = false;
+      let fetchedModels = [];
+      let asstFetchedModels = [];
+      let highlightAssistantOnce = q.get("focus") === "assistant";
+
+      const judgeIds = {
+        section: "setJudgeSection", provider: "setProvider", protocol: "setProtocol",
+        baseUrl: "setBaseUrl", model: "setModel", modelList: "setModelList",
+        modelPick: "setModelPick", fetchModelsBtn: "setFetchModelsBtn",
+        key: "setKey", testBtn: "setTestBtn", testMsg: "setTestMsg",
+      };
+      const asstIds = {
+        section: "setAssistantSection", provider: "setAsstProvider", protocol: "setAsstProtocol",
+        baseUrl: "setAsstBaseUrl", model: "setAsstModel", modelList: "setAsstModelList",
+        modelPick: "setAsstModelPick", fetchModelsBtn: "setAsstFetchModelsBtn",
+        key: "setAsstKey", testBtn: "setAsstTestBtn", testMsg: "setAsstTestMsg",
+      };
+
+      const renderModelFields = (d, curMeta, models, ids) => {
+        const providerId = matchProviderId(d.base_url, d.protocol);
+        const protoPlaceholder = d.protocol === "anthropic" ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1";
+        return `
+          <div class="set-grid-2">
+            <label>常用供应商
+              <select class="select" id="${ids.provider}">
+                <option value="custom" ${providerId === "custom" ? "selected" : ""}>自定义接口</option>
+                ${LLM_PROVIDERS.map((p) => `<option value="${esc(p.id)}" ${providerId === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
+              </select>
+            </label>
+            <label>接口协议
+              <select class="select" id="${ids.protocol}">
+                <option value="completion" ${d.protocol === "completion" ? "selected" : ""}>Chat Completions (/chat/completions)</option>
+                <option value="response" ${d.protocol === "response" ? "selected" : ""}>Responses API (/responses)</option>
+                <option value="anthropic" ${d.protocol === "anthropic" ? "selected" : ""}>Anthropic Messages (/messages)</option>
+              </select>
+            </label>
+          </div>
+          <label>Base URL<input class="search" id="${ids.baseUrl}" value="${esc(d.base_url)}" placeholder="${protoPlaceholder}"></label>
+          <label>模型名称
+            <div class="set-row">
+              <input class="search" id="${ids.model}" list="${ids.modelList}" value="${esc(d.model)}" placeholder="如 deepseek-chat / gpt-4o-mini / claude-sonnet-4">
+              <button type="button" class="btn" id="${ids.fetchModelsBtn}">获取模型</button>
+            </div>
+            <datalist id="${ids.modelList}">${models.map((m) => `<option value="${esc(m)}"></option>`).join("")}</datalist>
+            ${models.length ? `<div class="set-models-bar">
+              <select class="select" id="${ids.modelPick}" aria-label="选择已拉取的模型">
+                <option value="">从已获取的 ${models.length} 个模型中选择…</option>
+                ${models.map((m) => `<option value="${esc(m)}" ${m === d.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+              </select>
+            </div>` : ""}
+          </label>
+          <label>API Key
+            <div class="set-row">
+              <input class="search" id="${ids.key}" type="password" autocomplete="off" value="${esc(d.api_key)}" placeholder="${curMeta.has_key && !clearAsstKey ? `已保存（${esc(curMeta.key_hint)}），留空不变` : "仅存本地 .env，不回传明文"}">
+              <button type="button" class="btn" id="${ids.testBtn}">测试连接</button>
+            </div>
+          </label>
+          <div class="set-test-msg" id="${ids.testMsg}"></div>
+        `;
+      };
+
+      const captureOne = (targetDraft, ids) => {
+        const bu = $(`#${ids.baseUrl}`, view), md = $(`#${ids.model}`, view), pr = $(`#${ids.protocol}`, view), ky = $(`#${ids.key}`, view);
+        if (bu) targetDraft.base_url = bu.value;
+        if (md) targetDraft.model = md.value;
+        if (pr) targetDraft.protocol = pr.value;
+        if (ky) targetDraft.api_key = ky.value;
+      };
+      const captureDraft = () => {
+        captureOne(draft, judgeIds);
+        if (!reuseJudge) captureOne(asstDraft, asstIds);
+      };
+
+      const drawGeneral = () => {
+        const asstBadge = !reuseJudge && (asstCfg.configured || asstDraft.api_key || asstDraft.model)
+          ? `<span class="badge pass">独立配置</span>`
+          : (cur.configured ? `<span class="badge solid">复用裁判模型</span>` : `<span class="badge warn">待配置裁判模型</span>`);
+        mountShell(`
+          <section class="set-card">
+            <div class="set-card-head">
+              <div>
+                <div class="set-card-title"><span>全局运行模式</span><span class="badge ${mode === "live" ? "warn" : "pass"}">${mode === "live" ? "在线 API" : "离线回放"}</span></div>
+                <div class="set-card-sub">${mode === "offline"
+                  ? "仅使用本地录制与裁判缓存，零外部请求、零费用（切换立即生效）。"
+                  : "允许调用下方配置的大模型接口执行实时裁判、录制与 AI 助手对话（切换立即生效）。"}</div>
+              </div>
+              <div class="seg" id="setModeSeg">
+                <button type="button" data-mode="offline" class="${mode === "offline" ? "on" : ""}">离线回放</button>
+                <button type="button" data-mode="live" class="${mode === "live" ? "on" : ""}">在线 API</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="set-card" id="${judgeIds.section}">
+            <div class="set-card-head">
+              <div>
+                <div class="set-card-title"><span>LLM 裁判接口</span><span class="badge ${cur.configured ? "pass" : "warn"}">${cur.configured ? "已配置" : "未配置"}</span></div>
+                <div class="set-card-sub">写入本地 <code>.env.judge</code>，用于忠实度裁判、语义策略复判与会话复盘。</div>
+              </div>
+            </div>
+            ${renderModelFields(draft, cur, fetchedModels, judgeIds)}
+          </section>
+
+          <section class="set-card" id="${asstIds.section}">
+            <div class="set-card-head">
+              <div>
+                <div class="set-card-title"><span>AI 助手模型</span>${asstBadge}</div>
+                <div class="set-card-sub">${reuseJudge
+                  ? "当前自动复用上方 LLM 裁判模型的接口与密钥配置；关闭右侧开关可单独指定助手模型。"
+                  : "写入本地 <code>.env.assistant</code>，单独供右侧 AI 助手面板调用。"}</div>
+              </div>
+              <label class="check">
+                <span>复用裁判模型</span>
+                <span class="switch">
+                  <input type="checkbox" id="setReuseJudge" ${reuseJudge ? "checked" : ""}>
+                  <span class="switch-slider"></span>
+                </span>
+              </label>
+            </div>
+            ${reuseJudge ? "" : renderModelFields(asstDraft, asstCfg, asstFetchedModels, asstIds)}
+            <div class="set-card-foot">
+              <span class="hint" style="margin-right:auto">密钥仅存本地 .env（已 gitignore，不回传明文）</span>
+              <button type="button" class="btn primary" id="setSaveBtn">保存模型配置</button>
+            </div>
+          </section>
+        `);
+
+        $$("#setModeSeg button", view).forEach((b) => {
+          b.onclick = async () => {
+            const nextMode = b.dataset.mode;
+            if (nextMode === mode) return;
+            captureDraft();
+            $$("#setModeSeg button", view).forEach((x) => { x.disabled = true; });
+            try {
+              const updated = await post("/api/settings", { mode: nextMode });
+              mode = updated.mode === "live" ? "live" : "offline";
+              S.catalog = await api("/api/catalog");
+              syncModeUI(mode);
+              Assistant.refreshConfig().catch(() => {});
+              toast(mode === "live" ? "已切换为在线 API 模式" : "已切换为离线回放模式", { tone: "pass" });
+              drawGeneral();
+            } catch (err) {
+              toast(err.message || "切换运行模式失败");
+              $$("#setModeSeg button", view).forEach((x) => { x.disabled = false; });
+            }
+          };
+        });
+
+        const bindModelSection = (targetKey, targetDraft, ids, setModels) => {
+          const provEl = $(`#${ids.provider}`, view);
+          if (provEl) {
+            provEl.onchange = (e) => {
+              captureDraft();
+              const preset = LLM_PROVIDERS.find((p) => p.id === e.target.value);
+              if (preset) {
+                targetDraft.base_url = preset.base_url;
+                targetDraft.protocol = preset.protocol;
+                if (preset.model) targetDraft.model = preset.model;
+                setModels([]);
+                drawGeneral();
+              }
+            };
+          }
+          const protoEl = $(`#${ids.protocol}`, view);
+          if (protoEl) protoEl.onchange = () => { captureDraft(); drawGeneral(); };
+          const modelPick = $(`#${ids.modelPick}`, view);
+          if (modelPick) {
+            modelPick.onchange = () => {
+              if (modelPick.value) {
+                $(`#${ids.model}`, view).value = modelPick.value;
+                targetDraft.model = modelPick.value;
+              }
+            };
+          }
+          const fetchBtn = $(`#${ids.fetchModelsBtn}`, view);
+          if (fetchBtn) {
+            fetchBtn.onclick = async (e) => {
+              captureDraft();
+              const btn = e.target, msg = $(`#${ids.testMsg}`, view);
+              btn.disabled = true;
+              btn.textContent = "获取中…";
+              msg.className = "set-test-msg muted";
+              msg.textContent = "正在拉取模型列表…";
+              try {
+                const res = await post("/api/settings/models", {
+                  target: targetKey,
+                  base_url: targetDraft.base_url,
+                  protocol: targetDraft.protocol,
+                  api_key: targetDraft.api_key,
+                });
+                if (res.ok && Array.isArray(res.models)) {
+                  setModels(res.models);
+                  if (!targetDraft.model && res.models.length) targetDraft.model = res.models[0];
+                  drawGeneral();
+                  const msgAfter = $(`#${ids.testMsg}`, view);
+                  if (msgAfter) {
+                    msgAfter.className = `set-test-msg ${res.models.length ? "ok" : "muted"}`;
+                    msgAfter.textContent = res.message || `已获取 ${res.models.length} 个模型`;
+                  }
+                  return;
+                }
+                msg.className = "set-test-msg bad";
+                msg.textContent = res.message || "拉取模型失败";
+              } catch (err) {
+                msg.className = "set-test-msg bad";
+                msg.textContent = err.message;
+              } finally {
+                if (btn.isConnected) {
+                  btn.disabled = false;
+                  btn.textContent = "获取模型";
+                }
+              }
+            };
+          }
+          const testBtn = $(`#${ids.testBtn}`, view);
+          if (testBtn) {
+            testBtn.onclick = async (e) => {
+              captureDraft();
+              const btn = e.target, msg = $(`#${ids.testMsg}`, view);
+              btn.disabled = true;
+              btn.textContent = "测试中…";
+              msg.className = "set-test-msg muted";
+              msg.textContent = "正在连接接口…";
+              try {
+                const res = await post("/api/settings/test", {
+                  target: targetKey,
+                  base_url: targetDraft.base_url,
+                  protocol: targetDraft.protocol,
+                  api_key: targetDraft.api_key,
+                });
+                msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
+                msg.textContent = res.message;
+              } catch (err) {
+                msg.className = "set-test-msg bad";
+                msg.textContent = err.message;
+              } finally {
+                btn.disabled = false;
+                btn.textContent = "测试连接";
+              }
+            };
+          }
+        };
+
+        bindModelSection("judge", draft, judgeIds, (list) => { fetchedModels = list; });
+        if (!reuseJudge) bindModelSection("assistant", asstDraft, asstIds, (list) => { asstFetchedModels = list; });
+
+        $("#setReuseJudge", view)?.addEventListener("change", (e) => {
+          const wantReuse = Boolean(e.target.checked);
+          captureDraft();
+          if (wantReuse && (asstCfg.configured || asstCfg.has_key) && !clearAsstKey) {
+            confirmModal({
+              title: "复用裁判模型配置",
+              body: "将删除已单独保存的助手模型密钥与接口配置，改用上方 LLM 裁判模型（点击「保存模型配置」后正式写入）。",
+              confirmText: "确认复用",
+              onConfirm: () => {
+                reuseJudge = true;
+                clearAsstKey = true;
+                asstDraft.base_url = "";
+                asstDraft.model = "";
+                asstDraft.api_key = "";
+                drawGeneral();
+              },
+              onCancel: () => {
+                e.target.checked = false;
+              },
+            });
+            return;
+          }
+          reuseJudge = wantReuse;
+          if (!wantReuse) clearAsstKey = false;
+          drawGeneral();
+        });
+
+        $("#setSaveBtn", view).onclick = async (e) => {
+          captureDraft();
+          const btn = e.target;
+          btn.disabled = true;
+          btn.textContent = "保存中…";
+          try {
+            const asstPayload = reuseJudge
+              ? { base_url: "", model: "", protocol: "completion", clear_key: true }
+              : asstDraft;
+            const updated = await post("/api/settings", {
+              mode,
+              judge: draft,
+              assistant: asstPayload,
+            });
+            cache.delete("/api/settings");
+            S.catalog = await api("/api/catalog");
+            syncModeUI(updated.mode);
+            await Assistant.refreshConfig().catch(() => {});
+            toast("已保存模型配置", { tone: "pass" });
+            if (S.settingsReturn?.reopenAssistant) {
+              const ret = S.settingsReturn;
+              S.settingsReturn = null;
+              location.hash = ret.hash || "#/overview";
+              setTimeout(() => Assistant.open(), 60);
+              return;
+            }
+            rerender();
+          } catch (err) {
+            toast(err.message || "保存失败");
+            btn.disabled = false;
+            btn.textContent = "保存模型配置";
+          }
+        };
+
+        if (highlightAssistantOnce) {
+          highlightAssistantOnce = false;
+          const sec = $(`#${asstIds.section}`, view);
+          if (sec) {
+            sec.classList.add("is-highlight");
+            setTimeout(() => sec.scrollIntoView({ behavior: "smooth", block: "center" }), 30);
+            setTimeout(() => $(`#${asstIds.baseUrl}, #setReuseJudge`, sec)?.focus({ preventScroll: true }), 120);
+            setTimeout(() => sec.classList.remove("is-highlight"), 2200);
+          }
+        }
+      };
+
+      drawGeneral();
+      return;
+    }
+
+    if (tab === "agents") {
+      const agentsData = await api("/api/agents");
+      if (isStale()) return;
+      const agents = agentsData.agents || [];
+      const agentErrors = agentsData.errors || [];
+      const broken = agentErrors.length ? `<div class="agent-errors" role="alert">
+        <strong>${agentErrors.length} 个配置解析失败，已跳过</strong>
+        <div class="hint">手动修复或删除后刷新本页；其余智能体不受影响。</div>
+        <ul>${agentErrors.map((e) => `<li><code>agents/${esc(e.file)}</code>：${esc(e.message)}</li>`).join("")}</ul>
+      </div>` : "";
+
+      const cards = agents.map((a) => {
+        const tm = ADAPTER_TYPE_META[a.adapter_type] || { label: a.adapter_type, cls: "type-builtin" };
+        const caps = (a.capabilities || []).map((c) => `<span class="chip">${esc(KIND_SHORT[c] || c)}</span>`).join("");
+        const scoreStr = a.latest_score != null ? `最新分 <b>${a.latest_score}</b>` : "暂无运行";
+        return `<div class="agent-card ${a.enabled ? "" : "disabled"}" data-agent-card="${esc(a.id)}">
+          <div class="agent-card-top">
+            <div>
+              <div class="agent-title">
+                <b>${esc(a.name)}</b>
+                <span class="mono subtle">${esc(a.id)}</span>
+                <span class="badge ${tm.cls}">${esc(tm.label)}</span>
+                ${a.protected ? `<span class="badge warn">受保护</span>` : ""}
+                ${a.adapter_type === "http" ? `<span class="badge ${a.has_secret ? "pass" : "warn"}">${a.has_secret ? "已配密钥" : "无密钥"}</span>` : ""}
+              </div>
+              ${a.description ? `<div class="hint">${esc(a.description)}</div>` : ""}
+            </div>
+            <div class="agent-acts">
+              <label class="switch" title="${a.enabled ? "已启用（点击停用）" : "已停用（点击启用）"}">
+                <input type="checkbox" data-ag-toggle="${esc(a.id)}" ${a.enabled ? "checked" : ""} aria-label="启停 ${esc(a.name)}">
+                <span class="switch-slider"></span>
+              </label>
+              <button type="button" class="btn sm" data-ag-test="${esc(a.id)}">测试</button>
+              <button type="button" class="btn sm" data-ag-edit="${esc(a.id)}">编辑</button>
+              <button type="button" class="btn sm danger" data-ag-del="${esc(a.id)}" ${a.protected ? `disabled title="受保护的内置智能体禁止删除"` : ""}>删除</button>
+            </div>
+          </div>
+          <div class="agent-meta">
+            <span>用例 <b>${a.cases_count ?? 0}</b> 条</span>
+            <span>·</span>
+            <span>${scoreStr}</span>
+            <span>·</span>
+            <span>目录 <code>${esc(a.cases_dir)}</code></span>
+            <span>·</span>
+            <span>裁判 <code>${esc(a.judge_profile || "general")}</code></span>
+          </div>
+          <div class="agent-caps">${caps || `<span class="subtle">无能力标签</span>`}</div>
+          <div class="set-test-msg" data-ag-msg="${esc(a.id)}"></div>
+        </div>`;
+      }).join("") || `<div class="empty">暂无已注册智能体</div>`;
+
+      mountShell(`
+        <section class="set-card">
+          <div class="set-card-head">
+            <div>
+              <div class="set-card-title"><span>被测智能体注册表</span><span class="badge solid">${agents.length}</span></div>
+              <div class="set-card-sub">配置文件存于 <code>agents/&lt;id&gt;.yaml</code>，密钥隔离存于 <code>.local/agent_secrets.json</code>。</div>
+            </div>
+          </div>
+          ${broken}
+          <div class="agent-list">${cards}</div>
+        </section>
+      `);
+
+      const byId = Object.fromEntries(agents.map((a) => [a.id, a]));
+      $("#agAddBtn", view)?.addEventListener("click", () => openAgentDrawer(null, () => { cache.delete("/api/agents"); rerender(); }));
+      $$("[data-ag-toggle]", view).forEach((chk) => {
+        chk.onchange = async () => {
+          const ag = byId[chk.dataset.agToggle];
+          if (!ag) return;
+          const nextEn = Boolean(chk.checked);
+          chk.disabled = true;
+          try {
+            await patch(`/api/agents/${encodeURIComponent(ag.id)}`, { enabled: nextEn });
+            cache.delete("/api/agents");
+            await refreshCatalogAndUI();
+            toast(`已${nextEn ? "启用" : "停用"} ${ag.name}`);
+            rerender();
+          } catch (err) {
+            chk.checked = !nextEn;
+            chk.disabled = false;
+            toast(err.message || "切换失败");
+          }
+        };
+      });
+      $$("[data-ag-test]", view).forEach((b) => {
+        b.onclick = async () => {
+          const id = b.dataset.agTest;
+          const msg = $(`[data-ag-msg="${CSS.escape(id)}"]`, view);
+          b.disabled = true;
+          b.textContent = "测试中…";
+          if (msg) { msg.className = "set-test-msg muted"; msg.textContent = "正在检查连通性与用例目录…"; }
+          try {
+            const res = await post("/api/agents/test", { agent_id: id });
+            if (msg) {
+              msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
+              const lat = res.latency_ms != null ? `（${Math.round(res.latency_ms)}ms）` : "";
+              msg.textContent = `${res.ok ? "✓" : "✕"} ${res.detail || (res.ok ? "检测通过" : "检测未通过")}${lat}`;
+            }
+          } catch (err) {
+            if (msg) { msg.className = "set-test-msg bad"; msg.textContent = `✕ ${err.message}`; }
+          } finally {
+            b.disabled = false;
+            b.textContent = "测试";
+          }
+        };
+      });
+      $$("[data-ag-edit]", view).forEach((b) => {
+        b.onclick = () => {
+          const ag = byId[b.dataset.agEdit];
+          if (ag) openAgentDrawer(ag, () => { cache.delete("/api/agents"); rerender(); });
+        };
+      });
+      $$("[data-ag-del]", view).forEach((b) => {
+        b.onclick = () => {
+          const ag = byId[b.dataset.agDel];
+          if (ag && !ag.protected) agentDeleteModal(ag, () => { closeModal({ confirmed: true }); cache.delete("/api/agents"); rerender(); });
+        };
+      });
+      return;
+    }
+
+    if (tab === "integrations") {
+      let mcpTransport = q.get("tr") === "stdio" ? "stdio" : "http";
+      const [mcpData, ingestData, tokRes] = await Promise.all([
+        api(`/api/mcp/status?transport=${encodeURIComponent(mcpTransport)}`).catch(() => null),
+        api("/api/ingest/sources").catch(() => null),
+        api("/api/probe-tokens").catch(() => ({ tokens: [] })),
+      ]);
+      if (isStale()) return;
+
+      const info = mcpData || { http_url: `${location.origin}/mcp`, tools_count: 14, clients: [], token_required: false, local_install_enabled: true };
+      const isCloud = info.local_install_enabled === false || info.deploy_mode === "cloud";
+      const clients = info.clients || [];
+      const installedCount = clients.filter((c) => c.installed).length;
+      const ingest = ingestData || { local_enabled: !isCloud, watch_enabled: false, trace_url: `${location.origin}/api/ingest/trace`, sources: [] };
+      const ingestSources = ingest.sources || [];
+      const totalSyncedTurns = ingestSources.reduce((acc, s) => acc + (s.synced_turns || 0), 0);
+      const chatRunsNow = S.runs.filter((r) => r.source === "chat");
+      const jumpChatRun = chatRunsNow[0]?.run_id || null;
+      const tokens = Array.isArray(tokRes?.tokens) ? tokRes.tokens : [];
+      const curlExample = `curl -sS -X POST ${ingest.trace_url} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"agent":"my-agent","session_id":"s1","user":"你好","answer":"你好！","tool_calls":[{"name":"search","args":{"q":"test"},"output":"ok"}]}'`;
+
+      const ingestCards = ingestSources.map((s) => {
+        const detBadge = s.detected
+          ? `<span class="badge pass">检测到 ${s.sessions_found} 个会话</span>`
+          : `<span class="badge">未检测到</span>`;
+        const syncedBadge = s.synced_turns ? `<span class="badge">已同步 ${s.synced_turns} 轮</span>` : "";
+        const hookToggle = s.supports_hook
+          ? `<label class="check"><span>实时 Hook</span><span class="switch"><input type="checkbox" data-ing-hook="${esc(s.id)}" ${s.hook_enabled ? "checked" : ""}><span class="switch-slider"></span></span></label>`
+          : "";
+        return `<div class="agent-card" data-ingest-src="${esc(s.id)}">
+          <div class="agent-card-top">
+            <div>
+              <div class="agent-title"><b>${esc(s.name)}</b>${detBadge}${syncedBadge}</div>
+              <div class="hint">${esc(s.description)}</div>
+            </div>
+            <div class="agent-acts">
+              ${hookToggle}
+              <button type="button" class="btn sm" data-ing-sync="${esc(s.id)}" ${s.detected ? "" : "disabled"}>同步</button>
+            </div>
+          </div>
+        </div>`;
+      }).join("");
+
+      const clientCards = clients.map((c) => {
+        const statusBadge = isCloud
+          ? `<span class="badge">远程 HTTP</span>`
+          : (c.installed
+              ? (c.up_to_date
+                  ? `<span class="badge pass">已接入 · ${esc(c.installed_transport || c.recommended_transport)}</span>`
+                  : `<span class="badge warn">已接入 · 建议更新</span>`)
+              : (c.client_detected ? `<span class="badge">检测到客户端</span>` : `<span class="badge">未检测到</span>`));
+        const actionLabel = c.installed ? (c.up_to_date ? "重新写入" : "一键更新") : "一键接入";
+        const httpNote = !isCloud && !c.supports_http && mcpTransport === "http" ? `<span class="badge">自动使用 stdio</span>` : "";
+        return `<div class="agent-card" data-mcp-client="${esc(c.id)}">
+          <div class="agent-card-top">
+            <div>
+              <div class="agent-title"><b>${esc(c.name)}</b>${statusBadge}${httpNote}</div>
+              <div class="hint">${esc(c.description)}</div>
+            </div>
+            <div class="agent-acts">
+              ${isCloud ? "" : `<button type="button" class="btn sm" data-mcp-install="${esc(c.id)}">${actionLabel}</button>`}
+              <button type="button" class="btn sm" data-mcp-copy="${esc(c.id)}">复制配置</button>
+              ${!isCloud && c.installed ? `<button type="button" class="btn sm danger" data-mcp-remove="${esc(c.id)}">移除</button>` : ""}
+            </div>
+          </div>
+          ${c.config_path ? `<div class="agent-meta"><span>配置文件 <code>${esc(c.config_path)}</code></span>${c.installed_target ? `<span>·</span><span>当前 <code>${esc(c.installed_target)}</code></span>` : ""}</div>` : ""}
+          ${c.parse_error ? `<div class="set-test-msg bad">${esc(c.parse_error)}</div>` : ""}
+          <details class="mcp-snippet-details"${isCloud ? " open" : ""}>
+            <summary class="hint">查看配置片段（${esc(c.format.toUpperCase())}）</summary>
+            <pre class="mcp-snippet"><code>${esc(c.snippet)}</code></pre>
+          </details>
+        </div>`;
+      }).join("") || `<div class="empty">暂无客户端列表</div>`;
+
+      const tokenBadge = isCloud
+        ? (info.token_configured
+            ? `<span class="badge pass">云端模式 · 已启用 Bearer Token</span>`
+            : `<span class="badge fail">云端模式 · 未配置 AGENTLENS_MCP_TOKEN</span>`)
+        : (info.token_required ? `<span class="badge warn">已启用 Bearer Token</span>` : `<span class="badge pass">本机免密直连</span>`);
+
+      const tokStatusBadge = (st) => {
+        if (st === "active") return `<span class="badge pass">有效</span>`;
+        if (st === "quarantined") return `<span class="badge fail">已隔离</span>`;
+        return `<span class="badge">已吊销</span>`;
+      };
+
+      mountShell(`
+        <section class="set-card">
+          <div class="set-card-head">
+            <div>
+              <div class="set-card-title"><span>外部 Agent 对话实时采集</span>${ingest.watch_enabled ? `<span class="badge pass">监听中</span>` : ""}</div>
+              <div class="set-card-sub">${ingest.local_enabled
+                ? `自动采集本机主流 Agent 对话到「评测记录 → 线上对话」（已同步 ${totalSyncedTurns} 轮）。`
+                : "云端模式支持任意外部 Agent 通过下方 Webhook 推送对话到审计台。"}</div>
+            </div>
+            <div class="agent-acts">
+              ${ingest.local_enabled ? `<label class="check"><span>后台监听</span><span class="switch"><input type="checkbox" id="ingWatchChk" ${ingest.watch_enabled ? "checked" : ""}><span class="switch-slider"></span></span></label>` : ""}
+              ${ingest.local_enabled ? `<button type="button" class="btn sm" id="ingSyncAllBtn">全部同步</button>` : ""}
+              ${jumpChatRun ? `<a class="btn sm" href="#/chats">查看线上对话 →</a>` : ""}
+            </div>
+          </div>
+          ${ingest.local_enabled ? `<div class="agent-list">${ingestCards || `<div class="empty">未扫描到本机 Agent 会话</div>`}</div>` : ""}
+          <details class="mcp-snippet-details">
+            <summary class="hint">通用实时推送 HTTP 接口（支持 LangGraph / CrewAI / OpenAI Agents SDK / 自研 Agent）</summary>
+            <div class="mcp-url-bar">
+              <code>POST ${esc(ingest.trace_url)}</code>
+              <button type="button" class="btn sm" id="ingCopyWebhookBtn">复制示例</button>
+            </div>
+            <pre class="mcp-snippet"><code>${esc(curlExample)}</code></pre>
+          </details>
+        </section>
+
+        <section class="set-card">
+          <div class="set-card-head">
+            <div>
+              <div class="set-card-title"><span>内置 MCP 服务端点与客户端接入</span><span class="badge solid">${installedCount} / ${clients.length}</span></div>
+              <div class="set-card-sub">外部 Agent 接入后可直接调用 ${info.tools_count || 14} 个评测与安全治理工具。</div>
+            </div>
+            <div class="agent-acts">
+              ${isCloud ? "" : `<div class="seg" id="mcpTransportSeg">
+                <button type="button" data-tr="http" class="${mcpTransport === "http" ? "on" : ""}">HTTP 零配置</button>
+                <button type="button" data-tr="stdio" class="${mcpTransport === "stdio" ? "on" : ""}">Stdio 离线</button>
+              </div>
+              <button type="button" class="btn sm" id="mcpInstallAllBtn">全部写入</button>`}
+              <button type="button" class="btn sm" id="mcpCopyUrlBtn">复制 URL</button>
+              <button type="button" class="btn sm" id="mcpTestBtn">连通自检</button>
+            </div>
+          </div>
+          <div class="mcp-url-bar">
+            <code id="mcpUrlCode">${esc(info.http_url)}</code>
+            ${tokenBadge}
+          </div>
+          <div class="set-test-msg" id="mcpTestMsg"></div>
+          <div class="agent-list">${clientCards}</div>
+        </section>
+
+        <section class="set-card" id="setTokensSection">
+          <div class="set-card-head">
+            <div>
+              <div class="set-card-title"><span>终端探测器凭证（Probe Token）</span><span class="badge solid">${tokens.length}</span></div>
+              <div class="set-card-sub">用于 <code>agentlens-probe</code> CLI 或无桌面服务器手动接入；明文仅签发时展示一次。</div>
+            </div>
+            <div class="agent-acts">
+              <a href="#/devices" class="btn sm">打开终端看板 →</a>
+            </div>
+          </div>
+          <div class="table-wrap"><table class="t"><thead><tr>
+            <th>Token ID</th><th>绑定主体 (actor_id)</th><th>标签</th><th>范围</th><th>状态</th><th>签发信息</th><th class="r">操作</th>
+          </tr></thead><tbody>
+            ${tokens.map((t) => `<tr>
+              <td class="mono">${esc(t.token_id)}</td>
+              <td class="mono"><b>${esc(t.actor_id)}</b></td>
+              <td class="muted">${esc(t.label || "—")}</td>
+              <td><span class="src">${esc(t.scope || "all")}</span></td>
+              <td>${tokStatusBadge(t.status)}</td>
+              <td class="muted num">${esc(t.created_by || "—")} · ${time(t.created_at)}</td>
+              <td class="r">
+                ${t.status !== "revoked" ? `<button type="button" class="btn danger sm" data-tok-revoke="${esc(t.token_id)}" data-tok-actor="${esc(t.actor_id)}">吊销</button>` : `<span class="subtle">已吊销</span>`}
+              </td>
+            </tr>`).join("") || `<tr><td colspan="7"><div class="empty"><div class="empty-text">尚未签发终端探测器 Token</div></div></td></tr>`}
+          </tbody></table></div>
+        </section>
+      `);
+
+      $("#newTokenBtn", view)?.addEventListener("click", () => probeTokenCreateModal(() => { cache.delete("/api/probe-tokens"); rerender(); }));
+      $("#ingCopyWebhookBtn", view)?.addEventListener("click", () => copyText(curlExample, "已复制推送示例"));
+      $("#ingWatchChk", view)?.addEventListener("change", async (e) => {
+        const chk = e.currentTarget;
+        const enable = Boolean(chk.checked);
+        chk.disabled = true;
+        try {
+          const res = await post("/api/ingest/watch", { enabled: enable });
+          cache.delete("/api/ingest/sources");
+          toast(res.watch_enabled ? "已开启后台实时监听" : "已暂停后台实时监听");
+          rerender();
+        } catch (err) {
+          chk.checked = !enable;
+          chk.disabled = false;
+          toast(err.message || "切换监听失败");
+        }
+      });
+      $("#ingSyncAllBtn", view)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = "同步中…";
+        try {
+          const res = await post("/api/ingest/sync", { source: "all", limit: 20 });
+          cache.delete("/api/runs");
+          cache.delete("/api/overview");
+          cache.delete("/api/ingest/sources");
+          await Promise.all([reloadRuns(), refreshCatalogAndUI()]);
+          toast(`已同步 ${res.total_turns} 轮对话（新增 ${res.added}，更新 ${res.updated}）`, { tone: "pass" });
+          rerender();
+        } catch (err) {
+          toast(err.message || "同步失败");
+          btn.disabled = false;
+          btn.textContent = "全部同步";
+        }
+      });
+      $$("[data-ing-sync]", view).forEach((b) => {
+        b.onclick = async () => {
+          const sid = b.dataset.ingSync;
+          b.disabled = true;
+          b.textContent = "同步中…";
+          try {
+            const res = await post("/api/ingest/sync", { source: sid, limit: 20 });
+            cache.delete("/api/runs");
+            cache.delete("/api/overview");
+            cache.delete("/api/ingest/sources");
+            await Promise.all([reloadRuns(), refreshCatalogAndUI()]);
+            toast(`已同步 ${sid}：${res.total_turns} 轮（新增 ${res.added}）`, { tone: "pass" });
+            rerender();
+          } catch (err) {
+            toast(err.message || "同步失败");
+            b.disabled = false;
+            b.textContent = "同步";
+          }
+        };
+      });
+      $$("[data-ing-hook]", view).forEach((chk) => {
+        chk.onchange = async () => {
+          const enable = Boolean(chk.checked);
+          chk.disabled = true;
+          try {
+            await post("/api/ingest/hook", { enabled: enable });
+            cache.delete("/api/ingest/sources");
+            toast(enable ? "已开启 Claude Code 实时 Hook" : "已关闭 Claude Code 实时 Hook");
+            rerender();
+          } catch (err) {
+            chk.checked = !enable;
+            chk.disabled = false;
+            toast(err.message || "Hook 操作失败");
+          }
+        };
+      });
+      $("#mcpCopyUrlBtn", view)?.addEventListener("click", () => copyText(info.http_url, "已复制 MCP URL"));
+      $("#mcpTestBtn", view)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const msg = $("#mcpTestMsg", view);
+        btn.disabled = true;
+        btn.textContent = "自检中…";
+        try {
+          const res = await post("/api/mcp/test", {});
+          const lat = res.latency_ms != null ? `（${res.latency_ms}ms）` : "";
+          if (msg) {
+            msg.className = `set-test-msg ${res.ok ? "ok" : "bad"}`;
+            msg.textContent = `${res.ok ? "✓" : "✕"} ${res.detail || (res.ok ? "自检通过" : "自检失败")}${lat}`;
+          }
+        } catch (err) {
+          if (msg) {
+            msg.className = "set-test-msg bad";
+            msg.textContent = `✕ ${err.message || "自检失败"}`;
+          }
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "连通自检";
+        }
+      });
+      $$("#mcpTransportSeg button", view).forEach((b) => {
+        b.onclick = () => setQuery({ tab: "integrations", tr: b.dataset.tr });
+      });
+      $("#mcpInstallAllBtn", view)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = "写入中…";
+        try {
+          const res = await post("/api/mcp/install", { client: "all", transport: mcpTransport });
+          cache.delete(`/api/mcp/status?transport=${encodeURIComponent(mcpTransport)}`);
+          toast(`已写入 ${res.count || 0} 个客户端，重启对应客户端生效`, { tone: "pass" });
+          rerender();
+        } catch (err) {
+          toast(err.message || "写入失败");
+          btn.disabled = false;
+          btn.textContent = "全部写入";
+        }
+      });
+      const byClient = Object.fromEntries(clients.map((c) => [c.id, c]));
+      $$("[data-mcp-install]", view).forEach((b) => {
+        b.onclick = async () => {
+          const cid = b.dataset.mcpInstall;
+          b.disabled = true;
+          try {
+            const res = await post("/api/mcp/install", { client: cid, transport: mcpTransport });
+            cache.delete(`/api/mcp/status?transport=${encodeURIComponent(mcpTransport)}`);
+            toast(`已接入 ${res.name || cid}（${res.transport}）`, { tone: "pass" });
+            rerender();
+          } catch (err) {
+            toast(err.message || "写入失败");
+            b.disabled = false;
+          }
+        };
+      });
+      $$("[data-mcp-copy]", view).forEach((b) => {
+        b.onclick = () => {
+          const c = byClient[b.dataset.mcpCopy];
+          if (c) copyText(c.snippet, `已复制 ${c.name} 配置片段`);
+        };
+      });
+      $$("[data-mcp-remove]", view).forEach((b) => {
+        b.onclick = async () => {
+          const cid = b.dataset.mcpRemove;
+          b.disabled = true;
+          try {
+            await post("/api/mcp/uninstall", { client: cid });
+            cache.delete(`/api/mcp/status?transport=${encodeURIComponent(mcpTransport)}`);
+            toast(`已移除 ${byClient[cid]?.name || cid} 的 MCP 配置`);
+            rerender();
+          } catch (err) {
+            toast(err.message || "移除失败");
+            b.disabled = false;
+          }
+        };
+      });
+      $$("[data-tok-revoke]", view).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tid = btn.dataset.tokRevoke;
+          const actor = btn.dataset.tokActor || tid;
+          confirmModal({
+            title: "吊销探测器 Token",
+            body: `确认永久吊销主体「${actor}」的凭证 ${tid}？吊销后不可恢复。`,
+            confirmText: "确认吊销",
+            danger: true,
+            onConfirm: async () => {
+              try {
+                await del(`/api/probe-tokens/${encodeURIComponent(tid)}`);
+                cache.delete("/api/probe-tokens");
+                toast("已吊销凭证");
+                rerender();
+              } catch (err) {
+                toast(err.message || "吊销失败");
+              }
+            },
+          });
+        });
+      });
+
+      if (q.get("sec") === "tokens") {
+        const sec = $("#setTokensSection", view);
+        if (sec) {
+          sec.classList.add("is-highlight");
+          setTimeout(() => sec.scrollIntoView({ behavior: "smooth", block: "start" }), 30);
+          setTimeout(() => sec.classList.remove("is-highlight"), 2000);
+        }
+      }
+      return;
+    }
+
+    if (tab === "notifications") {
+      const whRes = await api("/api/webhooks").catch(() => ({ webhooks: [] }));
+      if (isStale()) return;
+      const allChannels = Array.isArray(whRes?.channels)
+        ? whRes.channels
+        : (Array.isArray(whRes?.webhooks) ? whRes.webhooks : []);
+      const systemAvailable = whRes?.system_available !== false;
+      const browserChannel = allChannels.find((c) => c.id === "default-browser" || c.channel === "browser") || {
+        id: "default-browser", channel: "browser", name: "本机浏览器通知",
+        enabled: false, min_severity: "high", sound: true, global_trigger: true,
+      };
+      const systemChannel = allChannels.find((c) => c.id === "default-system" || c.channel === "system") || {
+        id: "default-system", channel: "system", name: "系统原生通知",
+        enabled: false, min_severity: "high", sound: true, global_trigger: true,
+      };
+      const customWebhooks = allChannels.filter((c) => !isLocalNotifChannel(c) && (c.channel || "webhook") === "webhook");
+      const whById = Object.fromEntries(customWebhooks.map((w) => [w.id, w]));
+      const isDesktopApp = Boolean(getTauriInvoke());
+      const perm = browserNotifPermissionMeta();
+      const sevOpts = (cur) => ["low", "medium", "high", "critical"]
+        .map((s) => `<option value="${s}" ${(cur || "high") === s ? "selected" : ""}>${esc(SEVERITY_LABEL[s])} (${s})</option>`).join("");
+      const localCardHtml = (ch, opts) => {
+        const disabledAttr = opts.disabled ? "disabled" : "";
+        return `<div class="notif-card${opts.disabled ? " is-disabled" : ""}" data-lc-card="${esc(ch.id)}">
+          <div class="notif-card-head">
+            <div class="notif-card-title">
+              <div class="notif-card-title-row">
+                <b>${esc(opts.title)}</b>
+                <span class="mono subtle">${esc(ch.id)}</span>
+                ${opts.badgeHtml}
+              </div>
+              <div class="notif-card-desc">${esc(opts.desc)}</div>
+            </div>
+            <label class="switch" title="${ch.enabled ? "已启用" : "已停用"}">
+              <input type="checkbox" data-lc-enabled="${esc(ch.id)}" ${ch.enabled ? "checked" : ""} ${disabledAttr}>
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="notif-card-controls">
+            <label class="notif-ctrl">
+              <span>最低严重度</span>
+              <select class="select" data-lc-sev="${esc(ch.id)}" ${disabledAttr}>${sevOpts(ch.min_severity || "high")}</select>
+            </label>
+            <label class="check notif-sound">
+              <input type="checkbox" data-lc-sound="${esc(ch.id)}" ${ch.sound !== false ? "checked" : ""} ${disabledAttr}>
+              <span>提示音</span>
+            </label>
+            <button type="button" class="btn sm" id="${esc(opts.testBtnId)}" ${disabledAttr}>${esc(opts.testBtnText)}</button>
+          </div>
+        </div>`;
+      };
+
+      mountShell(`
+        <section class="set-card">
+          <div class="set-card-head">
+            <div>
+              <div class="set-card-title"><span>本地实时通知</span>${isDesktopApp ? `<span class="badge pass">桌面原生通知已就绪</span>` : ""}</div>
+              <div class="set-card-sub">默认按最低严重度全局触发，仅推送脱敏摘要，点击可直达对应告警会话。</div>
+            </div>
+          </div>
+          <div class="notif-channel-grid">
+            ${localCardHtml(browserChannel, {
+              title: "本机浏览器通知",
+              desc: isDesktopApp
+                ? "桌面端优先调用原生系统通知（带 AgentLens 图标），失败时自动回退 Web Notification。"
+                : "页面打开时通过浏览器 Notification API 弹出脱敏告警；点击自动聚焦并跳转。",
+              badgeHtml: `<span class="badge ${perm.cls}" id="notifBrowserPermBadge">${esc(perm.label)}</span>`,
+              testBtnId: "btnBrowserNotifyTest",
+              testBtnText: isDesktopApp ? "发送测试通知" : "授权并测试",
+              disabled: false,
+            })}
+            ${localCardHtml(systemChannel, {
+              title: "系统原生通知",
+              desc: systemAvailable
+                ? "由本地服务端直接调用系统通知中心（macOS / Windows / Linux），无需聚焦浏览器即可收到告警（30s 节流）。"
+                : "仅本地/桌面端可用：云端模式下服务端无法向本机弹出系统通知，请改用浏览器通知或 Webhook。",
+              badgeHtml: systemAvailable
+                ? `<span class="badge ${systemChannel.enabled ? "pass" : ""}" id="notifSystemStateBadge">${systemChannel.enabled ? "已启用" : "已停用"}</span>`
+                : `<span class="badge">仅本地/桌面端可用</span>`,
+              testBtnId: "btnSystemNotifyTest",
+              testBtnText: "发送测试通知",
+              disabled: !systemAvailable,
+            })}
+          </div>
+        </section>
+
+        <section class="set-card">
+          <div class="set-card-head">
+            <div>
+              <div class="set-card-title"><span>自定义 HTTP Webhook</span><span class="badge solid">${customWebhooks.length}</span></div>
+              <div class="set-card-sub">仅外发脱敏摘要，支持 HMAC-SHA256 签名验签与指数退避重试。</div>
+            </div>
+          </div>
+          <div class="table-wrap"><table class="t"><thead><tr>
+            <th>名称 / ID</th><th>目标 URL</th><th>最低严重度</th><th>签名密钥</th><th>状态</th><th class="r">操作</th>
+          </tr></thead><tbody>
+            ${customWebhooks.map((w) => `<tr>
+              <td class="wrap"><b>${esc(w.name)}</b> <span class="mono subtle">${esc(w.id)}</span></td>
+              <td class="mono wrap">${esc(w.url)}</td>
+              <td>${sevBadge(w.min_severity)}</td>
+              <td class="mono muted">${w.has_secret ? esc(w.secret_hint || "已配置") : "无"}</td>
+              <td>${w.enabled ? `<span class="badge pass">启用</span>` : `<span class="badge">停用</span>`}</td>
+              <td class="r">
+                <div class="pol-row-acts">
+                  <button type="button" class="btn sm" data-wh-edit="${esc(w.id)}">编辑</button>
+                  <button type="button" class="btn sm" data-wh-test="${esc(w.id)}">测试</button>
+                  <button type="button" class="btn danger sm" data-wh-del="${esc(w.id)}" data-wh-name="${esc(w.name)}">删除</button>
+                </div>
+              </td>
+            </tr>`).join("") || `<tr><td colspan="6"><div class="empty"><div class="empty-text">尚未配置外部 Webhook 通知</div></div></td></tr>`}
+          </tbody></table></div>
+        </section>
+      `);
+
+      const reloadWh = () => { cache.delete("/api/webhooks"); rerender(); };
+      $("#newWebhookBtn", view)?.addEventListener("click", () => webhookCreateModal(reloadWh));
+      if (isDesktopApp) {
+        const tInvoke = getTauriInvoke();
+        const badgeEl = $("#notifBrowserPermBadge", view);
+        if (tInvoke && badgeEl) {
+          tInvoke("notification_permission_state").then((state) => {
+            if (!badgeEl.isConnected) return;
+            badgeEl.className = state === "denied" ? "badge fail" : "badge pass";
+            badgeEl.textContent = state === "denied" ? "已阻止" : "桌面原生已就绪";
+          }).catch(() => {});
+        }
+      }
+      const localChannelMap = { "default-browser": browserChannel, "default-system": systemChannel };
+      const saveLocalChannel = async (cid) => {
+        const base = localChannelMap[cid];
+        if (!base) return;
+        const enEl = view.querySelector(`[data-lc-enabled="${cid}"]`);
+        const sevEl = view.querySelector(`[data-lc-sev="${cid}"]`);
+        const sndEl = view.querySelector(`[data-lc-sound="${cid}"]`);
+        if (!enEl || !sevEl || !sndEl) return;
+        const prev = { enabled: Boolean(base.enabled), min_severity: base.min_severity || "high", sound: base.sound !== false };
+        const next = {
+          id: cid,
+          channel: cid === "default-system" ? "system" : "browser",
+          name: base.name || (cid === "default-system" ? "系统原生通知" : "本机浏览器通知"),
+          enabled: Boolean(enEl.checked),
+          min_severity: sevEl.value || "high",
+          sound: Boolean(sndEl.checked),
+          global_trigger: true,
+        };
+        enEl.disabled = sevEl.disabled = sndEl.disabled = true;
+        try {
+          await post("/api/webhooks", next);
+          cache.delete("/api/webhooks");
+          base.enabled = next.enabled;
+          base.min_severity = next.min_severity;
+          base.sound = next.sound;
+          if (cid === "default-system") {
+            const sb = $("#notifSystemStateBadge", view);
+            if (sb) {
+              sb.className = `badge ${next.enabled ? "pass" : ""}`;
+              sb.textContent = next.enabled ? "已启用" : "已停用";
+            }
+          }
+          toast(`已保存「${next.name}」设置`, { tone: "pass" });
+        } catch (err) {
+          enEl.checked = prev.enabled;
+          sevEl.value = prev.min_severity;
+          sndEl.checked = prev.sound;
+          toast(`保存失败：${err.message || "未知错误"}`);
+        } finally {
+          const lock = cid === "default-system" && !systemAvailable;
+          enEl.disabled = sevEl.disabled = sndEl.disabled = lock;
+        }
+      };
+      ["default-browser", "default-system"].forEach((cid) => {
+        view.querySelector(`[data-lc-enabled="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
+        view.querySelector(`[data-lc-sev="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
+        view.querySelector(`[data-lc-sound="${cid}"]`)?.addEventListener("change", () => saveLocalChannel(cid));
+      });
+      $("#btnBrowserNotifyTest", view)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          if (!isDesktopApp && typeof Notification !== "undefined") {
+            if (Notification.permission === "default") {
+              try { await Notification.requestPermission(); } catch {}
+            }
+            const updated = browserNotifPermissionMeta();
+            const badgeEl = $("#notifBrowserPermBadge", view);
+            if (badgeEl) { badgeEl.className = `badge ${updated.cls}`; badgeEl.textContent = updated.label; }
+            if (updated.state === "denied") toast("浏览器通知权限已被阻止，请在站点设置中允许");
+          }
+          const res = await post("/api/webhooks/default-browser/test", {});
+          if (res.ok) toast("已发送浏览器测试通知");
+          else toast(`测试通知失败：${res.error || res.reason || "未知错误"}`);
+        } catch (err) {
+          toast(`测试通知失败：${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      $("#btnSystemNotifyTest", view)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await post("/api/webhooks/default-system/test", {});
+          if (res.ok) toast("已发送系统原生测试通知");
+          else if (res.skipped) toast(`系统通知已跳过：${res.reason || "环境不支持"}`);
+          else toast(`测试通知失败：${res.error || res.reason || "未知错误"}`);
+        } catch (err) {
+          toast(`测试通知失败：${err.message}`);
+        } finally {
+          btn.disabled = !systemAvailable;
+        }
+      });
+      $$("[data-wh-edit]", view).forEach((btn) => {
+        btn.onclick = () => { const w = whById[btn.dataset.whEdit]; if (w) webhookModal(w, reloadWh); };
+      });
+      $$("[data-wh-test]", view).forEach((btn) => {
+        btn.onclick = async () => {
+          const wid = btn.dataset.whTest;
+          btn.disabled = true;
+          try {
+            const res = await post(`/api/webhooks/${encodeURIComponent(wid)}/test`, {});
+            if (res.ok) toast(`测试发送成功（HTTP ${res.status_code ?? 200}）`, { tone: "pass" });
+            else toast(`测试发送失败：${res.error || res.status_code || "未知错误"}`);
+          } catch (err) {
+            toast(`测试发送失败：${err.message}`);
+          } finally {
+            btn.disabled = false;
+          }
+        };
+      });
+      $$("[data-wh-del]", view).forEach((btn) => {
+        btn.onclick = () => {
+          const wid = btn.dataset.whDel;
+          const wname = btn.dataset.whName || wid;
+          confirmModal({
+            title: "删除 Webhook",
+            body: `确认删除 Webhook「${wname}」？`,
+            confirmText: "确认删除",
+            danger: true,
+            onConfirm: async () => {
+              try {
+                await del(`/api/webhooks/${encodeURIComponent(wid)}`);
+                toast("已删除 Webhook");
+                reloadWh();
+              } catch (err) {
+                toast(err.message || "删除失败");
+              }
+            },
+          });
+        };
+      });
+      return;
+    }
+
+    if (tab === "members") {
+      const d = await api("/api/users");
+      if (isStale()) return;
+      const users = d.users || [];
+      const resetRequests = d.reset_requests || [];
+      syncUsersBadge(
+        d.pending_count ?? users.filter((u) => u.status === "pending").length,
+        d.reset_request_count ?? resetRequests.length,
+      );
+      const pending = users.filter((u) => u.status === "pending");
+      const allMembers = users.filter((u) => u.status !== "pending");
+      const st = q.get("status") || "";
+      const members = allMembers.filter((u) => !st || u.status === st);
+      const activeCnt = allMembers.filter((u) => u.status === "active").length;
+      const disabledCnt = allMembers.filter((u) => u.status === "disabled").length;
+      const roleOpts = (cur) => ["viewer", "reviewer", "admin"].map((r) => `<option value="${r}" ${r === cur ? "selected" : ""}>${ROLE_LABEL[r]} (${r})</option>`).join("");
+
+      mountShell(`
+        <section class="set-card">
+          <div class="set-card-head">
+            <div class="set-card-title"><span>待审核注册申请</span>${pending.length ? `<span class="badge warn">${pending.length}</span>` : `<span class="badge">0</span>`}</div>
+          </div>
+          <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>申请时间</th><th>分配角色</th><th class="r">操作</th></tr></thead><tbody>
+            ${pending.map((u) => `<tr>
+              <td><b>${esc(u.display_name)}</b></td>
+              <td class="mono muted">${esc(u.username)}</td>
+              <td class="muted num">${time(u.created_at)}</td>
+              <td><select class="select user-role-sel" data-approve-role="${u.id}">${roleOpts("viewer")}</select></td>
+              <td class="r"><div class="user-acts">
+                <button type="button" class="btn sm accent-outline" data-approve="${u.id}">通过</button>
+                <button type="button" class="btn sm" data-reject="${u.id}">拒绝</button>
+              </div></td></tr>`).join("") || `<tr><td colspan="5" class="empty">暂无待审核申请</td></tr>`}
+          </tbody></table></div>
+        </section>
+
+        ${resetRequests.length ? `<section class="set-card">
+          <div class="set-card-head">
+            <div class="set-card-title"><span>密码重置申请</span><span class="badge warn">${resetRequests.length}</span></div>
+          </div>
+          <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>角色</th><th>备注</th><th>申请时间</th><th class="r">操作</th></tr></thead><tbody>
+            ${resetRequests.map((r) => `<tr>
+              <td><b>${esc(r.display_name)}</b></td>
+              <td class="mono muted">${esc(r.username)}</td>
+              <td><span class="badge role-${esc(r.role)}">${esc(ROLE_LABEL[r.role] || r.role)}</span></td>
+              <td class="muted">${esc(r.reason || "—")}</td>
+              <td class="muted num">${time(r.updated_at || r.created_at)}</td>
+              <td class="r"><div class="user-acts">
+                <button type="button" class="btn sm accent-outline" data-reset-pwd="${r.user_id}">重置密码</button>
+                <button type="button" class="btn sm" data-dismiss-reset="${r.id}">忽略</button>
+              </div></td></tr>`).join("")}
+          </tbody></table></div>
+        </section>` : ""}
+
+        <section class="set-card">
+          <div class="set-card-head">
+            <div class="set-card-title"><span>全部成员</span><span class="badge solid">${allMembers.length}</span></div>
+            <div class="seg">${[["", "全部", allMembers.length], ["active", "已启用", activeCnt], ["disabled", "已禁用", disabledCnt]].map(([k, t, n]) =>
+              `<button type="button" data-ust="${k}" class="${k === st ? "on" : ""}">${t}<span class="n">${n}</span></button>`).join("")}</div>
+          </div>
+          <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>角色</th><th>状态</th><th>创建时间</th><th class="r">操作</th></tr></thead><tbody>
+            ${members.map((u) => `<tr>
+              <td><b>${esc(u.display_name)}</b>${u.id === S.user?.id ? ` <span class="badge">我</span>` : ""}</td>
+              <td class="mono muted">${esc(u.username)}</td>
+              <td><select class="select user-role-sel" data-user-role="${u.id}" data-prev="${esc(u.role)}">${roleOpts(u.role)}</select></td>
+              <td>${u.status === "active" ? `<span class="badge pass">已启用</span>` : `<span class="badge fail">已禁用</span>`}${u.must_change_password ? ` <span class="badge warn">待改密</span>` : ""}</td>
+              <td class="muted num">${time(u.created_at)}</td>
+              <td class="r"><div class="user-acts">
+                <button type="button" class="btn sm" data-toggle-status="${u.id}" data-next="${u.status === "active" ? "disabled" : "active"}">${u.status === "active" ? "禁用" : "启用"}</button>
+                <button type="button" class="btn sm" data-reset-pwd="${u.id}">重置密码</button>
+              </div></td></tr>`).join("") || `<tr><td colspan="6" class="empty">暂无成员</td></tr>`}
+          </tbody></table><div class="t-foot">共 ${members.length} 位成员 · 角色与禁用状态即时生效</div></div>
+        </section>
+      `);
+
+      const byId = Object.fromEntries(users.map((u) => [String(u.id), u]));
+      const reloadUsers = () => { cache.delete("/api/users"); rerender(); };
+      $$("[data-ust]", view).forEach((b) => (b.onclick = () => setQuery({ tab: "members", status: b.dataset.ust || null })));
+      $$("[data-approve]", view).forEach((b) => (b.onclick = async () => {
+        const uid = b.dataset.approve;
+        const role = $(`[data-approve-role="${uid}"]`, view)?.value || "viewer";
+        b.disabled = true;
+        try {
+          await post(`/api/users/${uid}/approve`, { role });
+          toast(`已通过 ${byId[uid]?.display_name || ""}（${ROLE_LABEL[role] || role}）`, { tone: "pass" });
+          reloadUsers();
+        } catch (e) { toast(e.message); b.disabled = false; }
+      }));
+      $$("[data-reject]", view).forEach((b) => (b.onclick = () => {
+        const uid = b.dataset.reject;
+        const u = byId[uid];
+        confirmModal({
+          title: "拒绝注册申请",
+          body: `拒绝 ${u?.display_name || ""}（@${u?.username || ""}）的注册申请？拒绝后将移除，需重新注册。`,
+          confirmText: "确认拒绝",
+          danger: true,
+          onConfirm: async () => {
+            b.disabled = true;
+            try {
+              await post(`/api/users/${uid}/reject`, {});
+              toast(`已拒绝 ${u?.display_name || ""} 的申请`);
+              reloadUsers();
+            } catch (e) { toast(e.message); b.disabled = false; }
+          },
+        });
+      }));
+      $$("[data-user-role]", view).forEach((sel) => (sel.onchange = () => {
+        const uid = sel.dataset.userRole;
+        const prev = sel.dataset.prev;
+        const role = sel.value;
+        const u = byId[uid];
+        const doChange = async () => {
+          sel.disabled = true;
+          try {
+            const res = await post(`/api/users/${uid}/role`, { role });
+            if (res.user && res.user.id === S.user?.id) {
+              S.user = res.user;
+              syncAuthUI();
+            }
+            toast(`已将 ${u?.display_name || ""} 角色调整为 ${ROLE_LABEL[role] || role}`);
+            reloadUsers();
+          } catch (e) {
+            toast(e.message);
+            sel.value = prev;
+            sel.disabled = false;
+          }
+        };
+        if (prev === "admin" || role === "admin") {
+          confirmModal({
+            title: "确认调整管理员角色",
+            body: prev === "admin"
+              ? `将管理员 ${u?.display_name || ""}（@${u?.username || ""}）降级为「${ROLE_LABEL[role] || role}」？立即生效。`
+              : `将 ${u?.display_name || ""}（@${u?.username || ""}）提升为「管理员」？将拥有运行、设置与成员管理权限。`,
+            confirmText: "确认调整",
+            onConfirm: doChange,
+            onCancel: () => { sel.value = prev; },
+          });
+        } else {
+          doChange();
+        }
+      }));
+      $$("[data-toggle-status]", view).forEach((b) => (b.onclick = () => {
+        const uid = b.dataset.toggleStatus;
+        const next = b.dataset.next;
+        const u = byId[uid];
+        const doToggle = async () => {
+          b.disabled = true;
+          try {
+            await post(`/api/users/${uid}/status`, { status: next });
+            toast(`已${next === "active" ? "启用" : "禁用"} ${u?.display_name || ""}`);
+            reloadUsers();
+          } catch (e) { toast(e.message); b.disabled = false; }
+        };
+        if (next === "disabled") {
+          confirmModal({
+            title: "禁用成员账号",
+            body: `禁用 ${u?.display_name || ""}（@${u?.username || ""}）？现有会话立即失效且无法登录。`,
+            confirmText: "确认禁用",
+            danger: true,
+            onConfirm: doToggle,
+          });
+        } else {
+          doToggle();
+        }
+      }));
+      $$("[data-reset-pwd]", view).forEach((b) => (b.onclick = () => {
+        const u = byId[b.dataset.resetPwd];
+        if (u) resetPasswordModal(u, reloadUsers);
+      }));
+      $$("[data-dismiss-reset]", view).forEach((b) => (b.onclick = async () => {
+        const rid = b.dataset.dismissReset;
+        b.disabled = true;
+        try {
+          await post(`/api/users/reset-requests/${rid}/dismiss`, {});
+          toast("已忽略该密码重置申请");
+          reloadUsers();
+        } catch (e) { toast(e.message); b.disabled = false; }
+      }));
+      return;
+    }
+
+    // tab === "account"（全体角色可见）
+    const curTheme = safeGet("al.theme") || "system";
+    const u = S.user || {};
+    const hasCode = Boolean(u.has_recovery_code);
+    const updatedAt = u.recovery_code_updated_at ? time(u.recovery_code_updated_at) : "";
+    mountShell(`
+      <section class="set-card">
+        <div class="set-card-head">
+          <div>
+            <div class="set-card-title">
+              <span>账号与界面外观</span>
+              <span class="badge role-${esc(u.role || "viewer")}">${esc(ROLE_LABEL[u.role] || u.role || "只读")}</span>
+            </div>
+            <div class="set-card-sub">${esc(u.display_name || u.username || "—")} <span class="mono subtle">@${esc(u.username || "—")}</span></div>
+          </div>
+          <div class="seg" id="themeSeg" role="radiogroup" aria-label="界面外观主题">
+            <button type="button" data-theme-pick="system" class="${curTheme === "system" ? "on" : ""}">跟随系统</button>
+            <button type="button" data-theme-pick="dark" class="${curTheme === "dark" ? "on" : ""}">暗场</button>
+            <button type="button" data-theme-pick="light" class="${curTheme === "light" ? "on" : ""}">浅色</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-card">
+        <div class="set-card-head">
+          <div>
+            <div class="set-card-title"><span>修改登录密码</span></div>
+            <div class="set-card-sub">新密码至少 8 位，修改后当前会话保持有效。</div>
+          </div>
+        </div>
+        <label>当前密码<input class="search" id="cpOld" type="password" autocomplete="current-password" placeholder="输入当前密码"></label>
+        <div class="form-grid2">
+          <label>新密码<input class="search" id="cpNew" type="password" autocomplete="new-password" placeholder="至少 8 位"></label>
+          <label>确认新密码<input class="search" id="cpNew2" type="password" autocomplete="new-password" placeholder="再次输入新密码"></label>
+        </div>
+        <div class="set-card-foot">
+          <button type="button" class="btn primary" id="cpSaveBtn">保存新密码</button>
+        </div>
+      </section>
+
+      <section class="set-card">
+        <div class="set-card-head">
+          <div>
+            <div class="set-card-title">
+              <span>离线恢复码</span>
+              <span class="badge ${hasCode ? "pass" : "warn"}" id="rcStatusBadge">${hasCode ? "已生成" : "未生成"}</span>
+            </div>
+            <div class="set-card-sub" id="rcStatusDesc">${hasCode
+              ? `当前账号已配置恢复码${updatedAt ? `（更新于 ${esc(updatedAt)}）` : ""}。重新生成后旧恢复码立即失效。`
+              : "当前账号尚未生成恢复码。建议生成并妥善保存，以便忘记密码时自助找回。"}</div>
+          </div>
+        </div>
+        <label>验证当前密码
+          <div class="set-row">
+            <input class="search" id="rcCurPwd" type="password" autocomplete="current-password" placeholder="输入当前密码以生成新恢复码">
+            <button type="button" class="btn" id="rcGenBtn">${hasCode ? "重新生成恢复码" : "生成恢复码"}</button>
+          </div>
+        </label>
+        <div id="rcInlineResult" hidden></div>
+      </section>
+    `);
+
+    $$("#themeSeg button", view).forEach((btn) => {
+      btn.onclick = () => {
+        const picked = applyThemePreference(btn.dataset.themePick);
+        $$("#themeSeg button", view).forEach((b) => b.classList.toggle("on", b.dataset.themePick === picked));
+      };
+    });
+
+    $("#cpSaveBtn", view).onclick = async (e) => {
+      const old_password = $("#cpOld", view).value;
+      const new_password = $("#cpNew", view).value;
+      const new_password2 = $("#cpNew2", view).value;
+      if (!old_password || !new_password) return toast("请填写完整密码", { tone: "warn" });
+      if (new_password.length < 8) return toast("新密码至少需要 8 位", { tone: "warn" });
+      if (new_password !== new_password2) return toast("两次输入的新密码不一致", { tone: "warn" });
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+      try {
+        const res = await post("/api/auth/password", { old_password, new_password });
+        if (res.user) S.user = res.user;
+        $("#cpOld", view).value = "";
+        $("#cpNew", view).value = "";
+        $("#cpNew2", view).value = "";
+        toast("密码已修改", { tone: "pass" });
+      } catch (err) {
+        toast(err.message || "修改失败");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存新密码";
+      }
+    };
+
+    $("#rcGenBtn", view).onclick = async (e) => {
+      const current_password = $("#rcCurPwd", view).value;
+      if (!current_password) return toast("请输入当前密码", { tone: "warn" });
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "生成中…";
+      try {
+        const res = await post("/api/auth/recovery-code", { current_password });
+        if (res.user) S.user = res.user;
+        $("#rcCurPwd", view).value = "";
+        const badge = $("#rcStatusBadge", view);
+        if (badge) { badge.className = "badge pass"; badge.textContent = "已生成"; }
+        const desc = $("#rcStatusDesc", view);
+        if (desc) desc.textContent = "新恢复码已生效，旧恢复码已作废。此明文仅展示一次，请立即复制保存。";
+        const box = $("#rcInlineResult", view);
+        if (box) {
+          box.hidden = false;
+          box.innerHTML = `<div class="note-line">请立即保存下方一次性恢复码，离开本页后不再展示明文：</div>
+            <div class="recovery-box">
+              <code class="recovery-code" id="rcNewCodeVal">${esc(res.recovery_code)}</code>
+              <button type="button" class="btn sm" id="rcInlineCopyBtn">复制</button>
+            </div>`;
+          $("#rcInlineCopyBtn", box)?.addEventListener("click", () => copyToClipboard(res.recovery_code));
+        }
+        toast("已生成新恢复码", { tone: "pass" });
+      } catch (err) {
+        toast(err.message || "生成失败");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "重新生成恢复码";
+      }
+    };
   }
 
   function agentDeleteModal(agent, onBack) {
@@ -9580,7 +11358,7 @@
       <div class="modal-foot">
         <button type="button" class="btn" id="delBackBtn">取消</button>
         <button type="button" class="btn danger" id="delGoBtn">确认删除</button>
-      </div>`, { wide: true });
+      </div>`, { size: "sm" });
 
     const syncConfirm = () => {
       const wantDisk = $("#delCases").checked || $("#delRecs").checked || $("#delResults").checked;
@@ -9686,12 +11464,18 @@
   }
 
   function cmdk() {
-    const pages = [["体检概览", "overview"], ["用例集", "cases"], ["评测记录", "runs"], ["追踪检索", "traces"], ["线上对话", "chats"], ["人工复核", "annotate"], ["裁判校准", "evaluators"], ["闭环驾驶舱", "loop-cockpit"], ["体检发现", "loop-cockpit?tab=eval"], ["策略闭环", "loop-cockpit?tab=loops"], ["告警中心", "alerts"], ["策略与场景", "policies"], ...(isAdmin() ? [["成员", "users"]] : [])];
+    const pages = [
+      ["体检概览", "overview"], ["用例集", "cases"], ["评测记录", "runs"], ["追踪检索", "traces"],
+      ["线上对话", "chats"], ["人工复核", "annotate"], ["裁判校准", "evaluators"], ["闭环驾驶舱", "loop-cockpit"],
+      ["体检发现", "loop-cockpit?tab=eval"], ["策略闭环", "loop-cockpit?tab=loops"], ["告警中心", "alerts"],
+      ["策略与场景", "policies"], ["设置", "settings"],
+      ...(isAdmin() ? [["终端看板", "devices"], ["外部接入与探针", "settings?tab=integrations"], ["通知渠道", "settings?tab=notifications"], ["成员管理", "settings?tab=members"]] : [["个人与安全", "settings?tab=account"]]),
+    ];
     const items = [
       ...pages.map(([label, p]) => ({ t: "页面", label, href: `#/${p}` })),
       ...S.runs.filter(runName).map((r) => ({ t: "运行", label: `${runName(r)} · ${short(r.suite)}`, sub: r.run_id, href: `#/runs/${r.run_id}` })),
     ];
-    openModal(`<div class="cmdk"><input placeholder="搜索页面、运行、用例或输入…" aria-label="搜索"><div class="cmdk-list"></div></div>`);
+    openModal(`<div class="cmdk"><input placeholder="搜索页面、运行、用例或输入…" aria-label="搜索"><div class="cmdk-list"></div></div>`, { size: "lg" });
     const input = $("#modal input"), list = $("#modal .cmdk-list");
     let sel = 0, shown = [];
     const draw = async () => {
@@ -9760,7 +11544,7 @@
       <div class="modal-foot">
         <span class="hint" style="margin-right:auto">各页面无固定先后顺序，按需切换即可</span>
         <button type="button" class="btn primary" data-close>知道了</button>
-      </div>`, { wide: true });
+      </div>`, { size: "lg" });
     $$("[data-guide-go]", $("#modal")).forEach((b) => {
       b.onclick = () => {
         const href = b.dataset.guideGo;
@@ -9784,7 +11568,7 @@
     if (typeof resetReqN === "number") S.resetRequestCount = resetReqN;
     const total = (S.pendingCount || 0) + (S.resetRequestCount || 0);
     const show = isAdmin() && total > 0;
-    for (const sel of ["#usersBadge", "#usersPopBadge"]) {
+    for (const sel of ["#usersBadge", "#settingsBadge", "#settingsMembersBadge"]) {
       const b = $(sel);
       if (!b) continue;
       b.textContent = total;
@@ -9794,11 +11578,11 @@
 
   function syncAuthUI() {
     const admin = isAdmin();
-    const navUsers = $("#navUsers");
-    if (navUsers) navUsers.hidden = !admin;
+    const navDevices = $("#navDevices");
+    if (navDevices) navDevices.hidden = !admin;
     syncUsersBadge(S.pendingCount);
     const settingsBtn = $("#settingsBtn");
-    if (settingsBtn) settingsBtn.hidden = !admin;
+    if (settingsBtn) settingsBtn.hidden = false;
     syncModeUI(S.catalog?.mode || "offline");
     const box = $("#navUser");
     if (!box) return;
@@ -9884,40 +11668,8 @@
         <button type="button" class="btn sm" id="rcCopyBtn">复制</button>
       </div>
       <div class="hint">建议保存到密码管理器或安全备忘录；如遗失，可在登录后重新生成，或通过管理员 / 本机令牌找回。</div>
-    </div><div class="modal-foot"><button class="btn primary" data-close>我已保存</button></div>`);
+    </div><div class="modal-foot"><button class="btn primary" data-close>我已保存</button></div>`, { size: "sm" });
     $("#rcCopyBtn").onclick = () => copyToClipboard(code);
-  }
-
-  function recoveryCodeModal() {
-    const hasCode = Boolean(S.user?.has_recovery_code);
-    const updatedAt = S.user?.recovery_code_updated_at ? time(S.user.recovery_code_updated_at) : "";
-    openModal(`<div class="modal-head">恢复码管理</div><div class="modal-body" id="rcModalBody">
-      <div class="note-line" style="margin:0">
-        ${hasCode
-          ? `当前账号已配置恢复码${updatedAt ? `（更新于 ${esc(updatedAt)}）` : ""}。重新生成后，旧恢复码将立即失效。`
-          : "当前账号尚未生成恢复码。建议立即生成并妥善保存，以便忘记密码时自助找回。"}
-      </div>
-      <label>当前密码<input class="search" id="rcCurPwd" type="password" autocomplete="current-password" placeholder="验证当前密码以生成新恢复码"></label>
-    </div><div class="modal-foot" id="rcModalFoot"><button class="btn" data-close>取消</button><button class="btn primary" id="rcGenGo">${hasCode ? "重新生成恢复码" : "生成恢复码"}</button></div>`);
-    $("#rcCurPwd")?.focus();
-    $("#rcGenGo").onclick = async (e) => {
-      const current_password = $("#rcCurPwd").value;
-      if (!current_password) return toast("请输入当前密码");
-      e.target.disabled = true;
-      e.target.textContent = "生成中…";
-      try {
-        const res = await post("/api/auth/recovery-code", { current_password });
-        if (res.user) S.user = res.user;
-        showRecoveryCodeModal(res.recovery_code, {
-          title: "新恢复码已生成",
-          subtitle: "旧恢复码已作废。请妥善保存以下恢复码，关闭窗口后将无法再次查看。",
-        });
-      } catch (err) {
-        toast(err.message || "生成失败");
-        e.target.disabled = false;
-        e.target.textContent = hasCode ? "重新生成恢复码" : "生成恢复码";
-      }
-    };
   }
 
   function showAuthGate({ mode, needsSetup = S.needsSetup, pendingMsg = "" } = {}) {
@@ -10258,7 +12010,7 @@
       <div class="readonly-field"><span>${esc(u.display_name)}</span><span class="mono subtle">@${esc(u.username)}</span></div>
       <label>新临时密码<input class="search" id="rpNew" type="password" autocomplete="new-password" placeholder="至少 8 位"></label>
       <div class="hint">重置后现有会话立即失效，下次登录须改密。</div>
-    </div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="rpGo">确认重置</button></div>`);
+    </div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="rpGo">确认重置</button></div>`, { size: "sm" });
     $("#rpGo").onclick = async (e) => {
       const new_password = $("#rpNew").value;
       if (new_password.length < 8) return toast("新密码至少需要 8 位");
@@ -10267,7 +12019,7 @@
       try {
         await post(`/api/users/${u.id}/reset-password`, { new_password });
         closeModal();
-        toast(`已重置 ${u.display_name} 的密码`);
+        toast(`已重置 ${u.display_name} 的密码`, { tone: "pass" });
         if (onDone) onDone();
       } catch (err) {
         toast(err.message || "重置失败");
@@ -10275,183 +12027,6 @@
         e.target.textContent = "确认重置";
       }
     };
-  }
-
-  async function pUsers(view, _p, q, isStale = () => false) {
-    if (!isAdmin()) {
-      view.innerHTML = `<div class="page"><div class="empty">仅管理员可访问成员管理 · <a href="#/overview" style="color:var(--accent)">返回概览</a></div></div>`;
-      return;
-    }
-    const d = await api("/api/users");
-    if (isStale()) return;
-    const users = d.users || [];
-    const resetRequests = d.reset_requests || [];
-    syncUsersBadge(
-      d.pending_count ?? users.filter((u) => u.status === "pending").length,
-      d.reset_request_count ?? resetRequests.length,
-    );
-    const pending = users.filter((u) => u.status === "pending");
-    const allMembers = users.filter((u) => u.status !== "pending");
-    const st = q.get("status") || "";
-    const members = allMembers.filter((u) => !st || u.status === st);
-    const activeCnt = allMembers.filter((u) => u.status === "active").length;
-    const disabledCnt = allMembers.filter((u) => u.status === "disabled").length;
-    const roleOpts = (cur) => ["viewer", "reviewer", "admin"].map((r) => `<option value="${r}" ${r === cur ? "selected" : ""}>${ROLE_LABEL[r]} (${r})</option>`).join("");
-
-    view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>成员</h1><div class="meta"><span>审核注册、处理密码重置申请、分配角色与启停账号</span></div></div></div>
-
-      <div class="users-sec">
-        <div class="panel-head"><h2>待审核申请 ${pending.length ? `<span class="badge warn">${pending.length}</span>` : ""}</h2></div>
-        <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>申请时间</th><th>分配角色</th><th class="r">操作</th></tr></thead><tbody>
-        ${pending.map((u) => `<tr style="cursor:default">
-          <td><b>${esc(u.display_name)}</b></td>
-          <td class="mono muted">${esc(u.username)}</td>
-          <td class="muted num">${time(u.created_at)}</td>
-          <td><select class="select user-role-sel" data-approve-role="${u.id}">${roleOpts("viewer")}</select></td>
-          <td class="r"><div class="user-acts">
-            <button class="btn primary sm" data-approve="${u.id}">通过</button>
-            <button class="btn sm" data-reject="${u.id}">拒绝</button>
-          </div></td></tr>`).join("") || `<tr><td colspan="5" class="empty" style="padding:20px">暂无待审核申请</td></tr>`}
-        </tbody></table></div>
-      </div>
-
-      ${resetRequests.length ? `<div class="users-sec">
-        <div class="panel-head"><h2>密码重置申请 <span class="badge warn">${resetRequests.length}</span></h2></div>
-        <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>角色</th><th>备注</th><th>申请时间</th><th class="r">操作</th></tr></thead><tbody>
-        ${resetRequests.map((r) => `<tr style="cursor:default">
-          <td><b>${esc(r.display_name)}</b></td>
-          <td class="mono muted">${esc(r.username)}</td>
-          <td><span class="badge role-${esc(r.role)}">${esc(ROLE_LABEL[r.role] || r.role)}</span></td>
-          <td class="muted">${esc(r.reason || "—")}</td>
-          <td class="muted num">${time(r.updated_at || r.created_at)}</td>
-          <td class="r"><div class="user-acts">
-            <button class="btn primary sm" data-reset-pwd="${r.user_id}">重置密码</button>
-            <button class="btn sm" data-dismiss-reset="${r.id}">忽略</button>
-          </div></td></tr>`).join("")}
-        </tbody></table></div>
-      </div>` : ""}
-
-      <div class="users-sec">
-        <div class="panel-head"><h2>全部成员</h2>
-          <div class="seg">${[["", "全部", allMembers.length], ["active", "已启用", activeCnt], ["disabled", "已禁用", disabledCnt]].map(([k, t, n]) =>
-            `<button data-ust="${k}" class="${k === st ? "on" : ""}">${t}<span class="n">${n}</span></button>`).join("")}</div>
-        </div>
-        <div class="table-wrap"><table class="t"><thead><tr><th>姓名</th><th>登录名</th><th>角色</th><th>状态</th><th>创建时间</th><th class="r">操作</th></tr></thead><tbody>
-        ${members.map((u) => `<tr style="cursor:default">
-          <td><b>${esc(u.display_name)}</b>${u.id === S.user?.id ? ` <span class="badge">我</span>` : ""}</td>
-          <td class="mono muted">${esc(u.username)}</td>
-          <td><select class="select user-role-sel" data-user-role="${u.id}" data-prev="${esc(u.role)}">${roleOpts(u.role)}</select></td>
-          <td>${u.status === "active" ? `<span class="badge pass">已启用</span>` : `<span class="badge fail">已禁用</span>`}${u.must_change_password ? ` <span class="badge warn">待改密</span>` : ""}</td>
-          <td class="muted num">${time(u.created_at)}</td>
-          <td class="r"><div class="user-acts">
-            <button class="btn sm" data-toggle-status="${u.id}" data-next="${u.status === "active" ? "disabled" : "active"}">${u.status === "active" ? "禁用" : "启用"}</button>
-            <button class="btn sm" data-reset-pwd="${u.id}">重置密码</button>
-          </div></td></tr>`).join("") || `<tr><td colspan="6" class="empty">暂无成员</td></tr>`}
-        </tbody></table><div class="t-foot">共 ${members.length} 位成员 · 角色与禁用状态即时生效</div></div>
-      </div>
-    </div>`;
-
-    const byId = Object.fromEntries(users.map((u) => [String(u.id), u]));
-    $$("[data-ust]", view).forEach((b) => (b.onclick = () => setQuery({ status: b.dataset.ust || null })));
-    $$("[data-approve]", view).forEach((b) => (b.onclick = async () => {
-      const uid = b.dataset.approve;
-      const role = $(`[data-approve-role="${uid}"]`, view)?.value || "viewer";
-      b.disabled = true;
-      try {
-        await post(`/api/users/${uid}/approve`, { role });
-        toast(`已通过 ${byId[uid]?.display_name || ""}（${ROLE_LABEL[role] || role}）`);
-        rerender();
-      } catch (e) { toast(e.message); b.disabled = false; }
-    }));
-    $$("[data-reject]", view).forEach((b) => (b.onclick = () => {
-      const uid = b.dataset.reject;
-      const u = byId[uid];
-      confirmModal({
-        title: "拒绝注册申请",
-        body: `拒绝 ${u?.display_name || ""}（@${u?.username || ""}）的注册申请？拒绝后将移除，需重新注册。`,
-        confirmText: "确认拒绝",
-        onConfirm: async () => {
-          b.disabled = true;
-          try {
-            await post(`/api/users/${uid}/reject`, {});
-            toast(`已拒绝 ${u?.display_name || ""} 的申请`);
-            rerender();
-          } catch (e) { toast(e.message); b.disabled = false; }
-        },
-      });
-    }));
-    $$("[data-user-role]", view).forEach((sel) => (sel.onchange = () => {
-      const uid = sel.dataset.userRole;
-      const prev = sel.dataset.prev;
-      const role = sel.value;
-      const u = byId[uid];
-      const doChange = async () => {
-        sel.disabled = true;
-        try {
-          const res = await post(`/api/users/${uid}/role`, { role });
-          if (res.user && res.user.id === S.user?.id) {
-            S.user = res.user;
-            syncAuthUI();
-          }
-          toast(`已将 ${u?.display_name || ""} 角色调整为 ${ROLE_LABEL[role] || role}`);
-          rerender();
-        } catch (e) {
-          toast(e.message);
-          sel.value = prev;
-          sel.disabled = false;
-        }
-      };
-      if (prev === "admin" || role === "admin") {
-        confirmModal({
-          title: "确认调整管理员角色",
-          body: prev === "admin"
-            ? `将管理员 ${u?.display_name || ""}（@${u?.username || ""}）降级为「${ROLE_LABEL[role] || role}」？立即生效。`
-            : `将 ${u?.display_name || ""}（@${u?.username || ""}）提升为「管理员」？将拥有运行、设置与成员管理权限。`,
-          confirmText: "确认调整",
-          onConfirm: doChange,
-          onCancel: () => { sel.value = prev; },
-        });
-      } else {
-        doChange();
-      }
-    }));
-    $$("[data-toggle-status]", view).forEach((b) => (b.onclick = () => {
-      const uid = b.dataset.toggleStatus;
-      const next = b.dataset.next;
-      const u = byId[uid];
-      const doToggle = async () => {
-        b.disabled = true;
-        try {
-          await post(`/api/users/${uid}/status`, { status: next });
-          toast(`已${next === "active" ? "启用" : "禁用"} ${u?.display_name || ""}`);
-          rerender();
-        } catch (e) { toast(e.message); b.disabled = false; }
-      };
-      if (next === "disabled") {
-        confirmModal({
-          title: "禁用成员账号",
-          body: `禁用 ${u?.display_name || ""}（@${u?.username || ""}）？现有会话立即失效且无法登录。`,
-          confirmText: "确认禁用",
-          onConfirm: doToggle,
-        });
-      } else {
-        doToggle();
-      }
-    }));
-    $$("[data-reset-pwd]", view).forEach((b) => (b.onclick = () => {
-      const u = byId[b.dataset.resetPwd];
-      if (u) resetPasswordModal(u, rerender);
-    }));
-    $$("[data-dismiss-reset]", view).forEach((b) => (b.onclick = async () => {
-      const rid = b.dataset.dismissReset;
-      b.disabled = true;
-      try {
-        await post(`/api/users/reset-requests/${rid}/dismiss`, {});
-        toast("已忽略该密码重置申请");
-        rerender();
-      } catch (e) { toast(e.message); b.disabled = false; }
-    }));
   }
 
   async function bootApp() {
@@ -10657,14 +12232,14 @@
       e.preventDefault();
       const a = act.dataset.act;
       if (a === "newrun") { if (isAdmin()) newRunModal(); }
-      else if (a === "agents") { if (isAdmin()) settingsModal("agents"); }
+      else if (a === "agents") { if (isAdmin()) openSettings("agents"); }
       else if (a === "tour") quickGuideModal();
       else if (a === "rename") { if (isAdmin()) renameModal(act.dataset.run); }
       else if (a === "report") reportModal(act.dataset.run);
       else if (a === "newqueue") { if (canReview()) sampleModal(); }
       return;
     }
-    if (e.target.closest(".nav nav a, #navUsers")) {
+    if (e.target.closest(".nav nav a, #settingsBtn, #accountMenuLink")) {
       setUserMenu(false);
       setMobileNav(false);
     }
@@ -10674,15 +12249,17 @@
     const link = e.target.closest("[data-href]");
     if (link) location.hash = link.dataset.href;
   });
-  $("#scrim").onclick = () => setQuery({ peek: null });
+  $("#scrim").onclick = () => {
+    if (Drawer.mode() === "url") Drawer.requestClose();
+  };
   $("#mobileNavBtn")?.addEventListener("click", () => setMobileNav(!$("#shell").classList.contains("nav-open")));
   $("#navScrim")?.addEventListener("click", () => setMobileNav(false));
-  $("#mobileMode")?.addEventListener("click", () => { if (isAdmin()) settingsModal(); });
+  $("#mobileMode")?.addEventListener("click", () => { if (isAdmin()) openSettings("general"); });
   $("#targetSel")?.addEventListener("change", (e) => setTarget(e.target.value, { fromUser: true }));
   $("#mobileTargetSel")?.addEventListener("change", (e) => setTarget(e.target.value, { fromUser: true }));
   $("#targetMiniBtn")?.addEventListener("click", () => {
     applyNavCollapsed(false);
-    setTimeout(() => $("#targetSel")?.focus(), 40);
+    if (!S.isGlobalPage) setTimeout(() => $("#targetSel")?.focus(), 40);
   });
   const cmdkBtn = $("#cmdkBtn");
   if (cmdkBtn) {
@@ -10700,18 +12277,22 @@
     assistantBtn.onclick = () => Assistant.toggle();
   }
   $("#mobileAssistantBtn")?.addEventListener("click", () => Assistant.toggle());
-  $("#settingsBtn").onclick = () => { if (isAdmin()) settingsModal(); };
-  $("#modeBtn").onclick = () => { if (isAdmin()) settingsModal(); };
+  $("#modeBtn").onclick = () => { if (isAdmin()) openSettings("general"); };
   $("#userMenuBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
     const willOpen = Boolean($("#userMenuPop")?.hidden);
     setUserMenu(willOpen);
   });
-  $("#pwdBtn").onclick = () => { setUserMenu(false); changePasswordModal(false); };
-  $("#recoveryBtn").onclick = () => { setUserMenu(false); recoveryCodeModal(); };
+  $("#accountMenuLink")?.addEventListener("click", () => setUserMenu(false));
   $("#logoutBtn").onclick = () => { disconnectIngestStream(); setUserMenu(false); logout(); };
   $("#navToggle").onclick = () => applyNavCollapsed(!$("#shell").classList.contains("collapsed"));
   applyNavCollapsed(safeGet("al.navCollapsed") === "1");
+  function closeTitlebarMenus() {
+    const bar = $("#desktopTitlebar");
+    if (!bar) return;
+    $$("[data-tb-panel]", bar).forEach((p) => { p.hidden = true; });
+    $$("[data-tb-menu]", bar).forEach((b) => b.setAttribute("aria-expanded", "false"));
+  }
   document.addEventListener("keydown", (e) => {
     if (!S.user) return;
     if (!(e.target instanceof Element)) return;
@@ -10721,15 +12302,46 @@
       e.preventDefault();
       return Assistant.toggle();
     }
-    if (e.key === "Escape" && !$("#userMenuPop")?.hidden) {
-      e.preventDefault();
-      setUserMenu(false);
-      $("#userMenuBtn")?.focus({ preventScroll: true });
-      return;
-    }
     const modal = $("#modal");
+    if (e.key === "Escape") {
+      const titlebarMenuOpen = Boolean($("#desktopTitlebar [data-tb-panel]:not([hidden])"));
+      const escAct = UI.nextEscape({
+        userMenuOpen: !$("#userMenuPop")?.hidden,
+        titlebarMenuOpen,
+        modalOpen: modal.classList.contains("on"),
+        mobileNavOpen: $("#shell").classList.contains("nav-open"),
+        drawerOpen: Drawer.isOpen(),
+        drawerFull: Drawer.isFull(),
+        assistantOpen: Assistant.isOpen(),
+        assistantFull: Assistant.isFull(),
+        focusMode: Boolean(S.focus),
+      });
+      if (escAct) {
+        e.preventDefault();
+        if (escAct === "menu") {
+          if (titlebarMenuOpen) closeTitlebarMenus();
+          if (!$("#userMenuPop")?.hidden) {
+            setUserMenu(false);
+            $("#userMenuBtn")?.focus({ preventScroll: true });
+          }
+        } else if (escAct === "modal") {
+          closeModal();
+        } else if (escAct === "mobile-nav") {
+          setMobileNav(false);
+        } else if (escAct === "exit-full") {
+          if (Drawer.isOpen() && Drawer.isFull()) Drawer.toggleFull();
+          else if (Assistant.isOpen() && Assistant.isFull()) Assistant.toggleFull();
+        } else if (escAct === "drawer") {
+          Drawer.requestClose();
+        } else if (escAct === "assistant") {
+          Assistant.close({ preserve: true });
+        } else if (escAct === "focus") {
+          location.hash = "#/annotate";
+        }
+        return;
+      }
+    }
     if (modal.classList.contains("on")) {
-      if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
       if (e.key === "Tab") {
         const focusables = $$(FOCUSABLE_SEL, modal).filter(canFocus);
         if (!focusables.length) { e.preventDefault(); return; }
@@ -10741,11 +12353,6 @@
           first.focus();
         }
       }
-      return;
-    }
-    if (e.key === "Escape" && $("#shell").classList.contains("nav-open")) {
-      e.preventDefault();
-      setMobileNav(false);
       return;
     }
     if ((e.key === "Enter" || e.key === " ") && !e.target.matches("input,textarea,select,button,a")) {
@@ -10761,15 +12368,12 @@
       else if (!S.focus.readonly && k === "enter") S.focus.save();
       else if (k === "arrowright") S.focus.nav(S.focus.idx + 1);
       else if (k === "arrowleft") S.focus.nav(S.focus.idx - 1);
-      else if (k === "escape") location.hash = "#/annotate";
       else return;
       e.preventDefault();
       return;
     }
     const peek = parseHash().q.get("peek");
-    if (e.key === "Escape" && peek) setQuery({ peek: null });
-    else if (e.key === "Escape" && Assistant.isOpen()) Assistant.close({ preserve: true });
-    else if (e.key === "j" && peek) peekStep(1);
+    if (e.key === "j" && peek) peekStep(1);
     else if (e.key === "k" && peek) peekStep(-1);
     else if (e.key === "?") quickGuideModal();
   });
@@ -10789,7 +12393,8 @@
       alerts: "告警中心",
       policies: "策略与场景",
       "loop-cockpit": "闭环驾驶舱",
-      users: "成员管理",
+      devices: "终端看板",
+      settings: "设置",
     };
     const ACTION_TYPE_META = {
       update_settings: { label: "修改设置", cls: "solid" },
@@ -11290,12 +12895,9 @@
             <div class="asst-title">${SPARK_SVG}<span>AI 助手</span></div>
             <div class="asst-head-acts">
               <button type="button" class="btn sm" id="asstNewBtn" ${st.streaming ? "disabled" : ""}>新对话</button>
-              <button type="button" class="asst-icon-btn danger" id="asstDelBtn" title="删除当前对话" aria-label="删除当前对话" ${!st.activeSessionId || st.streaming ? "disabled" : ""}>
-                <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.2h11M6 4.2V2.8h4v1.4M4.2 4.2l.6 9h6.4l.6-9"/></svg>
-              </button>
-              <button type="button" class="asst-icon-btn" id="asstCloseBtn" title="关闭 (Esc)" aria-label="关闭">
-                <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 3.5 12.5 12.5M12.5 3.5 3.5 12.5"/></svg>
-              </button>
+              <button type="button" class="icon-btn danger" id="asstDelBtn" title="删除当前对话" aria-label="删除当前对话" ${!st.activeSessionId || st.streaming ? "disabled" : ""}>${uiIcon("trash-2", { size: 15 })}</button>
+              <button type="button" class="icon-btn${st.isFull ? " on" : ""}" id="asstFullBtn" title="${st.isFull ? "还原侧栏宽度" : "铺满工作区"}" aria-label="${st.isFull ? "还原侧栏宽度" : "铺满工作区"}" aria-pressed="${st.isFull ? "true" : "false"}">${uiIcon(st.isFull ? "minimize-2" : "maximize-2", { size: 15 })}</button>
+              <button type="button" class="icon-btn" id="asstCloseBtn" title="关闭 (Esc)" aria-label="关闭">${uiIcon("x", { size: 15 })}</button>
             </div>
           </div>
           <div class="asst-session-row">
@@ -11408,13 +13010,14 @@
       });
       $$("[data-asst-open-settings]", root).forEach((b) => {
         b.onclick = () => {
-          if (isAdmin()) settingsModal("general", { focusSection: b.dataset.asstOpenSettings || "assistant" });
+          if (isAdmin()) openSettings("general", { focus: b.dataset.asstOpenSettings || "assistant", from: "assistant" });
         };
       });
     }
 
     function bindEvents(panel) {
       $("#asstCloseBtn", panel)?.addEventListener("click", () => close({ preserve: true }));
+      $("#asstFullBtn", panel)?.addEventListener("click", () => toggleFull());
       $("#asstNewBtn", panel)?.addEventListener("click", () => createNewSession());
       $("#asstDelBtn", panel)?.addEventListener("click", () => deleteCurrentSession());
       $("#asstSessionSel", panel)?.addEventListener("change", (e) => {
@@ -11445,7 +13048,7 @@
       $("#asstStopBtn", panel)?.addEventListener("click", () => stopStreaming());
       $$(".asst-banners [data-asst-open-settings]", panel).forEach((b) => {
         b.onclick = () => {
-          if (isAdmin()) settingsModal("general", { focusSection: b.dataset.asstOpenSettings || "assistant" });
+          if (isAdmin()) openSettings("general", { focus: b.dataset.asstOpenSettings || "assistant", from: "assistant" });
         };
       });
       bindBodyEvents($("#asstBody", panel));
@@ -11462,7 +13065,7 @@
             b.innerHTML = renderBanners();
             $$("[data-asst-open-settings]", b).forEach((el) => {
               el.onclick = () => {
-                if (isAdmin()) settingsModal("general", { focusSection: el.dataset.asstOpenSettings || "assistant" });
+                if (isAdmin()) openSettings("general", { focus: el.dataset.asstOpenSettings || "assistant", from: "assistant" });
               };
             });
           }
@@ -11835,26 +13438,15 @@
       }
     }
 
-    function open() {
+    function doOpen() {
       const panel = panelEl();
       if (!panel) return;
-      // 与 #drawer 互斥：打开助手时关闭 trace 抽屉，保留当前 URL 筛选条件
-      if (parseHash().q.get("peek")) {
-        setQuery({ peek: null });
-      } else {
-        const dr = $("#drawer");
-        if (dr?.classList.contains("on")) {
-          dr.classList.remove("on", "full");
-          dr.setAttribute("aria-hidden", "true");
-          $("#scrim")?.classList.remove("on");
-          dr.innerHTML = "";
-        }
-      }
       setMobileNav(false);
       setUserMenu(false);
       if (!st.open) st.prevFocus = document.activeElement;
       st.open = true;
       panel.classList.add("on");
+      panel.classList.toggle("is-full", Boolean(st.isFull));
       panel.setAttribute("aria-hidden", "false");
       syncTriggerButtons();
       if (!st.initialized) ensureInitialized();
@@ -11865,12 +13457,41 @@
       }
     }
 
+    function open() {
+      const panel = panelEl();
+      if (!panel) return;
+      // 与 #drawer 互斥：打开助手时关闭抽屉；若有未保存编辑先询问确认
+      if (Drawer.isOpen()) {
+        Drawer.requestClose({ afterClose: doOpen });
+        return;
+      }
+      doOpen();
+    }
+
+    function toggleFull() {
+      const panel = panelEl();
+      if (!panel || !st.open) return false;
+      st.isFull = !st.isFull;
+      panel.classList.toggle("is-full", st.isFull);
+      const btn = $("#asstFullBtn", panel);
+      if (btn) {
+        const label = st.isFull ? "还原侧栏宽度" : "铺满工作区";
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
+        btn.setAttribute("aria-pressed", st.isFull ? "true" : "false");
+        btn.classList.toggle("on", st.isFull);
+        btn.innerHTML = uiIcon(st.isFull ? "minimize-2" : "maximize-2", { size: 15 });
+      }
+      return st.isFull;
+    }
+
     function close({ preserve = true } = {}) {
       const panel = panelEl();
       if (!panel) return;
       const wasOpen = st.open;
       st.open = false;
-      panel.classList.remove("on");
+      st.isFull = false;
+      panel.classList.remove("on", "is-full");
       panel.setAttribute("aria-hidden", "true");
       syncTriggerButtons();
       if (!preserve) {
@@ -11924,7 +13545,7 @@
           b.innerHTML = renderBanners();
           $$("[data-asst-open-settings]", b).forEach((el) => {
             el.onclick = () => {
-              if (isAdmin()) settingsModal("general", { focusSection: el.dataset.asstOpenSettings || "assistant" });
+              if (isAdmin()) openSettings("general", { focus: el.dataset.asstOpenSettings || "assistant", from: "assistant" });
             };
           });
         }
@@ -11932,7 +13553,7 @@
     }
 
     syncTriggerButtons();
-    return { open, close, toggle, reset, refreshConfig, onRouteChange, onModeChange, isOpen: () => st.open };
+    return { open, close, toggle, toggleFull, reset, refreshConfig, onRouteChange, onModeChange, isOpen: () => st.open, isFull: () => Boolean(st.isFull) };
   })();
 
   function initDesktopTitlebar() {
