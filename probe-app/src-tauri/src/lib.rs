@@ -1154,20 +1154,63 @@ impl HttpError {
     }
 }
 
-fn build_http_client(timeout_secs: f64) -> Result<reqwest::blocking::Client, String> {
+/// 从 http(s) URL 中提取 host（去掉 scheme、端口、路径与 IPv6 方括号）。
+fn extract_url_host(url: &str) -> &str {
+    let without_scheme = match url.find("://") {
+        Some(idx) => &url[idx + 3..],
+        None => url,
+    };
+    let authority = without_scheme
+        .split(|c| c == '/' || c == '?' || c == '#')
+        .next()
+        .unwrap_or("");
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    authority.split(':').next().unwrap_or("")
+}
+
+/// 局域网/本机目标不走系统代理：避免 Clash 等代理接管 127.0.0.1 / 192.168.x 等直连请求。
+fn is_direct_lan_host(host: &str) -> bool {
+    let lowered = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lowered.is_empty() {
+        return false;
+    }
+    if lowered == "localhost" || lowered.ends_with(".localhost") || lowered.ends_with(".local") {
+        return true;
+    }
+    match lowered.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local();
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
+}
+
+fn build_http_client(server_url: &str, timeout_secs: f64) -> Result<reqwest::blocking::Client, String> {
     let clamped = if timeout_secs.is_finite() && timeout_secs > 0.0 {
         timeout_secs.clamp(2.0, 30.0)
     } else {
         DEFAULT_TIMEOUT_S
     };
-    reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         // 禁用重定向：携带密码 / Token 的请求绝不能被转发到其他主机
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs_f64(clamped))
-        .user_agent(concat!("agentlens-probe-app/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("agentlens-probe-app/", env!("CARGO_PKG_VERSION")));
+    if is_direct_lan_host(extract_url_host(server_url)) {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))
 }
+
+const CONNECT_HINT: &str = "请确认审计台正在运行且已开启「局域网探针接入」、服务端地址与端口正确、系统防火墙已放行该端口";
 
 fn extract_error_message(resp_text: &str, status_code: u16) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(resp_text) {
@@ -1192,7 +1235,7 @@ fn extract_error_message(resp_text: &str, status_code: u16) -> String {
 fn send_json_request(request: reqwest::blocking::RequestBuilder) -> Result<serde_json::Value, HttpError> {
     let response = request
         .send()
-        .map_err(|e| HttpError::new(HttpErrorKind::Network, format!("无法连接服务端：{e}")))?;
+        .map_err(|e| HttpError::new(HttpErrorKind::Network, format!("无法连接服务端：{e}。{CONNECT_HINT}")))?;
     let status = response.status();
     let code = status.as_u16();
     let body = response.text().unwrap_or_default();
@@ -1710,7 +1753,7 @@ fn fetch_and_save_snapshot_blocking(app: &AppHandle) -> Result<(), String> {
     if cfg.token.is_empty() {
         return Err("尚未绑定设备，无法同步策略".to_string());
     }
-    let client = build_http_client(cfg.timeout_s)?;
+    let client = build_http_client(&cfg.server_url, cfg.timeout_s)?;
     let url = format!("{}/api/policies/snapshot", cfg.server_url);
     let request = client
         .get(&url)
@@ -1783,7 +1826,7 @@ fn send_heartbeat_once(app: &AppHandle) {
         "fail_mode": cfg.fail_mode.clone(),
     });
 
-    let client = match build_http_client(cfg.timeout_s) {
+    let client = match build_http_client(&cfg.server_url, cfg.timeout_s) {
         Ok(client) => client,
         Err(error) => {
             update_runtime(app, |rt| {
@@ -1955,7 +1998,7 @@ async fn probe_test_server(server_url: String) -> Result<TestServerResult, Strin
                 })
             }
         };
-        let client = build_http_client(5.0)?;
+        let client = build_http_client(&base, 5.0)?;
         let start = Instant::now();
         let request = client.get(format!("{base}/api/health"));
         let (ok, status_code, message) = match request.send() {
@@ -1977,7 +2020,7 @@ async fn probe_test_server(server_url: String) -> Result<TestServerResult, Strin
                     (false, Some(code), format!("服务端响应异常（HTTP {code}）"))
                 }
             }
-            Err(e) => (false, None, format!("无法连接服务端：{e}")),
+            Err(e) => (false, None, format!("无法连接服务端：{e}。{CONNECT_HINT}")),
         };
         let latency_ms = start.elapsed().as_millis() as u64;
         Ok(TestServerResult {
@@ -2056,7 +2099,7 @@ async fn probe_enroll(
 
         // .json() 在此已完成序列化（请求体持有的是字节副本），随即释放含明文密码的 JSON 值
         let body = serde_json::Value::Object(body);
-        let client = build_http_client(timeout_s.max(8.0))?;
+        let client = build_http_client(&clean_server, timeout_s.max(8.0))?;
         let url = format!("{clean_server}/api/probe/enroll");
         let request = client.post(&url).json(&body);
         drop(body);
@@ -2152,7 +2195,7 @@ async fn probe_logout(app: AppHandle, uninstall_hook: bool) -> Result<ProbeStatu
         let cfg = load_config()?;
         if !cfg.token.is_empty() {
             // 通知服务端吊销当前 Token；失败（如离线）不阻塞本地解绑
-            if let Ok(client) = build_http_client(4.0) {
+            if let Ok(client) = build_http_client(&cfg.server_url, 4.0) {
                 let url = format!("{}/api/probe/logout", cfg.server_url);
                 let request = client
                     .post(&url)
