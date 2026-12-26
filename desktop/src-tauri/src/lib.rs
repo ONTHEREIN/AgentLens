@@ -30,9 +30,173 @@ const MENU_RESET_DEMO: &str = "reset_demo";
 const MENU_RELOAD_PAGE: &str = "reload_page";
 const MENU_OPEN_LOGS: &str = "open_logs";
 
+const LAN_ACCESS_MODES: [&str; 3] = ["off", "probe", "full"];
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct DesktopSettings {
+    #[serde(default)]
     workspace_dir: Option<String>,
+    /// 局域网接入模式：off（默认仅回环）/ probe（仅放行探针接口）/ full（完整审计台）
+    #[serde(default)]
+    lan_access_mode: String,
+}
+
+fn normalize_lan_access_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "probe" => "probe".to_string(),
+        "full" => "full".to_string(),
+        _ => "off".to_string(),
+    }
+}
+
+fn active_lan_access_mode(app: &AppHandle) -> String {
+    normalize_lan_access_mode(&load_settings(app).lan_access_mode)
+}
+
+fn is_rfc1918_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+}
+
+/// 从 ifconfig/ip/ipconfig 文本里提取 RFC1918 私网 IPv4（过滤回环、198.18 等 fake-ip 网段）。
+fn parse_lan_ipv4_candidates(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = token.parse::<std::net::Ipv4Addr>() {
+            if is_rfc1918_ipv4(ip) {
+                let rendered = ip.to_string();
+                if !found.contains(&rendered) {
+                    found.push(rendered);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn detect_lan_ipv4_candidates() -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut commands: Vec<(&str, Vec<&str>)> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        commands.push(("/sbin/ifconfig", vec![]));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        commands.push(("ip", vec!["-o", "-4", "addr", "show"]));
+        commands.push(("ifconfig", vec![]));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        commands.push(("ipconfig", vec![]));
+    }
+    for (program, args) in commands {
+        let mut cmd = Command::new(program);
+        cmd.args(&args);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for ip in parse_lan_ipv4_candidates(&text) {
+                    if !found.contains(&ip) {
+                        found.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        // 兜底：默认路由出口地址（UDP connect 不发包；仅接受 RFC1918）
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("8.8.8.8:80").is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let std::net::IpAddr::V4(v4) = addr.ip() {
+                        if is_rfc1918_ipv4(v4) {
+                            found.push(v4.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by_key(|ip| {
+        if ip.starts_with("192.168.") {
+            0
+        } else if ip.starts_with("10.") {
+            1
+        } else {
+            2
+        }
+    });
+    found
+}
+
+fn detect_hostname() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(output) = Command::new("hostname").output() {
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    "unknown-host".to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LanAccessInfoPayload {
+    mode: String,
+    port: Option<u16>,
+    local_url: Option<String>,
+    lan_urls: Vec<String>,
+    hostname: String,
+}
+
+fn collect_lan_access_info(app: &AppHandle) -> LanAccessInfoPayload {
+    let mode = active_lan_access_mode(app);
+    let (port, local_url) = match app.try_state::<BackendManager>() {
+        Some(manager) => {
+            let port = manager
+                .running
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|backend| backend.port));
+            let url = manager
+                .status
+                .lock()
+                .ok()
+                .and_then(|status| status.url.clone());
+            (port, url)
+        }
+        None => (None, None),
+    };
+    let mut lan_urls = Vec::new();
+    if mode != "off" {
+        if let Some(p) = port {
+            for ip in detect_lan_ipv4_candidates() {
+                lan_urls.push(format!("http://{ip}:{p}"));
+            }
+        }
+    }
+    LanAccessInfoPayload {
+        mode,
+        port,
+        local_url,
+        lan_urls,
+        hostname: detect_hostname(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +210,7 @@ struct StartupStatePayload {
 
 #[derive(Debug, Deserialize)]
 struct ReadySignal {
+    #[allow(dead_code)]
     host: String,
     port: u16,
 }
@@ -307,9 +472,16 @@ fn start_backend_blocking(app: &AppHandle, workspace: PathBuf) -> Result<String,
     fs::create_dir_all(&workspace).map_err(|e| format!("无法创建工作区目录：{e}"))?;
     let log_path = log_file_path(app)?;
     rotate_log_if_needed(&log_path);
+    let lan_mode = active_lan_access_mode(app);
+    let bind_host = if lan_mode == "off" { "127.0.0.1" } else { "0.0.0.0" };
     append_log_line(
         &log_path,
-        &format!("--- 启动 AgentLens 后端 (workspace={}) ---", workspace.display()),
+        &format!(
+            "--- 启动 AgentLens 后端 (workspace={}, lan_access_mode={}, bind={}) ---",
+            workspace.display(),
+            lan_mode,
+            bind_host
+        ),
     );
 
     let shutdown_token = Uuid::new_v4().to_string();
@@ -317,7 +489,7 @@ fn start_backend_blocking(app: &AppHandle, workspace: PathBuf) -> Result<String,
     cmd.arg("-u")
         .arg(&server_py)
         .arg("--host")
-        .arg("127.0.0.1")
+        .arg(bind_host)
         .arg("--port")
         .arg("0")
         .arg("--preferred-port")
@@ -334,6 +506,9 @@ fn start_backend_blocking(app: &AppHandle, workspace: PathBuf) -> Result<String,
         .env("PYTHONNOUSERSITE", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if lan_mode != "off" {
+        cmd.arg("--lan-access-mode").arg(&lan_mode);
+    }
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -393,7 +568,9 @@ fn start_backend_blocking(app: &AppHandle, workspace: PathBuf) -> Result<String,
         return Err(format!("等待本地审计服务就绪超时（>{STARTUP_TIMEOUT_SECS}s）"));
     };
 
-    let url = format!("http://{}:{}", sig.host, sig.port);
+    // 界面与健康检查固定走回环：Tauri capability 仅放行 http://127.0.0.1:*，
+    // 即使服务监听 0.0.0.0，webview 也绝不能导航到 0.0.0.0 或局域网 IP。
+    let url = format!("http://127.0.0.1:{}", sig.port);
     let health_url = format!("{url}/api/health");
     let client = build_local_http_client(3)?;
     let mut healthy = false;
@@ -458,7 +635,9 @@ fn reset_default_demo_blocking(app: &AppHandle) -> Result<PathBuf, String> {
         return Err(format!("重置演示数据失败：{err}"));
     }
 
-    let _ = save_settings(app, &DesktopSettings { workspace_dir: None });
+    let mut settings = load_settings(app);
+    settings.workspace_dir = None;
+    let _ = save_settings(app, &settings);
     Ok(workspace)
 }
 
@@ -562,6 +741,26 @@ fn retry_backend(app: AppHandle) {
     if let Ok(ws) = active_workspace_dir(&app) {
         launch_backend_async(app, ws);
     }
+}
+
+#[tauri::command]
+fn get_lan_access_info(app: AppHandle) -> LanAccessInfoPayload {
+    collect_lan_access_info(&app)
+}
+
+#[tauri::command]
+fn set_lan_access_mode(app: AppHandle, mode: String) -> Result<LanAccessInfoPayload, String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    if !LAN_ACCESS_MODES.contains(&normalized.as_str()) {
+        return Err(format!("不支持的局域网接入模式：{mode}"));
+    }
+    let mut settings = load_settings(&app);
+    settings.lan_access_mode = normalized;
+    save_settings(&app, &settings)?;
+    if let Ok(ws) = active_workspace_dir(&app) {
+        launch_backend_async(app.clone(), ws);
+    }
+    Ok(collect_lan_access_info(&app))
 }
 
 #[tauri::command]
@@ -679,12 +878,9 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             app.dialog().file().pick_folder(move |picked| {
                 if let Some(folder) = picked {
                     if let Ok(path) = folder.into_path() {
-                        let _ = save_settings(
-                            &app_clone,
-                            &DesktopSettings {
-                                workspace_dir: Some(path.to_string_lossy().to_string()),
-                            },
-                        );
+                        let mut settings = load_settings(&app_clone);
+                        settings.workspace_dir = Some(path.to_string_lossy().to_string());
+                        let _ = save_settings(&app_clone, &settings);
                         launch_backend_async(app_clone, path);
                     }
                 }
@@ -700,7 +896,9 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         MENU_DEFAULT_WORKSPACE => {
             if let Ok(ws) = default_workspace_dir(app) {
-                let _ = save_settings(app, &DesktopSettings { workspace_dir: None });
+                let mut settings = load_settings(app);
+                settings.workspace_dir = None;
+                let _ = save_settings(app, &settings);
                 launch_backend_async(app.clone(), ws);
             }
         }
@@ -770,6 +968,8 @@ pub fn run() {
             get_startup_state,
             enter_audit_console,
             retry_backend,
+            get_lan_access_info,
+            set_lan_access_mode,
             open_logs_dir,
             notification_permission_state,
             send_native_notification,
