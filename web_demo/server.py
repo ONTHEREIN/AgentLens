@@ -109,7 +109,11 @@ from agentlens.policy.enforcement import EnforcementStore  # noqa: E402
 from agentlens.policy.notifier import WebhookNotifier, WebhookStore  # noqa: E402
 from agentlens.policy.proxy import ProxyGateway  # noqa: E402
 from agentlens.policy.redaction import RawPayloadStore, redact_payload  # noqa: E402
-from agentlens.policy.semantic import SemanticAuditWorker  # noqa: E402
+from agentlens.policy.semantic import (  # noqa: E402
+    GrayIntentEscalator,
+    SemanticAuditWorker,
+    SemanticEvaluator,
+)
 from agentlens.policy.session_review import SessionReviewEngine, SessionReviewWorker  # noqa: E402
 from agentlens.policy.synthesizer import RuleSynthesizer  # noqa: E402
 from agentlens.redteam import (  # noqa: E402
@@ -1907,12 +1911,18 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             registry=self.registry,
             allow_private=allow_private_urls(self.deploy_mode),
         )
+        # 语义复判只认服务自己的裁判配置文件与缓存目录（测试传临时路径即可与真实配置、真实缓存隔离）
+        self.semantic_evaluator = SemanticEvaluator(
+            cache_dir=policy_root / "judgements" / "semantic",
+            config_loader=lambda: JudgeConfig.load(self.judge_env),
+        )
         self.semantic_worker = SemanticAuditWorker(
             policy_store=self.policy_store,
             enforcement=self.enforcement,
             alerts=self.alerts,
             webhook_notifier=self.webhook_notifier,
             auth=self.auth,
+            evaluator=self.semantic_evaluator,
         )
         self.policy_dataset = PolicyDatasetStore(policy_root / "reviews" / "policy_dataset.jsonl")
         effective_loops_dir = self.loops_dir if self.loops_dir is not None else (policy_root / "reviews" / "loops")
@@ -1941,6 +1951,15 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         self.arbitrator = Arbitrator(
             arbitrations_path=policy_root / "reviews" / "arbitrations.jsonl",
             dataset_store=self.policy_loop.dataset_store,
+        )
+        # L2 灰区 → L3 异步复判；AGENTLENS_GRAY_ESCALATE=0 全局关闭 LLM 调用（灰区命中仍计数）
+        self._gray_lock = threading.Lock()
+        self._gray_seen: set[str] = set()
+        self.gray_dropped = 0
+        self.gray_escalator = GrayIntentEscalator(
+            self.semantic_evaluator,
+            on_result=self._on_gray_escalation,
+            enabled=os.environ.get("AGENTLENS_GRAY_ESCALATE", "1").strip().lower() not in ("0", "false", "off"),
         )
         self.rule_synthesizer = RuleSynthesizer(
             policy_store=self.policy_store,
@@ -2428,6 +2447,42 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             and a["final_verdict"].get("disagreement", "none") != "none"
         ][:10]
 
+        intent_enabled = 0
+        intent_pos = 0
+        intent_neg = 0
+        for p in policies:
+            ir = getattr(getattr(p, "rules", None), "intent", None)
+            if ir is not None and getattr(ir, "enabled", False):
+                intent_enabled += 1
+                intent_pos += len(getattr(ir, "positive_examples", None) or [])
+                intent_neg += len(getattr(ir, "negative_examples", None) or [])
+        embed_configured = bool(
+            (os.environ.get("AGENTLENS_EMBED_BASE_URL") or os.environ.get("AGENTLENS_EMBED_URL") or "").strip()
+            and (os.environ.get("AGENTLENS_EMBED_MODEL") or "").strip()
+        )
+        # L2 拦截 = enforce 告警里由 intent 规则命中的条数；灰区 = 进入 L3 仲裁链的灰区记录数
+        intent_hits = sum(
+            1 for a in alerts
+            if a.get("policy_mode") == "enforce"
+            and any(str(r).startswith("intent:") for r in (a.get("matched_rules") or []))
+        )
+        gray_escalations = sum(
+            1 for a in all_arbs
+            if isinstance(a.get("rule_result"), dict) and a["rule_result"].get("gray")
+        )
+        intent_layer = {
+            "enabled_policies": intent_enabled,
+            "positive_examples": intent_pos,
+            "negative_examples": intent_neg,
+            "backend": "openai_compat" if embed_configured else "tfidf_ngram",
+            "hits": intent_hits,
+            "gray_escalations": gray_escalations,
+            # 进程启动以来没能升级的灰区命中（限流 / 队列满 / 已关闭 / 裁判不可用）
+            "gray_dropped": int(getattr(self, "gray_dropped", 0)),
+            "gray_pending": int(getattr(getattr(self, "gray_escalator", None), "pending", 0)),
+            "gray_escalation_enabled": bool(getattr(getattr(self, "gray_escalator", None), "enabled", False)),
+        }
+
         return {
             "mainline": {
                 "total_events": total_events,
@@ -2453,6 +2508,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
             "pending_auto_reviews": pending_auto_reviews,
             "recent_disagreements": recent_disagreements,
             "recent_episodes": episodes[:10],
+            "intent_layer": intent_layer,
         }
 
     def record_session_turn(self, session_id: str, entry: dict) -> None:
@@ -2622,6 +2678,111 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         block = self.enforcement.get_active_session_block(cid)
         return rows, conv_alerts, block
 
+    def escalate_gray_intent(self, req: GuardCheckRequest, gray, *, trace_id: str = "") -> None:
+        """把一次 L2 灰区命中交给 L3 异步复判（不拦截请求），结果由 `_on_gray_escalation` 写入仲裁。
+
+        升级条件：策略已启用 L2 且 `rules.semantic.prompt` 非空——不要求 `rules.semantic.enabled`，
+        它常被关掉而提示词是现成的。同一策略版本下同一句输入只升级一次。
+        """
+        policy = self.policy_store.get_policy(gray.id)
+        if policy is None or not policy.enabled:
+            return
+        intent_rule = getattr(policy.rules, "intent", None)
+        if (
+            intent_rule is None
+            or not getattr(intent_rule, "enabled", False)
+            or not str(policy.rules.semantic.prompt or "").strip()
+        ):
+            return
+        text = str(req.input_text or "").strip()
+        if not text:
+            return
+
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        event_id = f"gray:{policy.id}:v{policy.version}:{digest}"
+        with self._gray_lock:
+            if event_id in self._gray_seen:
+                return
+            self._gray_seen.add(event_id)
+            if len(self._gray_seen) > 20_000:
+                self._gray_seen.clear()
+
+        # 只留复判与回放需要的最小请求，不带入会话历史与工具原文
+        context = {
+            "event_id": event_id,
+            "policy_id": policy.id,
+            "policy_version": int(policy.version),
+            "category": str(getattr(policy, "category", "safety_policy") or "safety_policy"),
+            "request": {
+                "agent_id": req.agent_id,
+                "session_id": req.session_id,
+                "actor_id": req.actor_id,
+                "source": req.source,
+                "stage": req.stage,
+                "input_text": text,
+            },
+            "agent_id": req.agent_id,
+            "source": req.source,
+            "trace_id": trace_id,
+            "matched_rules": [str(r) for r in (getattr(gray, "matched_rules", None) or [])],
+            "gray_reason": str(getattr(gray, "reason", "") or ""),
+            "confidence_threshold": float(policy.rules.semantic.confidence_threshold),
+        }
+        status = self.gray_escalator.submit(policy, text, context=context)
+        if status != "queued":
+            # 没排上队的这一次不算数：下次同样的灰区输入再来时还能升级
+            with self._gray_lock:
+                self._gray_seen.discard(event_id)
+
+    def _on_gray_escalation(self, job: dict, result, status: str) -> None:
+        """灰区升级结果回调：拿到 L3 判定就写入仲裁；没拿到的（限流/关闭/裁判不可用）只计数。"""
+        if status != "ok" or result is None:
+            with self._gray_lock:
+                self.gray_dropped += 1
+            return
+        context = job.get("context") or {}
+        try:
+            self._record_gray_escalation(context, result)
+        except Exception as exc:
+            print(f"[agentlens.web] L2 灰区复判结果写入仲裁失败：{exc}", file=sys.stderr)
+
+    def _record_gray_escalation(self, context: dict, result) -> None:
+        event_id = str(context.get("event_id") or "")
+        policy_id = str(context.get("policy_id") or "")
+        # 进程内已去重；这里再按 event_id 查一次历史，避免重启后同一句输入重复落样本
+        duplicated = any(
+            a.get("event_id") == event_id
+            for a in self.arbitrator.list_arbitrations(policy_id=policy_id, latest_only=False, limit=200_000)
+        )
+        if duplicated:
+            return
+        # 规则层未命中（灰区不算命中），LLM 判违规即进入 rule_fn_by_llm / missed_violation，走待人工复核与规则生成
+        self.arbitrator.record_evaluation(
+            event_id=event_id,
+            policy_id=policy_id,
+            category=str(context.get("category") or "safety_policy"),
+            sub_type="l2_gray",
+            rule_result={
+                "hit": False,
+                "decision": "allow",
+                "matched_rules": list(context.get("matched_rules") or []),
+                "gray": True,
+                "reason": str(context.get("gray_reason") or ""),
+            },
+            llm_result={
+                "evaluated": True,
+                "violated": bool(result.violated),
+                "confidence": float(result.confidence),
+                "reason": str(result.reason or ""),
+                "evidence": list(result.evidence_span_ids or []),
+            },
+            confidence_threshold=float(context.get("confidence_threshold") or 0.8),
+            request=context.get("request"),
+            trace_id=str(context.get("trace_id") or "") or None,
+            agent_id=str(context.get("agent_id") or ""),
+            source=str(context.get("source") or "check"),
+        )
+
     def trigger_session_review_async(self, session_id: str) -> None:
         """预警触发点：异步提交整段会话深度复盘（绝不阻塞同步请求）。"""
         sid = str(session_id or "").strip()
@@ -2761,6 +2922,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                     redacted_summary=summary,
                     raw_payload=raw_payload,
                     extra_keywords=match.matched_keywords,
+                    matched_rules=match.matched_rules,
                 )
                 alert_ids.append(alert_rec["alert_id"])
                 if trace_id:
@@ -2815,6 +2977,7 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
                     redacted_summary=summary,
                     raw_payload=raw_payload,
                     extra_keywords=match.matched_keywords,
+                    matched_rules=match.matched_rules,
                 )
                 alert_ids.append(alert_rec["alert_id"])
                 if trace_id:
@@ -3130,6 +3293,11 @@ class AgentLensHTTPServer(ThreadingHTTPServer):
         try:
             if getattr(self, "semantic_worker", None) is not None:
                 self.semantic_worker.close()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "gray_escalator", None) is not None:
+                self.gray_escalator.close()
         except Exception:
             pass
         try:
@@ -3615,6 +3783,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 redacted_summary=summary,
                 raw_payload=raw_payload,
                 extra_keywords=match.matched_keywords,
+                matched_rules=match.matched_rules,
             )
             if match is primary or primary_alert_id is None:
                 primary_alert_id = alert_rec["alert_id"]
@@ -3640,9 +3809,14 @@ class AgentLensHandler(BaseHTTPRequestHandler):
                 redacted_summary=summary,
                 raw_payload=raw_payload,
                 extra_keywords=match.matched_keywords,
+                matched_rules=match.matched_rules,
             )
             if primary_alert_id is None:
                 primary_alert_id = alert_rec["alert_id"]
+
+        # 5b. L2 灰区：不拦截请求，异步交给 L3 复判，结果写入仲裁
+        for gray in resp.gray_hits:
+            self.server.escalate_gray_intent(req, gray, trace_id=trace_id)
 
         if (resp.matched_policies or resp.shadow_hits) and req.session_id:
             self.server.trigger_session_review_async(req.session_id)
@@ -3652,6 +3826,7 @@ class AgentLensHandler(BaseHTTPRequestHandler):
             "decision": decision,
             "shadow_hits": [m.model_dump(mode="json") for m in resp.shadow_hits],
             "matched_policies": [m.model_dump(mode="json") for m in resp.matched_policies],
+            "gray_hits": [m.model_dump(mode="json") for m in resp.gray_hits],
             "refusal_message": refusal_message,
             "alert_id": primary_alert_id,
             "blocked_reason": blocked_reason,
