@@ -1,0 +1,15 @@
+{
+  "name": "agentlens-probe-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AgentLens Probe 独立轻量终端托盘应用（Tauri v2）",
+  "scripts": {
+    "prepare:runtime": "python3 ../scripts/prepare_probe_runtime.py",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}
