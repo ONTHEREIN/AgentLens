@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from agentlens.policy.engine import PolicyEngine
 from agentlens.probe.config import (
@@ -32,6 +34,31 @@ _GUARD_CHECK_FIELDS = frozenset(
         "meta",
     }
 )
+
+
+def is_direct_lan_url(url: str) -> bool:
+    """回环 / RFC1918 / 链路本地 / *.local 目标应绕过系统代理直连，避免 Clash 等劫持局域网探针请求。"""
+    host = (urlparse(str(url or "")).hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None) is not None:
+        addr = addr.ipv4_mapped
+    if addr.version == 4:
+        # 显式 RFC1918，避免不同 Python 版本的 is_private 把 198.18.0.0/15（fake-ip）等网段误判为局域网
+        return bool(
+            addr.is_loopback
+            or addr.is_link_local
+            or addr in ipaddress.IPv4Network("10.0.0.0/8")
+            or addr in ipaddress.IPv4Network("172.16.0.0/12")
+            or addr in ipaddress.IPv4Network("192.168.0.0/16")
+        )
+    return bool(addr.is_loopback or addr.is_link_local or addr in ipaddress.IPv6Network("fc00::/7"))
 
 
 class ProbeClientError(RuntimeError):
@@ -80,8 +107,13 @@ class ProbeClient:
             headers=self._headers(has_body=body is not None),
             method=method,
         )
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if is_direct_lan_url(url)
+            else urllib.request.build_opener()
+        )
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
+            with opener.open(req, timeout=self.config.timeout_s) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw) if raw.strip() else {}
                 if not isinstance(parsed, dict):
@@ -97,7 +129,12 @@ class ProbeClient:
                 f"HTTP {exc.code} from {path}: {detail or exc.reason}",
                 status_code=exc.code,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            hint = ""
+            if is_direct_lan_url(url):
+                hint = "；请确认管理端已开启「局域网探针接入」、地址与端口正确且防火墙已放行"
+            raise ProbeClientError(f"Request to {path} failed: {exc}{hint}") from exc
+        except json.JSONDecodeError as exc:
             raise ProbeClientError(f"Request to {path} failed: {exc}") from exc
 
     def fetch_snapshot(self) -> dict[str, Any]:
